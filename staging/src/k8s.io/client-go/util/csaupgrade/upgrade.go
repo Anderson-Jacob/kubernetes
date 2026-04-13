@@ -17,45 +17,18 @@ limitations under the License.
 package csaupgrade
 
 import (
-	"encoding/json"
-	"errors"
+	"bytes"
 	"fmt"
-	"reflect"
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/sets"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v4/fieldpath"
 )
 
-// Finds all managed fields owners of the given operation type which owns all of
-// the fields in the given set
-//
-// If there is an error decoding one of the fieldsets for any reason, it is ignored
-// and assumed not to match the query.
-func FindFieldsOwners(
-	managedFields []metav1.ManagedFieldsEntry,
-	operation metav1.ManagedFieldsOperationType,
-	fields *fieldpath.Set,
-) []metav1.ManagedFieldsEntry {
-	var result []metav1.ManagedFieldsEntry
-	for _, entry := range managedFields {
-		if entry.Operation != operation {
-			continue
-		}
+const csaAnnotationName = "kubectl.kubernetes.io/last-applied-configuration"
 
-		fieldSet, err := decodeManagedFieldsEntrySet(entry)
-		if err != nil {
-			continue
-		}
-
-		if fields.Difference(&fieldSet).Empty() {
-			result = append(result, entry)
-		}
-	}
-	return result
-}
+var csaAnnotationFieldSet = fieldpath.NewSet(fieldpath.MakePathOrDie("metadata", "annotations", csaAnnotationName))
 
 // Upgrades the Manager information for fields managed with client-side-apply (CSA)
 // Prepares fields owned by `csaManager` for 'Update' operations for use now
@@ -75,128 +48,28 @@ func FindFieldsOwners(
 //     have changed before sending a patch.
 //
 // obj - Target of the operation which has been managed with CSA in the past
-// csaManagerNames - Names of FieldManagers to merge into ssaManagerName
-// ssaManagerName - Name of FieldManager to be used for `Apply` operations
+// csaManagerName - Name of FieldManager formerly used for `Update` operations
+// ssaManagerName - Name of FieldManager formerly used for `Apply` operations
 func UpgradeManagedFields(
 	obj runtime.Object,
-	csaManagerNames sets.Set[string],
-	ssaManagerName string,
-	opts ...Option,
-) error {
-	o := options{}
-	for _, opt := range opts {
-		opt(&o)
-	}
-
-	accessor, err := meta.Accessor(obj)
-	if err != nil {
-		return err
-	}
-
-	filteredManagers := accessor.GetManagedFields()
-
-	for csaManagerName := range csaManagerNames {
-		filteredManagers, err = upgradedManagedFields(
-			filteredManagers, csaManagerName, ssaManagerName, o)
-
-		if err != nil {
-			return err
-		}
-	}
-
-	// Commit changes to object
-	accessor.SetManagedFields(filteredManagers)
-	return nil
-}
-
-// Calculates a minimal JSON Patch to send to upgrade managed fields
-// See `UpgradeManagedFields` for more information.
-//
-// obj - Target of the operation which has been managed with CSA in the past
-// csaManagerNames - Names of FieldManagers to merge into ssaManagerName
-// ssaManagerName - Name of FieldManager to be used for `Apply` operations
-//
-// Returns non-nil error if there was an error, a JSON patch, or nil bytes if
-// there is no work to be done.
-func UpgradeManagedFieldsPatch(
-	obj runtime.Object,
-	csaManagerNames sets.Set[string],
-	ssaManagerName string,
-	opts ...Option,
-) ([]byte, error) {
-	o := options{}
-	for _, opt := range opts {
-		opt(&o)
-	}
-
-	accessor, err := meta.Accessor(obj)
-	if err != nil {
-		return nil, err
-	}
-
-	managedFields := accessor.GetManagedFields()
-	filteredManagers := accessor.GetManagedFields()
-	for csaManagerName := range csaManagerNames {
-		filteredManagers, err = upgradedManagedFields(
-			filteredManagers, csaManagerName, ssaManagerName, o)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	if reflect.DeepEqual(managedFields, filteredManagers) {
-		// If the managed fields have not changed from the transformed version,
-		// there is no patch to perform
-		return nil, nil
-	}
-
-	// Create a patch with a diff between old and new objects.
-	// Just include all managed fields since that is only thing that will change
-	//
-	// Also include test for RV to avoid race condition
-	jsonPatch := []map[string]interface{}{
-		{
-			"op":    "replace",
-			"path":  "/metadata/managedFields",
-			"value": filteredManagers,
-		},
-		{
-			// Use "replace" instead of "test" operation so that etcd rejects with
-			// 409 conflict instead of apiserver with an invalid request
-			"op":    "replace",
-			"path":  "/metadata/resourceVersion",
-			"value": accessor.GetResourceVersion(),
-		},
-	}
-
-	return json.Marshal(jsonPatch)
-}
-
-// Returns a copy of the provided managed fields that has been migrated from
-// client-side-apply to server-side-apply, or an error if there was an issue
-func upgradedManagedFields(
-	managedFields []metav1.ManagedFieldsEntry,
 	csaManagerName string,
 	ssaManagerName string,
-	opts options,
-) ([]metav1.ManagedFieldsEntry, error) {
-	if managedFields == nil {
-		return nil, nil
+) error {
+	accessor, err := meta.Accessor(obj)
+	if err != nil {
+		return fmt.Errorf("error accessing object metadata: %w", err)
 	}
 
 	// Create managed fields clone since we modify the values
-	managedFieldsCopy := make([]metav1.ManagedFieldsEntry, len(managedFields))
-	if copy(managedFieldsCopy, managedFields) != len(managedFields) {
-		return nil, errors.New("failed to copy managed fields")
-	}
-	managedFields = managedFieldsCopy
+	var managedFields []metav1.ManagedFieldsEntry
+	managedFields = append(managedFields, accessor.GetManagedFields()...)
 
 	// Locate SSA manager
 	replaceIndex, managerExists := findFirstIndex(managedFields,
 		func(entry metav1.ManagedFieldsEntry) bool {
 			return entry.Manager == ssaManagerName &&
 				entry.Operation == metav1.ManagedFieldsOperationApply &&
-				entry.Subresource == opts.subresource
+				entry.Subresource == ""
 		})
 
 	if !managerExists {
@@ -209,43 +82,46 @@ func upgradedManagedFields(
 			func(entry metav1.ManagedFieldsEntry) bool {
 				return entry.Manager == csaManagerName &&
 					entry.Operation == metav1.ManagedFieldsOperationUpdate &&
-					entry.Subresource == opts.subresource
+					entry.Subresource == ""
 			})
 
 		if !managerExists {
 			// There are no CSA managers that need to be converted. Nothing to do
 			// Return early
-			return managedFields, nil
+			return nil
 		}
 
 		// Convert CSA manager into SSA manager
 		managedFields[replaceIndex].Operation = metav1.ManagedFieldsOperationApply
 		managedFields[replaceIndex].Manager = ssaManagerName
 	}
-	err := unionManagerIntoIndex(managedFields, replaceIndex, csaManagerName, opts)
+	err = unionManagerIntoIndex(managedFields, replaceIndex, csaManagerName)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	// Create version of managed fields which has no CSA managers with the given name
 	filteredManagers := filter(managedFields, func(entry metav1.ManagedFieldsEntry) bool {
 		return !(entry.Manager == csaManagerName &&
 			entry.Operation == metav1.ManagedFieldsOperationUpdate &&
-			entry.Subresource == opts.subresource)
+			entry.Subresource == "")
 	})
 
-	return filteredManagers, nil
+	// Wipe out last-applied-configuration annotation if it exists
+	annotations := accessor.GetAnnotations()
+	delete(annotations, csaAnnotationName)
+
+	// Commit changes to object
+	accessor.SetAnnotations(annotations)
+	accessor.SetManagedFields(filteredManagers)
+
+	return nil
 }
 
 // Locates an Update manager entry named `csaManagerName` with the same APIVersion
 // as the manager at the targetIndex. Unions both manager's fields together
 // into the manager specified by `targetIndex`. No other managers are modified.
-func unionManagerIntoIndex(
-	entries []metav1.ManagedFieldsEntry,
-	targetIndex int,
-	csaManagerName string,
-	opts options,
-) error {
+func unionManagerIntoIndex(entries []metav1.ManagedFieldsEntry, targetIndex int, csaManagerName string) error {
 	ssaManager := entries[targetIndex]
 
 	// find Update manager of same APIVersion, union ssa fields with it.
@@ -254,7 +130,7 @@ func unionManagerIntoIndex(
 		func(entry metav1.ManagedFieldsEntry) bool {
 			return entry.Manager == csaManagerName &&
 				entry.Operation == metav1.ManagedFieldsOperationUpdate &&
-				entry.Subresource == opts.subresource &&
+				entry.Subresource == "" &&
 				entry.APIVersion == ssaManager.APIVersion
 		})
 
@@ -277,6 +153,10 @@ func unionManagerIntoIndex(
 
 		combinedFieldSet = combinedFieldSet.Union(&csaFieldSet)
 	}
+
+	// Ensure that the resultant fieldset does not include the
+	// last applied annotation
+	combinedFieldSet = combinedFieldSet.Difference(csaAnnotationFieldSet)
 
 	// Encode the fields back to the serialized format
 	err = encodeManagedFieldsEntrySet(&entries[targetIndex], *combinedFieldSet)
@@ -322,13 +202,12 @@ func filter[T any](
 // Included from fieldmanager.internal to avoid dependency cycle
 // FieldsToSet creates a set paths from an input trie of fields
 func decodeManagedFieldsEntrySet(f metav1.ManagedFieldsEntry) (s fieldpath.Set, err error) {
-	err = s.FromJSON(f.FieldsV1.GetRawReader())
+	err = s.FromJSON(bytes.NewReader(f.FieldsV1.Raw))
 	return s, err
 }
 
 // SetToFields creates a trie of fields from an input set of paths
 func encodeManagedFieldsEntrySet(f *metav1.ManagedFieldsEntry, s fieldpath.Set) (err error) {
-	raw, err := s.ToJSON()
-	f.FieldsV1.SetRawBytes(raw)
+	f.FieldsV1.Raw, err = s.ToJSON()
 	return err
 }

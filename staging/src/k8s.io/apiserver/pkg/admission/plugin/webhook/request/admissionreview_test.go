@@ -36,7 +36,7 @@ import (
 	"k8s.io/apiserver/pkg/admission/plugin/webhook"
 	"k8s.io/apiserver/pkg/admission/plugin/webhook/generic"
 	"k8s.io/apiserver/pkg/authentication/user"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestVerifyAdmissionResponse(t *testing.T) {
@@ -476,7 +476,7 @@ func TestCreateAdmissionObjects(t *testing.T) {
 
 	testcases := []struct {
 		name       string
-		attrs      *admission.VersionedAttributes
+		attrs      *generic.VersionedAttributes
 		invocation *generic.WebhookInvocation
 
 		expectRequest  func(uid types.UID) runtime.Object
@@ -501,7 +501,7 @@ func TestCreateAdmissionObjects(t *testing.T) {
 		},
 		{
 			name: "v1",
-			attrs: &admission.VersionedAttributes{
+			attrs: &generic.VersionedAttributes{
 				VersionedObject:    versionedObj.DeepCopyObject(),
 				VersionedOldObject: versionedObjOld.DeepCopyObject(),
 				Attributes:         attrs,
@@ -535,7 +535,7 @@ func TestCreateAdmissionObjects(t *testing.T) {
 						},
 						Object:    runtime.RawExtension{Object: versionedObj},
 						OldObject: runtime.RawExtension{Object: versionedObjOld},
-						DryRun:    ptr.To(false),
+						DryRun:    utilpointer.BoolPtr(false),
 						Options:   runtime.RawExtension{Object: &metav1.UpdateOptions{FieldManager: "foo"}},
 					},
 				}
@@ -544,7 +544,7 @@ func TestCreateAdmissionObjects(t *testing.T) {
 		},
 		{
 			name: "v1beta1",
-			attrs: &admission.VersionedAttributes{
+			attrs: &generic.VersionedAttributes{
 				VersionedObject:    versionedObj.DeepCopyObject(),
 				VersionedOldObject: versionedObjOld.DeepCopyObject(),
 				Attributes:         attrs,
@@ -578,7 +578,7 @@ func TestCreateAdmissionObjects(t *testing.T) {
 						},
 						Object:    runtime.RawExtension{Object: versionedObj},
 						OldObject: runtime.RawExtension{Object: versionedObjOld},
-						DryRun:    ptr.To(false),
+						DryRun:    utilpointer.BoolPtr(false),
 						Options:   runtime.RawExtension{Object: &metav1.UpdateOptions{FieldManager: "foo"}},
 					},
 				}

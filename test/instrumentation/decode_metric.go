@@ -26,15 +26,14 @@ import (
 	"time"
 
 	"k8s.io/component-base/metrics"
-	"k8s.io/kubernetes/test/instrumentation/internal/metric"
 )
 
-func decodeMetricCalls(fs []*ast.CallExpr, metricsImportName string, variables map[string]ast.Expr) ([]metric.Metric, []error) {
+func decodeMetricCalls(fs []*ast.CallExpr, metricsImportName string, variables map[string]ast.Expr) ([]metric, []error) {
 	finder := metricDecoder{
 		kubeMetricsImportName: metricsImportName,
 		variables:             variables,
 	}
-	ms := make([]metric.Metric, 0, len(fs))
+	ms := make([]metric, 0, len(fs))
 	errors := []error{}
 	for _, f := range fs {
 		m, err := finder.decodeNewMetricCall(f)
@@ -54,8 +53,8 @@ type metricDecoder struct {
 	variables             map[string]ast.Expr
 }
 
-func (c *metricDecoder) decodeNewMetricCall(fc *ast.CallExpr) (*metric.Metric, error) {
-	var m metric.Metric
+func (c *metricDecoder) decodeNewMetricCall(fc *ast.CallExpr) (*metric, error) {
+	var m metric
 	var err error
 	se, ok := fc.Fun.(*ast.SelectorExpr)
 	if !ok {
@@ -64,7 +63,7 @@ func (c *metricDecoder) decodeNewMetricCall(fc *ast.CallExpr) (*metric.Metric, e
 		case *ast.Ident:
 			if v.Name == "NewTimingRatioHistogramVec" {
 				m, err = c.decodeMetricVecForTimingRatioHistogram(fc)
-				m.Type = metric.TypeTimingRatioHistogram
+				m.Type = timingRatioHistogram
 				return &m, err
 			}
 		}
@@ -100,44 +99,44 @@ func (c *metricDecoder) decodeNewMetricCall(fc *ast.CallExpr) (*metric.Metric, e
 func getMetricType(functionName string) string {
 	switch functionName {
 	case "NewDesc":
-		return metric.TypeCustom
+		return customType
 	case "NewCounter", "NewCounterVec":
-		return metric.TypeCounter
+		return counterMetricType
 	case "NewGauge", "NewGaugeVec", "NewGaugeFunc":
-		return metric.TypeGauge
+		return gaugeMetricType
 	case "NewHistogram", "NewHistogramVec":
-		return metric.TypeHistogram
+		return histogramMetricType
 	case "NewSummary", "NewSummaryVec":
-		return metric.TypeSummary
+		return summaryMetricType
 	case "NewTimingHistogram", "NewTimingHistogramVec", "NewTimingRatioHistogramVec":
-		return metric.TypeTimingRatioHistogram
+		return timingRatioHistogram
 	default:
 		panic("getMetricType expects correct function name")
 	}
 }
 
-func (c *metricDecoder) decodeMetric(call *ast.CallExpr) (metric.Metric, error) {
+func (c *metricDecoder) decodeMetric(call *ast.CallExpr) (metric, error) {
 	if len(call.Args) > 2 {
-		return metric.Metric{}, newDecodeErrorf(call, errInvalidNewMetricCall)
+		return metric{}, newDecodeErrorf(call, errInvalidNewMetricCall)
 	}
 	return c.decodeOpts(call.Args[0])
 }
 
-func (c *metricDecoder) decodeDesc(ce *ast.CallExpr) (metric.Metric, error) {
-	m := &metric.Metric{}
+func (c *metricDecoder) decodeDesc(ce *ast.CallExpr) (metric, error) {
+	m := &metric{}
 	name, err := c.decodeString(ce.Args[0])
 	if err != nil {
-		return *m, newDecodeErrorf(ce, errorDecodingString)
+		return *m, newDecodeErrorf(ce, "can't decode string")
 	}
 	m.Name = *name
 	help, err := c.decodeString(ce.Args[1])
 	if err != nil {
-		return *m, newDecodeErrorf(ce, errorDecodingString)
+		return *m, newDecodeErrorf(ce, "can't decode string")
 	}
 	m.Help = *help
 	labels, err := c.decodeLabels(ce.Args[2])
 	if err != nil {
-		return *m, newDecodeErrorf(ce, errorDecodingLabels)
+		return *m, newDecodeErrorf(ce, "can't decode labels")
 	}
 	m.Labels = labels
 	cLabels, err := c.decodeConstLabels(ce.Args[3])
@@ -145,7 +144,7 @@ func (c *metricDecoder) decodeDesc(ce *ast.CallExpr) (metric.Metric, error) {
 		return *m, newDecodeErrorf(ce, "can't decode const labels")
 	}
 	m.ConstLabels = cLabels
-	sl, err := decodeStabilityLevel(ce.Args[4], c.kubeMetricsImportName)
+	sl, err := decodeStabilityLevel(ce.Args[4], "metrics")
 	if err != nil {
 		return *m, newDecodeErrorf(ce, "can't decode stability level")
 	}
@@ -154,7 +153,7 @@ func (c *metricDecoder) decodeDesc(ce *ast.CallExpr) (metric.Metric, error) {
 	}
 	deprecatedVersion, err := c.decodeString(ce.Args[5])
 	if err != nil {
-		return *m, newDecodeErrorf(ce, errorDecodingString)
+		return *m, newDecodeErrorf(ce, "can't decode string")
 	}
 	if deprecatedVersion != nil {
 		m.DeprecatedVersion = *deprecatedVersion
@@ -251,12 +250,12 @@ func (c *metricDecoder) decodeString(expr ast.Expr) (*string, error) {
 		}
 		return &value, nil
 	}
-	return nil, newDecodeErrorf(expr, errorDecodingString)
+	return nil, fmt.Errorf("can't decode string")
 }
 
-func (c *metricDecoder) decodeMetricVec(call *ast.CallExpr) (metric.Metric, error) {
+func (c *metricDecoder) decodeMetricVec(call *ast.CallExpr) (metric, error) {
 	if len(call.Args) != 2 {
-		return metric.Metric{}, newDecodeErrorf(call, errInvalidNewMetricCall)
+		return metric{}, newDecodeErrorf(call, errInvalidNewMetricCall)
 	}
 	m, err := c.decodeOpts(call.Args[0])
 	if err != nil {
@@ -271,7 +270,7 @@ func (c *metricDecoder) decodeMetricVec(call *ast.CallExpr) (metric.Metric, erro
 	return m, nil
 }
 
-func (c *metricDecoder) decodeMetricVecForTimingRatioHistogram(call *ast.CallExpr) (metric.Metric, error) {
+func (c *metricDecoder) decodeMetricVecForTimingRatioHistogram(call *ast.CallExpr) (metric, error) {
 	m, err := c.decodeOpts(call.Args[0])
 	if err != nil {
 		return m, err
@@ -288,11 +287,31 @@ func (c *metricDecoder) decodeMetricVecForTimingRatioHistogram(call *ast.CallExp
 func (c *metricDecoder) decodeLabelsFromArray(exprs []ast.Expr) ([]string, error) {
 	retval := []string{}
 	for _, e := range exprs {
-		v, err := c.decodeString(e)
-		if err != nil || v == nil {
-			return nil, newDecodeErrorf(e, errNonStringAttribute)
+		id, ok := e.(*ast.Ident)
+		if !ok {
+			if bl, ok := e.(*ast.BasicLit); ok {
+				v, err := stringValue(bl)
+				if err != nil {
+					return nil, err
+				}
+				retval = append(retval, v)
+				continue
+			}
+			return nil, newDecodeErrorf(e, errInvalidNewMetricCall)
 		}
-		retval = append(retval, *v)
+		variableExpr, found := c.variables[id.Name]
+		if !found {
+			return nil, newDecodeErrorf(e, "couldn't find variable for labels")
+		}
+		bl, ok := variableExpr.(*ast.BasicLit)
+		if !ok {
+			return nil, newDecodeErrorf(e, "couldn't interpret variable for labels")
+		}
+		v, err := stringValue(bl)
+		if err != nil {
+			return nil, err
+		}
+		retval = append(retval, v)
 	}
 
 	return retval, nil
@@ -308,11 +327,11 @@ func (c *metricDecoder) decodeLabels(expr ast.Expr) ([]string, error) {
 			}
 			variableExpr, found := c.variables[e.Name]
 			if !found {
-				return nil, newDecodeErrorf(expr, errorFindingVariableForLabels)
+				return nil, newDecodeErrorf(expr, "couldn't find variable for labels")
 			}
 			cl2, ok := variableExpr.(*ast.CompositeLit)
 			if !ok {
-				return nil, newDecodeErrorf(expr, errorFindingVariableForLabels)
+				return nil, newDecodeErrorf(expr, "couldn't interpret variable for labels")
 			}
 			cl = cl2
 		}
@@ -320,8 +339,8 @@ func (c *metricDecoder) decodeLabels(expr ast.Expr) ([]string, error) {
 	return c.decodeLabelsFromArray(cl.Elts)
 }
 
-func (c *metricDecoder) decodeOpts(expr ast.Expr) (metric.Metric, error) {
-	m := metric.Metric{
+func (c *metricDecoder) decodeOpts(expr ast.Expr) (metric, error) {
+	m := metric{
 		Labels: []string{},
 	}
 	ue, ok := expr.(*ast.UnaryExpr)
@@ -346,7 +365,7 @@ func (c *metricDecoder) decodeOpts(expr ast.Expr) (metric.Metric, error) {
 			var err error
 			s, err := c.decodeString(kv.Value)
 			if err != nil {
-				return m, newDecodeErrorf(expr, "%s", err.Error())
+				return m, newDecodeErrorf(expr, err.Error())
 			}
 			value = *s
 			switch key {
@@ -436,7 +455,7 @@ func (c *metricDecoder) decodeBuckets(expr ast.Expr) ([]float64, error) {
 				return float64s, err2
 			}
 		default:
-			return nil, newDecodeErrorf(v, errorFindingVariableForBuckets)
+			return nil, newDecodeErrorf(v, "couldn't find variable for bucket")
 		}
 
 	case *ast.CompositeLit:
@@ -479,15 +498,13 @@ func (c *metricDecoder) decodeBucketFunctionCall(v *ast.CallExpr) ([]float64, er
 					}
 					firstArg, secondArg, thirdArg, err := decodeBucketArguments(v2)
 					if err != nil {
-						return nil, newDecodeErrorf(v, errBuckets), true
+						return nil, err, true
 					}
 					switch functionName {
 					case "LinearBuckets":
 						merged = append(merged, metrics.LinearBuckets(firstArg, secondArg, thirdArg)...)
 					case "ExponentialBuckets":
-						merged = append(merged, metrics.ExponentialBuckets(firstArg, secondArg, thirdArg)...)
-					case "ExponentialBucketsRange":
-						merged = append(merged, metrics.ExponentialBucketsRange(firstArg, secondArg, thirdArg)...)
+						merged = append(merged, metrics.LinearBuckets(firstArg, secondArg, thirdArg)...)
 					}
 				}
 			}
@@ -516,12 +533,6 @@ func (c *metricDecoder) decodeBucketFunctionCall(v *ast.CallExpr) ([]float64, er
 			return nil, err, true
 		}
 		return metrics.ExponentialBuckets(firstArg, secondArg, thirdArg), nil, true
-	case "ExponentialBucketsRange":
-		firstArg, secondArg, thirdArg, err := decodeBucketArguments(v)
-		if err != nil {
-			return nil, err, true
-		}
-		return metrics.ExponentialBucketsRange(firstArg, secondArg, thirdArg), nil, true
 	case "MergeBuckets":
 		merged := []float64{}
 		for _, arg := range v.Args {
@@ -529,7 +540,7 @@ func (c *metricDecoder) decodeBucketFunctionCall(v *ast.CallExpr) ([]float64, er
 			case *ast.CompositeLit:
 				fs, err := decodeListOfFloats(argExpr, argExpr.Elts)
 				if err != nil {
-					return nil, newDecodeErrorf(v, errBuckets), true
+					return nil, err, true
 				}
 				merged = append(merged, fs...)
 			case *ast.CallExpr:
@@ -545,7 +556,7 @@ func (c *metricDecoder) decodeBucketFunctionCall(v *ast.CallExpr) ([]float64, er
 					}
 					firstArg, secondArg, thirdArg, err := decodeBucketArguments(argExpr)
 					if err != nil {
-						return nil, newDecodeErrorf(v, errBuckets), true
+						return nil, err, true
 					}
 					switch functionName {
 					case "LinearBuckets":
@@ -592,11 +603,11 @@ func (c *metricDecoder) decodeUint32(expr ast.Expr) (uint32, error) {
 		if ok && importName.String() == c.kubeMetricsImportName {
 			if variableName == "DefAgeBuckets" {
 				// hardcode this for now
-				return metrics.DefAgeBuckets, nil
+				return 5, nil
 			}
 			if variableName == "DefBufCap" {
 				// hardcode this for now
-				return metrics.DefBufCap, nil
+				return 500, nil
 			}
 		}
 	case *ast.CallExpr:
@@ -626,9 +637,9 @@ func (c *metricDecoder) decodeInt64(expr ast.Expr) (int64, error) {
 		importName, ok := v.X.(*ast.Ident)
 		if ok && importName.String() == c.kubeMetricsImportName {
 			if variableName == "DefMaxAge" {
-				// hardcode this for now. This is a duration, but we'll output it as
+				// hardcode this for now. This is a duration but we'll output it as
 				// an int64 representing nanoseconds.
-				return int64(metrics.DefMaxAge), nil
+				return 1000 * 1000 * 1000 * 60 * 10, nil
 			}
 		}
 	case *ast.Ident:
@@ -641,7 +652,9 @@ func (c *metricDecoder) decodeInt64(expr ast.Expr) (int64, error) {
 					return i, err2
 				}
 			}
+
 		}
+
 	case *ast.CallExpr:
 		_, ok := v.Fun.(*ast.SelectorExpr)
 		if !ok {
@@ -772,7 +785,7 @@ func (c *metricDecoder) decodeBuildFQNameArguments(fc *ast.CallExpr) (string, st
 	for i, elt := range fc.Args {
 		s, err := c.decodeString(elt)
 		if err != nil || s == nil {
-			return "", "", "", newDecodeErrorf(fc, "%s", err.Error())
+			return "", "", "", newDecodeErrorf(fc, err.Error())
 		}
 		strArgs[i] = *s
 	}

@@ -21,9 +21,9 @@ import (
 	"sync"
 	"time"
 
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
 // waitingPodsMap a thread-safe map used to maintain pods waiting in the permit phase.
@@ -32,8 +32,8 @@ type waitingPodsMap struct {
 	mu   sync.RWMutex
 }
 
-// NewWaitingPodsMap returns a new waitingPodsMap.
-func NewWaitingPodsMap() *waitingPodsMap {
+// newWaitingPodsMap returns a new waitingPodsMap.
+func newWaitingPodsMap() *waitingPodsMap {
 	return &waitingPodsMap{
 		pods: make(map[types.UID]*waitingPod),
 	}
@@ -61,7 +61,7 @@ func (m *waitingPodsMap) get(uid types.UID) *waitingPod {
 }
 
 // iterate acquires a read lock and iterates over the WaitingPods map.
-func (m *waitingPodsMap) iterate(callback func(fwk.WaitingPod)) {
+func (m *waitingPodsMap) iterate(callback func(framework.WaitingPod)) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, v := range m.pods {
@@ -73,12 +73,11 @@ func (m *waitingPodsMap) iterate(callback func(fwk.WaitingPod)) {
 type waitingPod struct {
 	pod            *v1.Pod
 	pendingPlugins map[string]*time.Timer
-	s              chan *fwk.Status
+	s              chan *framework.Status
 	mu             sync.RWMutex
-	done           bool
 }
 
-var _ fwk.WaitingPod = &waitingPod{}
+var _ framework.WaitingPod = &waitingPod{}
 
 // newWaitingPod returns a new waitingPod instance.
 func newWaitingPod(pod *v1.Pod, pluginsMaxWaitTime map[string]time.Duration) *waitingPod {
@@ -88,7 +87,7 @@ func newWaitingPod(pod *v1.Pod, pluginsMaxWaitTime map[string]time.Duration) *wa
 		// by using non-blocking send to this channel. This channel has a buffer of size 1
 		// to ensure that non-blocking send will not be ignored - possible situation when
 		// receiving from this channel happens after non-blocking send.
-		s: make(chan *fwk.Status, 1),
+		s: make(chan *framework.Status, 1),
 	}
 
 	wp.pendingPlugins = make(map[string]*time.Timer, len(pluginsMaxWaitTime))
@@ -142,26 +141,15 @@ func (w *waitingPod) Allow(pluginName string) {
 	}
 
 	// The select clause works as a non-blocking send.
-	// If there is no place in the buffer, it's a no-op (default case).
+	// If there is no receiver, it's a no-op (default case).
 	select {
-	case w.s <- fwk.NewStatus(fwk.Success, ""):
+	case w.s <- framework.NewStatus(framework.Success, ""):
 	default:
 	}
-	w.done = true
 }
 
 // Reject declares the waiting pod unschedulable.
-func (w *waitingPod) Reject(pluginName, msg string) bool {
-	return w.stopWithStatus(fwk.Unschedulable, pluginName, msg)
-}
-
-// Preempt declares the waiting pod is preempted. Compared to reject it does not mark the pod as unschedulable,
-// allowing it to be rescheduled.
-func (w *waitingPod) Preempt(pluginName, msg string) bool {
-	return w.stopWithStatus(fwk.Error, pluginName, msg)
-}
-
-func (w *waitingPod) stopWithStatus(status fwk.Code, pluginName, msg string) bool {
+func (w *waitingPod) Reject(pluginName, msg string) {
 	w.mu.RLock()
 	defer w.mu.RUnlock()
 	for _, timer := range w.pendingPlugins {
@@ -169,14 +157,9 @@ func (w *waitingPod) stopWithStatus(status fwk.Code, pluginName, msg string) boo
 	}
 
 	// The select clause works as a non-blocking send.
-	// If there is no place in the buffer, it's a no-op (default case).
+	// If there is no receiver, it's a no-op (default case).
 	select {
-	case w.s <- fwk.NewStatus(status, msg).WithPlugin(pluginName):
+	case w.s <- framework.NewStatus(framework.Unschedulable, msg).WithFailedPlugin(pluginName):
 	default:
 	}
-	if w.done {
-		return false
-	}
-	w.done = true
-	return true
 }

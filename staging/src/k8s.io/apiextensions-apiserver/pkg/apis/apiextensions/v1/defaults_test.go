@@ -23,7 +23,7 @@ import (
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestDefaults(t *testing.T) {
@@ -65,7 +65,7 @@ func TestDefaults(t *testing.T) {
 						Strategy: WebhookConverter,
 						Webhook: &WebhookConversion{
 							ClientConfig: &WebhookClientConfig{
-								Service: &ServiceReference{Port: ptr.To[int32](443)},
+								Service: &ServiceReference{Port: utilpointer.Int32Ptr(443)},
 							},
 						},
 					},

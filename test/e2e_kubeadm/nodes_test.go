@@ -41,37 +41,26 @@ var _ = Describe("nodes", func() {
 
 	// Get an instance of the k8s test framework
 	f := framework.NewDefaultFramework("nodes")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 
 	// Tests in this container are not expected to create new objects in the cluster
 	// so we are disabling the creation of a namespace in order to get a faster execution
 	f.SkipNamespaceCreation = true
 
-	ginkgo.It("should have CRI annotation", func(ctx context.Context) {
+	ginkgo.It("should have CRI annotation", func() {
 		nodes, err := f.ClientSet.CoreV1().Nodes().
-			List(ctx, metav1.ListOptions{})
+			List(context.TODO(), metav1.ListOptions{})
 		framework.ExpectNoError(err, "error reading nodes")
-
-		nodeLocalCRISocketEnabled := true
-		cc := getClusterConfiguration(f.ClientSet)
-		if _, ok := cc["featureGates"]; ok {
-			fgCC := cc["featureGates"].(map[interface{}]interface{})
-			if fg, ok := fgCC["NodeLocalCRISocket"]; ok {
-				nodeLocalCRISocketEnabled = fg.(bool)
-			}
-		}
 
 		// Checks that the nodes have the CRI socket annotation
 		// and that it is prefixed with a URL scheme
 		for _, node := range nodes.Items {
-			if !nodeLocalCRISocketEnabled {
-				gomega.Expect(node.Annotations).To(gomega.HaveKey(nodesCRISocketAnnotation))
-				gomega.Expect(node.Annotations[nodesCRISocketAnnotation]).To(gomega.HavePrefix("unix://"))
-			}
+			gomega.Expect(node.Annotations).To(gomega.HaveKey(nodesCRISocketAnnotation))
+			gomega.Expect(node.Annotations[nodesCRISocketAnnotation]).To(gomega.HavePrefix("unix://"))
 		}
 	})
 
-	ginkgo.It("should be allowed to rotate CSR", func(ctx context.Context) {
+	ginkgo.It("should be allowed to rotate CSR", func() {
 		// Nb. this is technically implemented a part of the bootstrap-token phase
 		ExpectClusterRoleBindingWithSubjectAndRole(f.ClientSet,
 			nodesCertificateRotationClusterRoleBinding,

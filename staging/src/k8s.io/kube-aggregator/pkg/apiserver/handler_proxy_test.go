@@ -34,11 +34,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-	"go.opentelemetry.io/otel/propagation"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	"go.opentelemetry.io/otel/trace"
+	"k8s.io/apiserver/pkg/audit"
+	"k8s.io/apiserver/pkg/server/dynamiccertificates"
+
 	"golang.org/x/net/websocket"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -46,22 +44,14 @@ import (
 	utilnet "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/proxy"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apiserver/pkg/audit"
 	"k8s.io/apiserver/pkg/authentication/user"
-	"k8s.io/apiserver/pkg/endpoints/filters"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
-	"k8s.io/apiserver/pkg/features"
-	"k8s.io/apiserver/pkg/server/dynamiccertificates"
 	"k8s.io/apiserver/pkg/server/egressselector"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	utilflowcontrol "k8s.io/apiserver/pkg/util/flowcontrol"
-	apiserverproxyutil "k8s.io/apiserver/pkg/util/proxy"
-	"k8s.io/client-go/transport"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
 	apiregistration "k8s.io/kube-aggregator/pkg/apis/apiregistration/v1"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 type targetHTTPHandler struct {
@@ -132,18 +122,15 @@ func TestProxyHandler(t *testing.T) {
 		expectedBody       string
 		expectedCalled     bool
 		expectedHeaders    map[string][]string
-
-		remoteRequestHeaderUIDFeature bool
 	}{
 		"no target": {
-			expectedStatusCode:            http.StatusNotFound,
-			remoteRequestHeaderUIDFeature: true,
+			expectedStatusCode: http.StatusNotFound,
 		},
 		"no user": {
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service: &apiregistration.ServiceReference{Port: ptr.To[int32](443)},
+					Service: &apiregistration.ServiceReference{Port: pointer.Int32Ptr(443)},
 					Group:   "foo",
 					Version: "v1",
 				},
@@ -153,55 +140,19 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			expectedStatusCode:            http.StatusInternalServerError,
-			expectedBody:                  "missing user",
-			remoteRequestHeaderUIDFeature: true,
-		},
-		"[-RemoteRequestHeaderUID] proxy with user, insecure": {
-			user: &user.DefaultInfo{
-				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
-				Groups: []string{"one", "two"},
-			},
-			path: "/request/path",
-			apiService: &apiregistration.APIService{
-				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
-				Spec: apiregistration.APIServiceSpec{
-					Service:               &apiregistration.ServiceReference{Port: ptr.To[int32](443)},
-					Group:                 "foo",
-					Version:               "v1",
-					InsecureSkipTLSVerify: true,
-				},
-				Status: apiregistration.APIServiceStatus{
-					Conditions: []apiregistration.APIServiceCondition{
-						{Type: apiregistration.Available, Status: apiregistration.ConditionTrue},
-					},
-				},
-			},
-			remoteRequestHeaderUIDFeature: false,
-			expectedStatusCode:            http.StatusOK,
-			expectedCalled:                true,
-			expectedHeaders: map[string][]string{
-				"X-Forwarded-Proto": {"https"},
-				"X-Forwarded-Uri":   {"/request/path"},
-				"X-Forwarded-For":   {"127.0.0.1"},
-				"X-Remote-User":     {"username"},
-				"User-Agent":        {"Go-http-client/1.1"},
-				"Accept-Encoding":   {"gzip"},
-				"X-Remote-Group":    {"one", "two"},
-			},
+			expectedStatusCode: http.StatusInternalServerError,
+			expectedBody:       "missing user",
 		},
 		"proxy with user, insecure": {
 			user: &user.DefaultInfo{
 				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
 				Groups: []string{"one", "two"},
 			},
 			path: "/request/path",
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service:               &apiregistration.ServiceReference{Port: ptr.To[int32](443)},
+					Service:               &apiregistration.ServiceReference{Port: pointer.Int32Ptr(443)},
 					Group:                 "foo",
 					Version:               "v1",
 					InsecureSkipTLSVerify: true,
@@ -212,44 +163,8 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			remoteRequestHeaderUIDFeature: true,
-			expectedStatusCode:            http.StatusOK,
-			expectedCalled:                true,
-			expectedHeaders: map[string][]string{
-				"X-Forwarded-Proto": {"https"},
-				"X-Forwarded-Uri":   {"/request/path"},
-				"X-Forwarded-For":   {"127.0.0.1"},
-				"X-Remote-User":     {"username"},
-				"X-Remote-Uid":      {"6b60d791-1af9-4513-92e5-e4252a1e0a78"},
-				"User-Agent":        {"Go-http-client/1.1"},
-				"Accept-Encoding":   {"gzip"},
-				"X-Remote-Group":    {"one", "two"},
-			},
-		},
-		"[-RemoteRequestHeaderUID] proxy with user, cabundle": {
-			user: &user.DefaultInfo{
-				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
-				Groups: []string{"one", "two"},
-			},
-			path: "/request/path",
-			apiService: &apiregistration.APIService{
-				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
-				Spec: apiregistration.APIServiceSpec{
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
-					Group:    "foo",
-					Version:  "v1",
-					CABundle: testCACrt,
-				},
-				Status: apiregistration.APIServiceStatus{
-					Conditions: []apiregistration.APIServiceCondition{
-						{Type: apiregistration.Available, Status: apiregistration.ConditionTrue},
-					},
-				},
-			},
-			remoteRequestHeaderUIDFeature: false,
-			expectedStatusCode:            http.StatusOK,
-			expectedCalled:                true,
+			expectedStatusCode: http.StatusOK,
+			expectedCalled:     true,
 			expectedHeaders: map[string][]string{
 				"X-Forwarded-Proto": {"https"},
 				"X-Forwarded-Uri":   {"/request/path"},
@@ -263,14 +178,13 @@ func TestProxyHandler(t *testing.T) {
 		"proxy with user, cabundle": {
 			user: &user.DefaultInfo{
 				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
 				Groups: []string{"one", "two"},
 			},
 			path: "/request/path",
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 					Group:    "foo",
 					Version:  "v1",
 					CABundle: testCACrt,
@@ -281,15 +195,13 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			remoteRequestHeaderUIDFeature: true,
-			expectedStatusCode:            http.StatusOK,
-			expectedCalled:                true,
+			expectedStatusCode: http.StatusOK,
+			expectedCalled:     true,
 			expectedHeaders: map[string][]string{
 				"X-Forwarded-Proto": {"https"},
 				"X-Forwarded-Uri":   {"/request/path"},
 				"X-Forwarded-For":   {"127.0.0.1"},
 				"X-Remote-User":     {"username"},
-				"X-Remote-Uid":      {"6b60d791-1af9-4513-92e5-e4252a1e0a78"},
 				"User-Agent":        {"Go-http-client/1.1"},
 				"Accept-Encoding":   {"gzip"},
 				"X-Remote-Group":    {"one", "two"},
@@ -298,14 +210,13 @@ func TestProxyHandler(t *testing.T) {
 		"service unavailable": {
 			user: &user.DefaultInfo{
 				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
 				Groups: []string{"one", "two"},
 			},
 			path: "/request/path",
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 					Group:    "foo",
 					Version:  "v1",
 					CABundle: testCACrt,
@@ -316,13 +227,11 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			remoteRequestHeaderUIDFeature: true,
-			expectedStatusCode:            http.StatusServiceUnavailable,
+			expectedStatusCode: http.StatusServiceUnavailable,
 		},
 		"service unresolveable": {
 			user: &user.DefaultInfo{
 				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
 				Groups: []string{"one", "two"},
 			},
 			path:            "/request/path",
@@ -330,7 +239,7 @@ func TestProxyHandler(t *testing.T) {
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service:  &apiregistration.ServiceReference{Name: "bad-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "bad-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 					Group:    "foo",
 					Version:  "v1",
 					CABundle: testCACrt,
@@ -341,20 +250,18 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			remoteRequestHeaderUIDFeature: true,
-			expectedStatusCode:            http.StatusServiceUnavailable,
+			expectedStatusCode: http.StatusServiceUnavailable,
 		},
 		"fail on bad serving cert": {
 			user: &user.DefaultInfo{
 				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
 				Groups: []string{"one", "two"},
 			},
 			path: "/request/path",
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service: &apiregistration.ServiceReference{Port: ptr.To[int32](443)},
+					Service: &apiregistration.ServiceReference{Port: pointer.Int32Ptr(443)},
 					Group:   "foo",
 					Version: "v1",
 				},
@@ -364,20 +271,18 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			remoteRequestHeaderUIDFeature: true,
-			expectedStatusCode:            http.StatusServiceUnavailable,
+			expectedStatusCode: http.StatusServiceUnavailable,
 		},
 		"fail on bad serving cert w/o SAN and increase SAN error counter metrics": {
 			user: &user.DefaultInfo{
 				Name:   "username",
-				UID:    "6b60d791-1af9-4513-92e5-e4252a1e0a78",
 				Groups: []string{"one", "two"},
 			},
 			path: "/request/path",
 			apiService: &apiregistration.APIService{
 				ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 				Spec: apiregistration.APIServiceSpec{
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 					Group:    "foo",
 					Version:  "v1",
 					CABundle: testCACrt,
@@ -388,10 +293,9 @@ func TestProxyHandler(t *testing.T) {
 					},
 				},
 			},
-			serviceCertOverride:           svcCrtNoSAN,
-			increaseSANWarnCounter:        true,
-			remoteRequestHeaderUIDFeature: true,
-			expectedStatusCode:            http.StatusServiceUnavailable,
+			serviceCertOverride:    svcCrtNoSAN,
+			increaseSANWarnCounter: true,
+			expectedStatusCode:     http.StatusServiceUnavailable,
 		},
 	}
 
@@ -400,9 +304,7 @@ func TestProxyHandler(t *testing.T) {
 		target.Reset()
 		legacyregistry.Reset()
 
-		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RemoteRequestHeaderUID, tc.remoteRequestHeaderUIDFeature)
-
+		func() {
 			targetServer := httptest.NewUnstartedServer(target)
 			serviceCert := tc.serviceCertOverride
 			if serviceCert == nil {
@@ -423,6 +325,7 @@ func TestProxyHandler(t *testing.T) {
 			handler := &proxyHandler{
 				localDelegate:              http.NewServeMux(),
 				serviceResolver:            serviceResolver,
+				proxyTransport:             &http.Transport{},
 				proxyCurrentCertKeyContent: func() ([]byte, []byte) { return emptyCert(), emptyCert() },
 			}
 			server := httptest.NewServer(contextHandler(handler, tc.user))
@@ -436,37 +339,37 @@ func TestProxyHandler(t *testing.T) {
 
 			resp, err := http.Get(server.URL + tc.path)
 			if err != nil {
-				t.Errorf("%v", err)
+				t.Errorf("%s: %v", name, err)
 				return
 			}
 			if e, a := tc.expectedStatusCode, resp.StatusCode; e != a {
 				body, _ := httputil.DumpResponse(resp, true)
-				t.Logf("%v", string(body))
-				t.Errorf("expected %v, got %v", e, a)
+				t.Logf("%s: %v", name, string(body))
+				t.Errorf("%s: expected %v, got %v", name, e, a)
 				return
 			}
 			bytes, err := io.ReadAll(resp.Body)
 			if err != nil {
-				t.Errorf("%v", err)
+				t.Errorf("%s: %v", name, err)
 				return
 			}
 			if !strings.Contains(string(bytes), tc.expectedBody) {
-				t.Errorf("expected %q, got %q", tc.expectedBody, string(bytes))
+				t.Errorf("%s: expected %q, got %q", name, tc.expectedBody, string(bytes))
 				return
 			}
 
 			if e, a := tc.expectedCalled, target.called; e != a {
-				t.Errorf("expected %v, got %v", e, a)
+				t.Errorf("%s: expected %v, got %v", name, e, a)
 				return
 			}
 			// this varies every test
 			delete(target.headers, "X-Forwarded-Host")
 			if e, a := tc.expectedHeaders, target.headers; !reflect.DeepEqual(e, a) {
-				t.Errorf("expected != got %v", cmp.Diff(e, a))
+				t.Errorf("%s: expected %v, got %v", name, e, a)
 				return
 			}
 			if e, a := targetServer.Listener.Addr().String(), target.host; tc.expectedCalled && !reflect.DeepEqual(e, a) {
-				t.Errorf("expected %v, got %v", e, a)
+				t.Errorf("%s: expected %v, got %v", name, e, a)
 				return
 			}
 
@@ -479,7 +382,7 @@ func TestProxyHandler(t *testing.T) {
 					t.Errorf("expected the x509_missing_san_total to be 1, but it's %d", errorCounter)
 				}
 			}
-		})
+		}()
 	}
 }
 
@@ -514,10 +417,7 @@ func newBrokenDialerAndSelector() (*mockEgressDialer, *egressselector.EgressSele
 }
 
 func TestProxyUpgrade(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RemoteRequestHeaderUID, true)
-
 	upgradeUser := "upgradeUser"
-	upgradeUID := "upgradeUser-UID"
 	testcases := map[string]struct {
 		APIService        *apiregistration.APIService
 		NewEgressSelector func() (*mockEgressDialer, *egressselector.EgressSelector)
@@ -530,7 +430,7 @@ func TestProxyUpgrade(t *testing.T) {
 					CABundle: testCACrt,
 					Group:    "mygroup",
 					Version:  "v1",
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 				},
 				Status: apiregistration.APIServiceStatus{
 					Conditions: []apiregistration.APIServiceCondition{
@@ -547,7 +447,7 @@ func TestProxyUpgrade(t *testing.T) {
 					InsecureSkipTLSVerify: true,
 					Group:                 "mygroup",
 					Version:               "v1",
-					Service:               &apiregistration.ServiceReference{Name: "invalid-service", Namespace: "invalid-ns", Port: ptr.To[int32](443)},
+					Service:               &apiregistration.ServiceReference{Name: "invalid-service", Namespace: "invalid-ns", Port: pointer.Int32Ptr(443)},
 				},
 				Status: apiregistration.APIServiceStatus{
 					Conditions: []apiregistration.APIServiceCondition{
@@ -564,7 +464,7 @@ func TestProxyUpgrade(t *testing.T) {
 					CABundle: testCACrt,
 					Group:    "mygroup",
 					Version:  "v1",
-					Service:  &apiregistration.ServiceReference{Name: "invalid-service", Namespace: "invalid-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "invalid-service", Namespace: "invalid-ns", Port: pointer.Int32Ptr(443)},
 				},
 				Status: apiregistration.APIServiceStatus{
 					Conditions: []apiregistration.APIServiceCondition{
@@ -581,7 +481,7 @@ func TestProxyUpgrade(t *testing.T) {
 					CABundle: testCACrt,
 					Group:    "mygroup",
 					Version:  "v1",
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 				},
 				Status: apiregistration.APIServiceStatus{
 					Conditions: []apiregistration.APIServiceCondition{
@@ -599,7 +499,7 @@ func TestProxyUpgrade(t *testing.T) {
 					CABundle: testCACrt,
 					Group:    "mygroup",
 					Version:  "v1",
-					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To[int32](443)},
+					Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 				},
 				Status: apiregistration.APIServiceStatus{
 					Conditions: []apiregistration.APIServiceCondition{
@@ -627,10 +527,6 @@ func TestProxyUpgrade(t *testing.T) {
 				if user != upgradeUser {
 					t.Errorf("expected user %q, got %q", upgradeUser, user)
 				}
-				uid := req.Header.Get("X-Remote-Uid")
-				if uid != upgradeUID {
-					t.Errorf("expected UID %q, got %q", upgradeUID, uid)
-				}
 				body := make([]byte, 5)
 				ws.Read(body)
 				ws.Write([]byte("hello " + string(body)))
@@ -655,6 +551,7 @@ func TestProxyUpgrade(t *testing.T) {
 			serverURL, _ := url.Parse(backendServer.URL)
 			proxyHandler := &proxyHandler{
 				serviceResolver:            &mockedRouter{destinationHost: serverURL.Host},
+				proxyTransport:             &http.Transport{},
 				proxyCurrentCertKeyContent: func() ([]byte, []byte) { return emptyCert(), emptyCert() },
 			}
 
@@ -662,18 +559,11 @@ func TestProxyUpgrade(t *testing.T) {
 			var selector *egressselector.EgressSelector
 			if tc.NewEgressSelector != nil {
 				dialer, selector = tc.NewEgressSelector()
-
-				egressDialer, err := selector.Lookup(egressselector.Cluster.AsNetworkContext())
-				if err != nil {
-					t.Fatal(err)
-				}
-				if egressDialer != nil {
-					proxyHandler.proxyTransportDial = &transport.DialHolder{Dial: egressDialer}
-				}
+				proxyHandler.egressSelector = selector
 			}
 
 			proxyHandler.updateAPIService(tc.APIService)
-			aggregator := httptest.NewServer(contextHandler(proxyHandler, &user.DefaultInfo{Name: upgradeUser, UID: upgradeUID}))
+			aggregator := httptest.NewServer(contextHandler(proxyHandler, &user.DefaultInfo{Name: upgradeUser}))
 			defer aggregator.Close()
 
 			ws, err := websocket.Dial("ws://"+aggregator.Listener.Addr().String()+path, "", "http://127.0.0.1/")
@@ -851,7 +741,7 @@ func TestGetContextForNewRequest(t *testing.T) {
 		location.Path = req.URL.Path
 
 		nestedReq := req.WithContext(genericapirequest.WithRequestInfo(req.Context(), &genericapirequest.RequestInfo{Path: req.URL.Path}))
-		newReq, cancelFn := apiserverproxyutil.NewRequestForProxy(location, nestedReq)
+		newReq, cancelFn := newRequestForProxy(location, nestedReq)
 		defer cancelFn()
 
 		theproxy := proxy.NewUpgradeAwareHandler(location, server.Client().Transport, true, false, &responder{w: w})
@@ -875,116 +765,6 @@ func TestGetContextForNewRequest(t *testing.T) {
 		t.Error(string(body))
 	}
 
-}
-
-func TestTracerProvider(t *testing.T) {
-	fakeRecorder := tracetest.NewSpanRecorder()
-	otelTracer := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(fakeRecorder))
-	target := &targetHTTPHandler{}
-	user := &user.DefaultInfo{
-		Name:   "username",
-		Groups: []string{"one", "two"},
-	}
-	path := "/request/path"
-	apiService := &apiregistration.APIService{
-		ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
-		Spec: apiregistration.APIServiceSpec{
-			Service:  &apiregistration.ServiceReference{Name: "test-service", Namespace: "test-ns", Port: ptr.To(int32(443))},
-			Group:    "foo",
-			Version:  "v1",
-			CABundle: testCACrt,
-		},
-		Status: apiregistration.APIServiceStatus{
-			Conditions: []apiregistration.APIServiceCondition{
-				{Type: apiregistration.Available, Status: apiregistration.ConditionTrue},
-			},
-		},
-	}
-	targetServer := httptest.NewUnstartedServer(target)
-	serviceCert := svcCrt
-	if cert, err := tls.X509KeyPair(serviceCert, svcKey); err != nil {
-		t.Fatalf("TestTracerProvider: failed to parse key pair: %v", err)
-	} else {
-		targetServer.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
-	}
-	targetServer.StartTLS()
-	defer targetServer.Close()
-
-	serviceResolver := &mockedRouter{destinationHost: targetServer.Listener.Addr().String()}
-	handler := &proxyHandler{
-		localDelegate:              http.NewServeMux(),
-		serviceResolver:            serviceResolver,
-		proxyCurrentCertKeyContent: func() ([]byte, []byte) { return emptyCert(), emptyCert() },
-		tracerProvider:             otelTracer,
-	}
-
-	server := httptest.NewServer(contextHandler(filters.WithTracing(handler, otelTracer), user))
-	defer server.Close()
-
-	handler.updateAPIService(apiService)
-	curr := handler.handlingInfo.Load().(proxyHandlingInfo)
-	handler.handlingInfo.Store(curr)
-	var propagator propagation.TraceContext
-	req, err := http.NewRequest(http.MethodGet, server.URL+path, nil)
-	if err != nil {
-		t.Errorf("expected new request: %v", err)
-		return
-	}
-
-	t.Logf("Sending request: %v", req)
-	_, err = http.DefaultClient.Do(req)
-	if err != nil {
-		t.Errorf("http request failed: %v", err)
-		return
-	}
-
-	t.Log("Ensure the target server received the traceparent header")
-	id, ok := target.headers["Traceparent"]
-	if !ok {
-		t.Error("expected traceparent header")
-		return
-	}
-
-	t.Log("Get the span context from the traceparent header")
-	h := http.Header{
-		"Traceparent": id,
-	}
-	ctx := propagator.Extract(context.Background(), propagation.HeaderCarrier(h))
-	span := trace.SpanFromContext(ctx)
-
-	t.Log("Ensure that the span context is valid and remote")
-	if !span.SpanContext().IsValid() {
-		t.Error("expected valid span context")
-		return
-	}
-
-	if !span.SpanContext().IsRemote() {
-		t.Error("expected remote span context")
-		return
-	}
-
-	t.Log("Ensure that the span ID and trace ID match the expected values")
-	expectedSpanCtx := fakeRecorder.Ended()[0].SpanContext()
-	if expectedSpanCtx.TraceID() != span.SpanContext().TraceID() {
-		t.Errorf("expected trace id to match. expected: %v, but got %v", expectedSpanCtx.TraceID(), span.SpanContext().TraceID())
-		return
-	}
-
-	if expectedSpanCtx.SpanID() != span.SpanContext().SpanID() {
-		t.Errorf("expected span id to match. expected: %v, but got: %v", expectedSpanCtx.SpanID(), span.SpanContext().SpanID())
-		return
-	}
-
-	t.Log("Ensure that the expected spans were recorded when sending a request through the proxy")
-	expectedSpanNames := []string{"HTTP GET", "GET"}
-	spanNames := []string{}
-	for _, span := range fakeRecorder.Ended() {
-		spanNames = append(spanNames, span.Name())
-	}
-	if e, a := expectedSpanNames, spanNames; !reflect.DeepEqual(e, a) {
-		t.Errorf("expected span names %v, got %v", e, a)
-		return
-	}
 }
 
 func TestNewRequestForProxyWithAuditID(t *testing.T) {
@@ -1016,7 +796,7 @@ func TestNewRequestForProxyWithAuditID(t *testing.T) {
 				req = req.WithContext(ctx)
 			}
 
-			newReq, _ := apiserverproxyutil.NewRequestForProxy(req.URL, req)
+			newReq, _ := newRequestForProxy(req.URL, req)
 			if newReq == nil {
 				t.Fatal("expected a non nil Request object")
 			}
@@ -1080,7 +860,7 @@ func TestProxyCertReload(t *testing.T) {
 	apiService := &apiregistration.APIService{
 		ObjectMeta: metav1.ObjectMeta{Name: "v1.foo"},
 		Spec: apiregistration.APIServiceSpec{
-			Service:  &apiregistration.ServiceReference{Name: "test-service2", Namespace: "test-ns", Port: ptr.To[int32](443)},
+			Service:  &apiregistration.ServiceReference{Name: "test-service2", Namespace: "test-ns", Port: pointer.Int32Ptr(443)},
 			Group:    "foo",
 			Version:  "v1",
 			CABundle: backendCaCertificate(), // used to validate backendCertificate()

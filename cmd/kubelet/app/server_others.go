@@ -1,4 +1,5 @@
 //go:build !windows
+// +build !windows
 
 /*
 Copyright 2021 The Kubernetes Authors.
@@ -19,12 +20,11 @@ limitations under the License.
 package app
 
 import (
-	"context"
 	"fmt"
 	"os"
 )
 
-func checkPermissions(ctx context.Context) error {
+func checkPermissions() error {
 	if uid := os.Getuid(); uid != 0 {
 		return fmt.Errorf("kubelet needs to run as uid `0`. It is being run as %d", uid)
 	}

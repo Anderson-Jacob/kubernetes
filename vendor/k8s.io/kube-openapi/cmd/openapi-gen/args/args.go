@@ -18,83 +18,59 @@ package args
 
 import (
 	"fmt"
+	"path/filepath"
 
 	"github.com/spf13/pflag"
+	"k8s.io/gengo/args"
 )
 
-type Args struct {
-	OutputDir  string // must be a directory path
-	OutputPkg  string // must be a Go import-path
-	OutputFile string
-
-	GoHeaderFile string
-
-	// ReportFilename is added to Args for specifying name of report file used
+// CustomArgs is used by the gengo framework to pass args specific to this generator.
+type CustomArgs struct {
+	// ReportFilename is added to CustomArgs for specifying name of report file used
 	// by API linter. If specified, API rule violations will be printed to report file.
 	// Otherwise default value "-" will be used which indicates stdout.
 	ReportFilename string
-
-	// OutputModelNameFile is the name of the file to be generated for OpenAPI schema name
-	// accessor functions. If empty, no model name accessor functions are generated.
-	// When this is specified, the OpenAPI spec generator will use the function names
-	// instead of Go type names for schema names.
-	OutputModelNameFile string
-
-	// ReadOnlyPkgs is a list of package paths that should be treated as
-	// read-only. Model name files will not be generated for these packages.
-	// This prevents the generator from attempting to write into read-only
-	// dependency packages (e.g. in the Go module cache).
-	ReadOnlyPkgs []string
 }
 
-// New returns default arguments for the generator. Returning the arguments instead
+// NewDefaults returns default arguments for the generator. Returning the arguments instead
 // of using default flag parsing allows registering custom arguments afterwards
-func New() *Args {
-	args := &Args{}
+func NewDefaults() (*args.GeneratorArgs, *CustomArgs) {
+	// Default() sets a couple of flag default values for example the boilerplate.
+	// WithoutDefaultFlagParsing() disables implicit addition of command line flags and parsing,
+	// which allows registering custom arguments afterwards
+	genericArgs := args.Default().WithoutDefaultFlagParsing()
+	genericArgs.GoHeaderFilePath = filepath.Join(args.DefaultSourceTree(), "k8s.io/kube-openapi/boilerplate/boilerplate.go.txt")
+
+	customArgs := &CustomArgs{}
+	genericArgs.CustomArgs = customArgs
 
 	// Default value for report filename is "-", which stands for stdout
-	args.ReportFilename = "-"
+	customArgs.ReportFilename = "-"
+	// Default value for output file base name
+	genericArgs.OutputFileBaseName = "openapi_generated"
 
-	return args
+	return genericArgs, customArgs
 }
 
 // AddFlags add the generator flags to the flag set.
-func (args *Args) AddFlags(fs *pflag.FlagSet) {
-	fs.StringVar(&args.OutputDir, "output-dir", "",
-		"the base directory under which to generate results")
-	fs.StringVar(&args.OutputPkg, "output-pkg", "",
-		"the base Go import-path under which to generate results")
-	fs.StringVar(&args.OutputFile, "output-file", "generated.openapi.go",
-		"the name of the file to be generated")
-	fs.StringVar(&args.OutputModelNameFile, "output-model-name-file", "",
-		`The filename for generated model name accessor functions.
-If specified, a file with this name will be created in each package containing
-a "+k8s:openapi-model-package" tag. The generated functions return fully qualified
-model names, which are used in the OpenAPI spec as schema references instead of
-Go type names. If empty, no model name accessor functions are generated and names
-are inferred from Go type names.`)
-	fs.StringSliceVar(&args.ReadOnlyPkgs, "readonly-pkg", nil,
-		"Packages that are read-only dependencies. Model name files will not be generated "+
-			"for these packages. May be specified multiple times.")
-	fs.StringVar(&args.GoHeaderFile, "go-header-file", "",
-		"the path to a file containing boilerplate header text; the string \"YEAR\" will be replaced with the current 4-digit year")
-	fs.StringVarP(&args.ReportFilename, "report-filename", "r", args.ReportFilename,
-		"Name of report file used by API linter to print API violations. Default \"-\" stands for standard output. NOTE that if valid filename other than \"-\" is specified, API linter won't return error on detected API violations. This allows further check of existing API violations without stopping the OpenAPI generation toolchain.")
+func (c *CustomArgs) AddFlags(fs *pflag.FlagSet) {
+	fs.StringVarP(&c.ReportFilename, "report-filename", "r", c.ReportFilename, "Name of report file used by API linter to print API violations. Default \"-\" stands for standard output. NOTE that if valid filename other than \"-\" is specified, API linter won't return error on detected API violations. This allows further check of existing API violations without stopping the OpenAPI generation toolchain.")
 }
 
 // Validate checks the given arguments.
-func (args *Args) Validate() error {
-	if len(args.OutputDir) == 0 {
-		return fmt.Errorf("--output-dir must be specified")
+func Validate(genericArgs *args.GeneratorArgs) error {
+	c, ok := genericArgs.CustomArgs.(*CustomArgs)
+	if !ok {
+		return fmt.Errorf("input arguments don't contain valid custom arguments")
 	}
-	if len(args.OutputPkg) == 0 {
-		return fmt.Errorf("--output-pkg must be specified")
+	if len(c.ReportFilename) == 0 {
+		return fmt.Errorf("report filename cannot be empty. specify a valid filename or use \"-\" for stdout")
 	}
-	if len(args.OutputFile) == 0 {
-		return fmt.Errorf("--output-file must be specified")
+	if len(genericArgs.OutputFileBaseName) == 0 {
+		return fmt.Errorf("output file base name cannot be empty")
 	}
-	if len(args.ReportFilename) == 0 {
-		return fmt.Errorf("--report-filename must be specified (use \"-\" for stdout)")
+	if len(genericArgs.OutputPackagePath) == 0 {
+		return fmt.Errorf("output package cannot be empty")
 	}
 	return nil
 }

@@ -17,11 +17,13 @@ limitations under the License.
 package cache
 
 import (
+	"math/rand"
+	"os"
 	"testing"
-
-	"go.uber.org/goleak"
+	"time"
 )
 
 func TestMain(m *testing.M) {
-	goleak.VerifyTestMain(m)
+	rand.Seed(time.Now().UnixNano())
+	os.Exit(m.Run())
 }

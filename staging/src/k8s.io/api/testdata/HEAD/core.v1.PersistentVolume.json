@@ -299,13 +299,11 @@
           }
         ]
       }
-    },
-    "volumeAttributesClassName": "volumeAttributesClassNameValue"
+    }
   },
   "status": {
     "phase": "phaseValue",
     "message": "messageValue",
-    "reason": "reasonValue",
-    "lastPhaseTransitionTime": "2004-01-01T01:01:01Z"
+    "reason": "reasonValue"
   }
 }

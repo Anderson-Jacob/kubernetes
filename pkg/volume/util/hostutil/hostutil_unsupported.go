@@ -1,4 +1,5 @@
 //go:build !linux && !windows
+// +build !linux,!windows
 
 /*
 Copyright 2014 The Kubernetes Authors.
@@ -98,11 +99,5 @@ func (hu *HostUtil) GetMode(pathname string) (os.FileMode, error) {
 }
 
 func getDeviceNameFromMount(mounter mount.Interface, mountPath, pluginMountDir string) (string, error) {
-	return "", errUnsupported
-}
-
-// GetSELinuxMountContext returns value of -o context=XYZ mount option on
-// given mount point.
-func (hu *HostUtil) GetSELinuxMountContext(pathname string) (string, error) {
 	return "", errUnsupported
 }

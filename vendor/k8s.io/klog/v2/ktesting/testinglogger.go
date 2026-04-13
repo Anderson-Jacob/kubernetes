@@ -1,6 +1,6 @@
 /*
 Copyright 2019 The Kubernetes Authors.
-Copyright 2020 Intel Corporation.
+Copyright 2020 Intel Coporation.
 
 Licensed under the Apache License, Version 2.0 (the "License");
 you may not use this file except in compliance with the License.
@@ -34,10 +34,15 @@ limitations under the License.
 //
 // Serialization of the structured log parameters is done in the same way
 // as for klog.InfoS.
+//
+// # Experimental
+//
+// Notice: This package is EXPERIMENTAL and may be changed or removed in a
+// later release.
 package ktesting
 
 import (
-	"fmt"
+	"bytes"
 	"strings"
 	"sync"
 	"time"
@@ -45,14 +50,17 @@ import (
 	"github.com/go-logr/logr"
 
 	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/internal/buffer"
 	"k8s.io/klog/v2/internal/dbg"
 	"k8s.io/klog/v2/internal/serialize"
-	"k8s.io/klog/v2/internal/severity"
 	"k8s.io/klog/v2/internal/verbosity"
 )
 
 // TL is the relevant subset of testing.TB.
+//
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type TL interface {
 	Helper()
 	Log(args ...interface{})
@@ -60,24 +68,17 @@ type TL interface {
 
 // NopTL implements TL with empty stubs. It can be used when only capturing
 // output in memory is relevant.
+//
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type NopTL struct{}
 
-func (n NopTL) Helper()            {}
-func (n NopTL) Log(...interface{}) {}
+func (n NopTL) Helper()                 {}
+func (n NopTL) Log(args ...interface{}) {}
 
 var _ TL = NopTL{}
-
-// BufferTL implements TL with an in-memory buffer.
-type BufferTL struct {
-	strings.Builder
-}
-
-func (n *BufferTL) Helper() {}
-func (n *BufferTL) Log(args ...interface{}) {
-	n.Builder.WriteString(fmt.Sprintln(args...))
-}
-
-var _ TL = &BufferTL{}
 
 // NewLogger constructs a new logger for the given test interface.
 //
@@ -87,17 +88,16 @@ var _ TL = &BufferTL{}
 // that output will be printed via the global klog logger with
 // `<test name> leaked goroutine` as prefix.
 //
-// Verbosity can be modified at any time through the Config.V and
-// Config.VModule API.
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 func NewLogger(t TL, c *Config) logr.Logger {
 	l := tlogger{
 		shared: &tloggerShared{
 			t:      t,
 			config: c,
 		},
-	}
-	if c.co.anyToString != nil {
-		l.shared.formatter.AnyToStringHook = c.co.anyToString
 	}
 
 	type testCleanup interface {
@@ -116,6 +116,11 @@ func NewLogger(t TL, c *Config) logr.Logger {
 
 // Buffer stores log entries as formatted text and structured data.
 // It is safe to use this concurrently.
+//
+// # Experimental
+//
+// Notice: This interface is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type Buffer interface {
 	// String returns the log entries in a format that is similar to the
 	// klog text output.
@@ -126,10 +131,20 @@ type Buffer interface {
 }
 
 // Log contains log entries in the order in which they were generated.
+//
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type Log []LogEntry
 
 // DeepCopy returns a copy of the log. The error instance and key/value
 // pairs remain shared.
+//
+// # Experimental
+//
+// Notice: This function is EXPERIMENTAL and may be changed or removed in a
+// later release.
 func (l Log) DeepCopy() Log {
 	log := make(Log, 0, len(l))
 	log = append(log, l...)
@@ -137,6 +152,11 @@ func (l Log) DeepCopy() Log {
 }
 
 // LogEntry represents all information captured for a log entry.
+//
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type LogEntry struct {
 	// Timestamp stores the time when the log entry was created.
 	Timestamp time.Time
@@ -169,18 +189,38 @@ type LogEntry struct {
 
 // LogType determines whether a log entry was created with an Error or Info
 // call.
+//
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type LogType string
 
 const (
 	// LogError is the special value used for Error log entries.
+	//
+	// Experimental
+	//
+	// Notice: This value is EXPERIMENTAL and may be changed or removed in
+	// a later release.
 	LogError = LogType("ERROR")
 
 	// LogInfo is the special value used for Info log entries.
+	//
+	// Experimental
+	//
+	// Notice: This value is EXPERIMENTAL and may be changed or removed in
+	// a later release.
 	LogInfo = LogType("INFO")
 )
 
 // Underlier is implemented by the LogSink of this logger. It provides access
 // to additional APIs that are normally hidden behind the Logger API.
+//
+// # Experimental
+//
+// Notice: This type is EXPERIMENTAL and may be changed or removed in a
+// later release.
 type Underlier interface {
 	// GetUnderlying returns the testing instance that logging goes to.
 	// It returns nil when the test has completed already.
@@ -190,19 +230,19 @@ type Underlier interface {
 	GetBuffer() Buffer
 }
 
-type logBuffer struct {
+type buffer struct {
 	mutex sync.Mutex
 	text  strings.Builder
 	log   Log
 }
 
-func (b *logBuffer) String() string {
+func (b *buffer) String() string {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	return b.text.String()
 }
 
-func (b *logBuffer) Data() Log {
+func (b *buffer) Data() Log {
 	b.mutex.Lock()
 	defer b.mutex.Unlock()
 	return b.log.DeepCopy()
@@ -217,37 +257,20 @@ type tloggerShared struct {
 	// t gets cleared when the test is completed.
 	t TL
 
-	// The time when the test completed.
-	stopTime time.Time
-
-	// We warn once when a leaked goroutine logs after test completion.
-	//
-	// Not terminating immediately is fairly normal: many controllers
-	// log "terminating" messages while they shut down, which often is
-	// right after test completion, if that is when the test cancels the
-	// context and then doesn't wait for goroutines (which is often
-	// not possible).
-	//
-	// Therefore there is the [stopGracePeriod] during which messages get
-	// logged to the global logger without the warning.
+	// We warn once when a leaked goroutine is detected because
+	// it logs after test completion.
 	goroutineWarningDone bool
 
-	formatter serialize.Formatter
 	testName  string
 	config    *Config
-	buffer    logBuffer
+	buffer    buffer
 	callDepth int
 }
-
-// Log output of a leaked goroutine during this period after test completion
-// does not trigger the warning.
-const stopGracePeriod = 10 * time.Second
 
 func (ls *tloggerShared) stop() {
 	ls.mutex.Lock()
 	defer ls.mutex.Unlock()
 	ls.t = nil
-	ls.stopTime = time.Now()
 }
 
 // tlogger is the actual LogSink implementation.
@@ -257,8 +280,6 @@ type tlogger struct {
 	values []interface{}
 }
 
-// fallbackLogger is called while l.shared.mutex is locked and after it has
-// been determined that the original testing.TB is no longer usable.
 func (l tlogger) fallbackLogger() logr.Logger {
 	logger := klog.Background().WithValues(l.values...).WithName(l.shared.testName + " leaked goroutine")
 	if l.prefix != "" {
@@ -268,12 +289,8 @@ func (l tlogger) fallbackLogger() logr.Logger {
 	logger = logger.WithCallDepth(l.shared.callDepth + 1)
 
 	if !l.shared.goroutineWarningDone {
-		duration := time.Since(l.shared.stopTime)
-		if duration > stopGracePeriod {
-
-			logger.WithCallDepth(1).Info("WARNING: test kept at least one goroutine running after test completion", "timeSinceCompletion", duration.Round(time.Second), "callstack", string(dbg.Stacks(false)))
-			l.shared.goroutineWarningDone = true
-		}
+		logger.WithCallDepth(1).Error(nil, "WARNING: test kept at least one goroutine running after test completion", "callstack", string(dbg.Stacks(false)))
+		l.shared.goroutineWarningDone = true
 	}
 	return logger
 }
@@ -301,13 +318,14 @@ func (l tlogger) Info(level int, msg string, kvList ...interface{}) {
 	}
 
 	l.shared.t.Helper()
-	buf := buffer.GetBuffer()
-	l.shared.formatter.FormatKVs(&buf.Buffer, l.values, kvList)
-	l.log(LogInfo, msg, level, buf, nil, kvList)
+	buffer := &bytes.Buffer{}
+	merged := serialize.MergeKVs(l.values, kvList)
+	serialize.KVListFormat(buffer, merged...)
+	l.log(LogInfo, msg, level, buffer, nil, kvList)
 }
 
 func (l tlogger) Enabled(level int) bool {
-	return l.shared.config.vstate.Enabled(verbosity.Level(level), l.shared.callDepth+1)
+	return l.shared.config.vstate.Enabled(verbosity.Level(level), 1)
 }
 
 func (l tlogger) Error(err error, msg string, kvList ...interface{}) {
@@ -319,35 +337,27 @@ func (l tlogger) Error(err error, msg string, kvList ...interface{}) {
 	}
 
 	l.shared.t.Helper()
-	buf := buffer.GetBuffer()
-	var errKV []interface{}
+	buffer := &bytes.Buffer{}
 	if err != nil {
-		errKV = []interface{}{"err", err}
+		serialize.KVListFormat(buffer, "err", err)
 	}
-	l.shared.formatter.FormatKVs(&buf.Buffer, errKV, l.values, kvList)
-	l.log(LogError, msg, 0, buf, err, kvList)
+	merged := serialize.MergeKVs(l.values, kvList)
+	serialize.KVListFormat(buffer, merged...)
+	l.log(LogError, msg, 0, buffer, err, kvList)
 }
 
-func (l tlogger) log(what LogType, msg string, level int, buf *buffer.Buffer, err error, kvList []interface{}) {
+func (l tlogger) log(what LogType, msg string, level int, buffer *bytes.Buffer, err error, kvList []interface{}) {
 	l.shared.t.Helper()
-	s := severity.InfoLog
-	if what == LogError {
-		s = severity.ErrorLog
-	}
-	args := []interface{}{buf.SprintHeader(s, time.Now())}
+	args := []interface{}{what}
 	if l.prefix != "" {
 		args = append(args, l.prefix+":")
 	}
 	args = append(args, msg)
-	if buf.Len() > 0 {
+	if buffer.Len() > 0 {
 		// Skip leading space inserted by serialize.KVListFormat.
-		args = append(args, string(buf.Bytes()[1:]))
+		args = append(args, string(buffer.Bytes()[1:]))
 	}
 	l.shared.t.Log(args...)
-
-	if !l.shared.config.co.bufferLogs {
-		return
-	}
 
 	l.shared.buffer.mutex.Lock()
 	defer l.shared.buffer.mutex.Unlock()

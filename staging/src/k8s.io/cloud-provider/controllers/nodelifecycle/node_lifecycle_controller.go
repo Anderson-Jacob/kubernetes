@@ -14,14 +14,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package nodelifecycle
+package cloud
 
 import (
 	"context"
 	"errors"
 	"time"
 
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
@@ -42,8 +42,7 @@ import (
 )
 
 const (
-	deleteNodeEvent       = "DeletingNode"
-	deleteNodeFailedEvent = "DeletingNodeFailed"
+	deleteNodeEvent = "DeletingNode"
 )
 
 var ShutdownTaint = &v1.Taint{
@@ -74,6 +73,9 @@ func NewCloudNodeLifecycleController(
 	cloud cloudprovider.Interface,
 	nodeMonitorPeriod time.Duration) (*CloudNodeLifecycleController, error) {
 
+	eventBroadcaster := record.NewBroadcaster()
+	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "cloud-node-lifecycle-controller"})
+
 	if kubeClient == nil {
 		return nil, errors.New("kubernetes client is nil")
 	}
@@ -91,6 +93,8 @@ func NewCloudNodeLifecycleController(
 	c := &CloudNodeLifecycleController{
 		kubeClient:        kubeClient,
 		nodeLister:        nodeInformer.Lister(),
+		broadcaster:       eventBroadcaster,
+		recorder:          recorder,
 		cloud:             cloud,
 		nodeMonitorPeriod: nodeMonitorPeriod,
 	}
@@ -101,9 +105,6 @@ func NewCloudNodeLifecycleController(
 // Run starts the main loop for this controller. Run is blocking so should
 // be called via a goroutine
 func (c *CloudNodeLifecycleController) Run(ctx context.Context, controllerManagerMetrics *controllersmetrics.ControllerManagerMetrics) {
-	c.broadcaster = record.NewBroadcaster(record.WithContext(ctx))
-	c.recorder = c.broadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "cloud-node-lifecycle-controller"})
-
 	defer utilruntime.HandleCrash()
 	controllerManagerMetrics.ControllerStarted("cloud-node-lifecycle")
 	defer controllerManagerMetrics.ControllerStopped("cloud-node-lifecycle")
@@ -151,7 +152,7 @@ func (c *CloudNodeLifecycleController) MonitorNodes(ctx context.Context) {
 
 		// At this point the node has NotReady status, we need to check if the node has been removed
 		// from the cloud provider. If node cannot be found in cloudprovider, then delete the node
-		exists, err := c.ensureNodeExistsByProviderID(ctx, node)
+		exists, err := ensureNodeExistsByProviderID(ctx, c.cloud, node)
 		if err != nil {
 			klog.Errorf("error checking if node %s exists: %v", node.Name, err)
 			continue
@@ -163,11 +164,10 @@ func (c *CloudNodeLifecycleController) MonitorNodes(ctx context.Context) {
 			klog.V(2).Infof("deleting node since it is no longer present in cloud provider: %s", node.Name)
 
 			ref := &v1.ObjectReference{
-				APIVersion: "v1",
-				Kind:       "Node",
-				Name:       node.Name,
-				UID:        node.UID,
-				Namespace:  "",
+				Kind:      "Node",
+				Name:      node.Name,
+				UID:       types.UID(node.UID),
+				Namespace: "",
 			}
 
 			c.recorder.Eventf(ref, v1.EventTypeNormal, deleteNodeEvent,
@@ -175,14 +175,12 @@ func (c *CloudNodeLifecycleController) MonitorNodes(ctx context.Context) {
 
 			if err := c.kubeClient.CoreV1().Nodes().Delete(ctx, node.Name, metav1.DeleteOptions{}); err != nil {
 				klog.Errorf("unable to delete node %q: %v", node.Name, err)
-				c.recorder.Eventf(ref, v1.EventTypeWarning, deleteNodeFailedEvent,
-					"Failed deleting node %s: %v", node.Name, err)
 			}
 		} else {
 			// Node exists. We need to check this to get taint working in similar in all cloudproviders
 			// current problem is that shutdown nodes are not working in similar way ie. all cloudproviders
 			// does not delete node from kubernetes cluster when instance it is shutdown see issue #46442
-			shutdown, err := c.shutdownInCloudProvider(ctx, node)
+			shutdown, err := shutdownInCloudProvider(ctx, c.cloud, node)
 			if err != nil {
 				klog.Errorf("error checking if node %s is shutdown: %v", node.Name, err)
 			}
@@ -198,49 +196,18 @@ func (c *CloudNodeLifecycleController) MonitorNodes(ctx context.Context) {
 	}
 }
 
-// getProviderID returns the provider ID for the node. If Node CR has no provider ID,
-// it will be the one from the cloud provider.
-func (c *CloudNodeLifecycleController) getProviderID(ctx context.Context, node *v1.Node) (string, error) {
-	if node.Spec.ProviderID != "" {
-		return node.Spec.ProviderID, nil
-	}
-
-	if instanceV2, ok := c.cloud.InstancesV2(); ok {
-		metadata, err := instanceV2.InstanceMetadata(ctx, node)
-		if err != nil {
-			return "", err
-		}
-		return metadata.ProviderID, nil
-	}
-
-	providerID, err := cloudprovider.GetInstanceProviderID(ctx, c.cloud, types.NodeName(node.Name))
-	if err != nil {
-		return "", err
-	}
-
-	return providerID, nil
-}
-
 // shutdownInCloudProvider returns true if the node is shutdown on the cloud provider
-func (c *CloudNodeLifecycleController) shutdownInCloudProvider(ctx context.Context, node *v1.Node) (bool, error) {
-	if instanceV2, ok := c.cloud.InstancesV2(); ok {
+func shutdownInCloudProvider(ctx context.Context, cloud cloudprovider.Interface, node *v1.Node) (bool, error) {
+	if instanceV2, ok := cloud.InstancesV2(); ok {
 		return instanceV2.InstanceShutdown(ctx, node)
 	}
 
-	instances, ok := c.cloud.Instances()
+	instances, ok := cloud.Instances()
 	if !ok {
 		return false, errors.New("cloud provider does not support instances")
 	}
 
-	providerID, err := c.getProviderID(ctx, node)
-	if err != nil {
-		if err == cloudprovider.InstanceNotFound {
-			return false, nil
-		}
-		return false, err
-	}
-
-	shutdown, err := instances.InstanceShutdownByProviderID(ctx, providerID)
+	shutdown, err := instances.InstanceShutdownByProviderID(ctx, node.Spec.ProviderID)
 	if err == cloudprovider.NotImplemented {
 		return false, nil
 	}
@@ -249,22 +216,32 @@ func (c *CloudNodeLifecycleController) shutdownInCloudProvider(ctx context.Conte
 }
 
 // ensureNodeExistsByProviderID checks if the instance exists by the provider id,
-func (c *CloudNodeLifecycleController) ensureNodeExistsByProviderID(ctx context.Context, node *v1.Node) (bool, error) {
-	if instanceV2, ok := c.cloud.InstancesV2(); ok {
+// If provider id in spec is empty it calls instanceId with node name to get provider id
+func ensureNodeExistsByProviderID(ctx context.Context, cloud cloudprovider.Interface, node *v1.Node) (bool, error) {
+	if instanceV2, ok := cloud.InstancesV2(); ok {
 		return instanceV2.InstanceExists(ctx, node)
 	}
 
-	instances, ok := c.cloud.Instances()
+	instances, ok := cloud.Instances()
 	if !ok {
 		return false, errors.New("instances interface not supported in the cloud provider")
 	}
 
-	providerID, err := c.getProviderID(ctx, node)
-	if err != nil {
-		if err == cloudprovider.InstanceNotFound {
+	providerID := node.Spec.ProviderID
+	if providerID == "" {
+		var err error
+		providerID, err = instances.InstanceID(ctx, types.NodeName(node.Name))
+		if err != nil {
+			if err == cloudprovider.InstanceNotFound {
+				return false, nil
+			}
+			return false, err
+		}
+
+		if providerID == "" {
+			klog.Warningf("Cannot find valid providerID for node name %q, assuming non existence", node.Name)
 			return false, nil
 		}
-		return false, err
 	}
 
 	return instances.InstanceExistsByProviderID(ctx, providerID)

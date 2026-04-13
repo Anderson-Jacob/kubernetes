@@ -17,7 +17,6 @@ limitations under the License.
 package server
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -56,14 +55,11 @@ type AggregatorOptions struct {
 
 // NewCommandStartAggregator provides a CLI handler for 'start master' command
 // with a default AggregatorOptions.
-func NewCommandStartAggregator(ctx context.Context, defaults *AggregatorOptions) *cobra.Command {
+func NewCommandStartAggregator(defaults *AggregatorOptions, stopCh <-chan struct{}) *cobra.Command {
 	o := *defaults
 	cmd := &cobra.Command{
 		Short: "Launch a API aggregator and proxy server",
 		Long:  "Launch a API aggregator and proxy server",
-		PersistentPreRunE: func(*cobra.Command, []string) error {
-			return o.ServerRunOptions.ComponentGlobalsRegistry.Set()
-		},
 		RunE: func(c *cobra.Command, args []string) error {
 			if err := o.Complete(); err != nil {
 				return err
@@ -71,13 +67,12 @@ func NewCommandStartAggregator(ctx context.Context, defaults *AggregatorOptions)
 			if err := o.Validate(args); err != nil {
 				return err
 			}
-			if err := o.RunAggregator(c.Context()); err != nil {
+			if err := o.RunAggregator(stopCh); err != nil {
 				return err
 			}
 			return nil
 		},
 	}
-	cmd.SetContext(ctx)
 
 	o.AddFlags(cmd.Flags())
 	return cmd
@@ -120,11 +115,11 @@ func (o AggregatorOptions) Validate(args []string) error {
 
 // Complete fills in missing Options.
 func (o *AggregatorOptions) Complete() error {
-	return o.ServerRunOptions.Complete()
+	return nil
 }
 
 // RunAggregator runs the API Aggregator.
-func (o AggregatorOptions) RunAggregator(ctx context.Context) error {
+func (o AggregatorOptions) RunAggregator(stopCh <-chan struct{}) error {
 	// TODO have a "real" external address
 	if err := o.RecommendedOptions.SecureServing.MaybeDefaultWithSelfSignedCerts("localhost", nil, nil); err != nil {
 		return fmt.Errorf("error creating self-signed certificates: %v", err)
@@ -176,5 +171,5 @@ func (o AggregatorOptions) RunAggregator(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return prepared.Run(ctx)
+	return prepared.Run(stopCh)
 }

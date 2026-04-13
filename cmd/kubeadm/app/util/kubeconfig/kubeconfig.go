@@ -20,11 +20,11 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/pkg/errors"
+
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
-
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
 
 // CreateBasic creates a basic, general KubeConfig object that then can be extended
@@ -70,7 +70,7 @@ func CreateWithToken(serverURL, clusterName, userName string, caCert []byte, tok
 }
 
 // ClientSetFromFile returns a ready-to-use client from a kubeconfig file
-func ClientSetFromFile(path string) (clientset.Interface, error) {
+func ClientSetFromFile(path string) (*clientset.Clientset, error) {
 	config, err := clientcmd.LoadFromFile(path)
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to load admin kubeconfig")
@@ -79,7 +79,7 @@ func ClientSetFromFile(path string) (clientset.Interface, error) {
 }
 
 // ToClientSet converts a KubeConfig object to a client
-func ToClientSet(config *clientcmdapi.Config) (clientset.Interface, error) {
+func ToClientSet(config *clientcmdapi.Config) (*clientset.Clientset, error) {
 	overrides := clientcmd.ConfigOverrides{Timeout: "10s"}
 	clientConfig, err := clientcmd.NewDefaultClientConfig(*config, &overrides).ClientConfig()
 	if err != nil {
@@ -104,21 +104,15 @@ func WriteToDisk(filename string, kubeconfig *clientcmdapi.Config) error {
 }
 
 // GetClusterFromKubeConfig returns the default Cluster of the specified KubeConfig
-func GetClusterFromKubeConfig(config *clientcmdapi.Config) (string, *clientcmdapi.Cluster, error) {
+func GetClusterFromKubeConfig(config *clientcmdapi.Config) *clientcmdapi.Cluster {
 	// If there is an unnamed cluster object, use it
 	if config.Clusters[""] != nil {
-		return "", config.Clusters[""], nil
+		return config.Clusters[""]
 	}
-
-	currentContext := config.Contexts[config.CurrentContext]
-	if currentContext != nil {
-		if config.Clusters[currentContext.Cluster] != nil {
-			return currentContext.Cluster, config.Clusters[currentContext.Cluster], nil
-		}
-		return "", nil, errors.Errorf("no matching cluster for the current context: %s", config.CurrentContext)
+	if config.Contexts[config.CurrentContext] != nil {
+		return config.Clusters[config.Contexts[config.CurrentContext].Cluster]
 	}
-
-	return "", nil, errors.Errorf("the current context is invalid: %s", config.CurrentContext)
+	return nil
 }
 
 // HasAuthenticationCredentials returns true if the current user has valid authentication credentials for

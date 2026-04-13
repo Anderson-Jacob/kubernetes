@@ -31,14 +31,14 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/diff"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	clienttesting "k8s.io/client-go/testing"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 
 	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
 )
 
 func TestNewNodeLease(t *testing.T) {
@@ -59,7 +59,6 @@ func TestNewNodeLease(t *testing.T) {
 			desc: "nil base without node",
 			controller: &controller{
 				client:               fake.NewSimpleClientset(),
-				leaseName:            node.Name,
 				holderIdentity:       node.Name,
 				leaseDurationSeconds: 10,
 				clock:                fakeClock,
@@ -71,8 +70,8 @@ func TestNewNodeLease(t *testing.T) {
 					Namespace: corev1.NamespaceNodeLease,
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr(node.Name),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now()},
 				},
 			},
@@ -81,7 +80,6 @@ func TestNewNodeLease(t *testing.T) {
 			desc: "nil base with node",
 			controller: &controller{
 				client:               fake.NewSimpleClientset(node),
-				leaseName:            node.Name,
 				holderIdentity:       node.Name,
 				leaseDurationSeconds: 10,
 				clock:                fakeClock,
@@ -101,8 +99,8 @@ func TestNewNodeLease(t *testing.T) {
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr(node.Name),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now()},
 				},
 			},
@@ -121,8 +119,8 @@ func TestNewNodeLease(t *testing.T) {
 					Namespace: corev1.NamespaceNodeLease,
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr(node.Name),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now().Add(-10 * time.Second)},
 				},
 			},
@@ -140,8 +138,8 @@ func TestNewNodeLease(t *testing.T) {
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr(node.Name),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now()},
 				},
 			},
@@ -168,8 +166,8 @@ func TestNewNodeLease(t *testing.T) {
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr(node.Name),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now().Add(-10 * time.Second)},
 				},
 			},
@@ -187,55 +185,8 @@ func TestNewNodeLease(t *testing.T) {
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](10),
-					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now()},
-				},
-			},
-		},
-		{
-			desc: "non-nil base with owner ref, lease duration is updated",
-			controller: &controller{
-				client:               fake.NewSimpleClientset(node),
-				holderIdentity:       node.Name,
-				leaseDurationSeconds: 456,
-				clock:                fakeClock,
-			},
-			base: &coordinationv1.Lease{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      node.Name,
-					Namespace: corev1.NamespaceNodeLease,
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion: corev1.SchemeGroupVersion.WithKind("Node").Version,
-							Kind:       corev1.SchemeGroupVersion.WithKind("Node").Kind,
-							Name:       node.Name,
-							UID:        node.UID,
-						},
-					},
-				},
-				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](123),
-					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now().Add(-10 * time.Second)},
-				},
-			},
-			expect: &coordinationv1.Lease{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      node.Name,
-					Namespace: corev1.NamespaceNodeLease,
-					OwnerReferences: []metav1.OwnerReference{
-						{
-							APIVersion: corev1.SchemeGroupVersion.WithKind("Node").Version,
-							Kind:       corev1.SchemeGroupVersion.WithKind("Node").Kind,
-							Name:       node.Name,
-							UID:        node.UID,
-						},
-					},
-				},
-				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To(node.Name),
-					LeaseDurationSeconds: ptr.To[int32](456),
+					HolderIdentity:       pointer.StringPtr(node.Name),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now()},
 				},
 			},
@@ -244,15 +195,14 @@ func TestNewNodeLease(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
-			tc.controller.newLeasePostProcessFunc = setNodeOwnerFunc(logger, tc.controller.client, node.Name)
+			tc.controller.newLeasePostProcessFunc = setNodeOwnerFunc(tc.controller.client, node.Name)
 			tc.controller.leaseNamespace = corev1.NamespaceNodeLease
 			newLease, _ := tc.controller.newLease(tc.base)
 			if newLease == tc.base {
 				t.Fatalf("the new lease must be newly allocated, but got same address as base")
 			}
 			if !apiequality.Semantic.DeepEqual(tc.expect, newLease) {
-				t.Errorf("expected %#v, got %#v", tc.expect, newLease)
+				t.Errorf("unexpected result from newLease: %s", diff.ObjectDiff(tc.expect, newLease))
 			}
 		})
 	}
@@ -274,7 +224,6 @@ func TestRetryUpdateNodeLease(t *testing.T) {
 		getReactor                 func(action clienttesting.Action) (bool, runtime.Object, error)
 		onRepeatedHeartbeatFailure func()
 		expectErr                  bool
-		client                     *fake.Clientset
 	}{
 		{
 			desc: "no errors",
@@ -284,7 +233,6 @@ func TestRetryUpdateNodeLease(t *testing.T) {
 			getReactor:                 nil,
 			onRepeatedHeartbeatFailure: nil,
 			expectErr:                  false,
-			client:                     fake.NewSimpleClientset(node),
 		},
 		{
 			desc: "connection errors",
@@ -294,7 +242,6 @@ func TestRetryUpdateNodeLease(t *testing.T) {
 			getReactor:                 nil,
 			onRepeatedHeartbeatFailure: nil,
 			expectErr:                  true,
-			client:                     fake.NewSimpleClientset(node),
 		},
 		{
 			desc: "optimistic lock errors",
@@ -317,24 +264,11 @@ func TestRetryUpdateNodeLease(t *testing.T) {
 			},
 			onRepeatedHeartbeatFailure: func() { t.Fatalf("onRepeatedHeartbeatFailure called") },
 			expectErr:                  false,
-			client:                     fake.NewSimpleClientset(node),
-		},
-		{
-			desc: "node not found errors",
-			updateReactor: func(action clienttesting.Action) (bool, runtime.Object, error) {
-				t.Fatalf("lease was updated when node does not exist!")
-				return true, nil, nil
-			},
-			getReactor:                 nil,
-			onRepeatedHeartbeatFailure: nil,
-			expectErr:                  true,
-			client:                     fake.NewSimpleClientset(),
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
-			logger, ctx := ktesting.NewTestContext(t)
-			cl := tc.client
+			cl := fake.NewSimpleClientset(node)
 			if tc.updateReactor != nil {
 				cl.PrependReactor("update", "leases", tc.updateReactor)
 			}
@@ -349,9 +283,9 @@ func TestRetryUpdateNodeLease(t *testing.T) {
 				leaseNamespace:             corev1.NamespaceNodeLease,
 				leaseDurationSeconds:       10,
 				onRepeatedHeartbeatFailure: tc.onRepeatedHeartbeatFailure,
-				newLeasePostProcessFunc:    setNodeOwnerFunc(logger, cl, node.Name),
+				newLeasePostProcessFunc:    setNodeOwnerFunc(cl, node.Name),
 			}
-			if err := c.retryUpdateLease(ctx, nil); tc.expectErr != (err != nil) {
+			if err := c.retryUpdateLease(nil); tc.expectErr != (err != nil) {
 				t.Fatalf("got %v, expected %v", err != nil, tc.expectErr)
 			}
 		})
@@ -469,7 +403,6 @@ func TestUpdateUsingLatestLease(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.desc, func(t *testing.T) {
-			logger, ctx := ktesting.NewTestContext(t)
 			cl := fake.NewSimpleClientset(tc.existingObjs...)
 			if tc.updateReactor != nil {
 				cl.PrependReactor("update", "leases", tc.updateReactor)
@@ -488,10 +421,10 @@ func TestUpdateUsingLatestLease(t *testing.T) {
 				leaseNamespace:          corev1.NamespaceNodeLease,
 				leaseDurationSeconds:    10,
 				latestLease:             tc.latestLease,
-				newLeasePostProcessFunc: setNodeOwnerFunc(logger, cl, node.Name),
+				newLeasePostProcessFunc: setNodeOwnerFunc(cl, node.Name),
 			}
 
-			c.sync(ctx)
+			c.sync()
 
 			if tc.expectLatestLease {
 				if tc.expectLeaseResourceVersion != c.latestLease.ResourceVersion {
@@ -508,7 +441,7 @@ func TestUpdateUsingLatestLease(t *testing.T) {
 
 // setNodeOwnerFunc helps construct a newLeasePostProcessFunc which sets
 // a node OwnerReference to the given lease object
-func setNodeOwnerFunc(logger klog.Logger, c clientset.Interface, nodeName string) func(lease *coordinationv1.Lease) error {
+func setNodeOwnerFunc(c clientset.Interface, nodeName string) func(lease *coordinationv1.Lease) error {
 	return func(lease *coordinationv1.Lease) error {
 		// Setting owner reference needs node's UID. Note that it is different from
 		// kubelet.nodeRef.UID. When lease is initially created, it is possible that
@@ -525,7 +458,7 @@ func setNodeOwnerFunc(logger klog.Logger, c clientset.Interface, nodeName string
 					},
 				}
 			} else {
-				logger.Error(err, "failed to get node when trying to set owner ref to the node lease", "node", nodeName)
+				klog.Errorf("failed to get node %q when trying to set owner ref to the node lease: %v", nodeName, err)
 				return err
 			}
 		}

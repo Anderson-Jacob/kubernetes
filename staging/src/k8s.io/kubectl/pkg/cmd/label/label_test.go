@@ -19,19 +19,20 @@ package label
 import (
 	"bytes"
 	"fmt"
-	"io"
+	"io/ioutil"
 	"net/http"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/google/go-cmp/cmp"
 
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/apimachinery/pkg/util/json"
+	sptest "k8s.io/apimachinery/pkg/util/strategicpatch/testing"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/rest/fake"
 	cmdtesting "k8s.io/kubectl/pkg/cmd/testing"
@@ -278,7 +279,7 @@ func TestLabelFunc(t *testing.T) {
 		},
 	}
 	for _, test := range tests {
-		_, _, err := labelFunc(test.obj, test.overwrite, test.version, test.labels, test.remove)
+		err := labelFunc(test.obj, test.overwrite, test.version, test.labels, test.remove)
 		if test.expectErr != "" {
 			if err == nil {
 				t.Errorf("unexpected non-error: %v", test)
@@ -292,7 +293,7 @@ func TestLabelFunc(t *testing.T) {
 			t.Errorf("unexpected error: %v %v", err, test)
 		}
 		if !reflect.DeepEqual(test.obj, test.expected) {
-			t.Errorf("unexpected Pod object:\n%s", cmp.Diff(test.expected, test.obj))
+			t.Errorf("expected: %v, got %v", test.expected, test.obj)
 		}
 	}
 }
@@ -300,6 +301,7 @@ func TestLabelFunc(t *testing.T) {
 func TestLabelErrors(t *testing.T) {
 	testCases := map[string]struct {
 		args  []string
+		flags map[string]string
 		errFn func(error) bool
 	}{
 		"no args": {
@@ -347,12 +349,15 @@ func TestLabelErrors(t *testing.T) {
 
 			tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-			ioStreams, _, _, _ := genericiooptions.NewTestIOStreams()
+			ioStreams, _, _, _ := genericclioptions.NewTestIOStreams()
 			buf := bytes.NewBuffer([]byte{})
 			cmd := NewCmdLabel(tf, ioStreams)
 			cmd.SetOut(buf)
 			cmd.SetErr(buf)
 
+			for k, v := range testCase.flags {
+				cmd.Flags().Set(k, v)
+			}
 			opts := NewLabelOptions(ioStreams)
 			err := opts.Complete(tf, cmd, testCase.args)
 			if err == nil {
@@ -366,7 +371,7 @@ func TestLabelErrors(t *testing.T) {
 				return
 			}
 			if buf.Len() > 0 {
-				t.Errorf("buffer should be empty: %s", buf.String())
+				t.Errorf("buffer should be empty: %s", string(buf.Bytes()))
 			}
 		})
 	}
@@ -407,7 +412,7 @@ func TestLabelForResourceFromFile(t *testing.T) {
 	}
 	tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-	ioStreams, _, buf, _ := genericiooptions.NewTestIOStreams()
+	ioStreams, _, buf, _ := genericclioptions.NewTestIOStreams()
 	cmd := NewCmdLabel(tf, ioStreams)
 	opts := NewLabelOptions(ioStreams)
 	opts.Filenames = []string{"../../../testdata/controller.yaml"}
@@ -439,7 +444,7 @@ func TestLabelLocal(t *testing.T) {
 	}
 	tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-	ioStreams, _, buf, _ := genericiooptions.NewTestIOStreams()
+	ioStreams, _, buf, _ := genericclioptions.NewTestIOStreams()
 	cmd := NewCmdLabel(tf, ioStreams)
 	opts := NewLabelOptions(ioStreams)
 	opts.Filenames = []string{"../../../testdata/controller.yaml"}
@@ -496,7 +501,7 @@ func TestLabelMultipleObjects(t *testing.T) {
 	}
 	tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-	ioStreams, _, buf, _ := genericiooptions.NewTestIOStreams()
+	ioStreams, _, buf, _ := genericclioptions.NewTestIOStreams()
 	opts := NewLabelOptions(ioStreams)
 	opts.all = true
 	cmd := NewCmdLabel(tf, ioStreams)
@@ -530,7 +535,7 @@ func TestLabelResourceVersion(t *testing.T) {
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     cmdtesting.DefaultHeader(),
-						Body: io.NopCloser(bytes.NewBufferString(
+						Body: ioutil.NopCloser(bytes.NewBufferString(
 							`{"kind":"Pod","apiVersion":"v1","metadata":{"name":"foo","namespace":"test","resourceVersion":"10"}}`,
 						))}, nil
 				default:
@@ -540,7 +545,7 @@ func TestLabelResourceVersion(t *testing.T) {
 			case "PATCH":
 				switch req.URL.Path {
 				case "/namespaces/test/pods/foo":
-					body, err := io.ReadAll(req.Body)
+					body, err := ioutil.ReadAll(req.Body)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -550,7 +555,7 @@ func TestLabelResourceVersion(t *testing.T) {
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     cmdtesting.DefaultHeader(),
-						Body: io.NopCloser(bytes.NewBufferString(
+						Body: ioutil.NopCloser(bytes.NewBufferString(
 							`{"kind":"Pod","apiVersion":"v1","metadata":{"name":"foo","namespace":"test","resourceVersion":"11"}}`,
 						))}, nil
 				default:
@@ -565,7 +570,7 @@ func TestLabelResourceVersion(t *testing.T) {
 	}
 	tf.ClientConfigVal = cmdtesting.DefaultClientConfig()
 
-	iostreams, _, bufOut, _ := genericiooptions.NewTestIOStreams()
+	iostreams, _, bufOut, _ := genericclioptions.NewTestIOStreams()
 	cmd := NewCmdLabel(tf, iostreams)
 	cmd.SetOut(bufOut)
 	cmd.SetErr(bufOut)
@@ -587,6 +592,9 @@ func TestRunLabelMsg(t *testing.T) {
 	tf := cmdtesting.NewTestFactory().WithNamespace("test")
 	defer tf.Cleanup()
 
+	fakeSchema := sptest.Fake{Path: filepath.Join("..", "..", "..", "testdata", "openapi", "swagger.json")}
+	tf.FakeOpenAPIGetter = &fakeSchema
+
 	tf.UnstructuredClient = &fake.RESTClient{
 		GroupVersion:         schema.GroupVersion{Group: "testgroup", Version: "v1"},
 		NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
@@ -598,7 +606,7 @@ func TestRunLabelMsg(t *testing.T) {
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     cmdtesting.DefaultHeader(),
-						Body: io.NopCloser(bytes.NewBufferString(
+						Body: ioutil.NopCloser(bytes.NewBufferString(
 							`{"kind":"Pod","apiVersion":"v1","metadata":{"name":"foo","namespace":"test","labels":{"existing":"abc"}}}`,
 						))}, nil
 				default:
@@ -611,7 +619,7 @@ func TestRunLabelMsg(t *testing.T) {
 					return &http.Response{
 						StatusCode: http.StatusOK,
 						Header:     cmdtesting.DefaultHeader(),
-						Body: io.NopCloser(bytes.NewBufferString(
+						Body: ioutil.NopCloser(bytes.NewBufferString(
 							`{"kind":"Pod","apiVersion":"v1","metadata":{"name":"foo","namespace":"test","labels":{"existing":"abc"}}}`,
 						))}, nil
 				default:
@@ -690,7 +698,7 @@ pod/foo not labeled
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			iostreams, _, bufOut, _ := genericiooptions.NewTestIOStreams()
+			iostreams, _, bufOut, _ := genericclioptions.NewTestIOStreams()
 			cmd := NewCmdLabel(tf, iostreams)
 			cmd.SetOut(bufOut)
 			cmd.SetErr(bufOut)
@@ -730,7 +738,6 @@ pod/foo not labeled
 
 func TestLabelMsg(t *testing.T) {
 	tests := []struct {
-		name            string
 		obj             runtime.Object
 		overwrite       bool
 		resourceVersion string
@@ -741,7 +748,6 @@ func TestLabelMsg(t *testing.T) {
 		expectErr       bool
 	}{
 		{
-			name: "add existing label with the same value noop",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"a": "b"},
@@ -751,7 +757,6 @@ func TestLabelMsg(t *testing.T) {
 			expectMsg: MsgNotLabeled,
 		},
 		{
-			name: "add first label",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{},
 			},
@@ -764,7 +769,6 @@ func TestLabelMsg(t *testing.T) {
 			expectMsg: MsgLabeled,
 		},
 		{
-			name: "overwrite existing label",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"a": "b"},
@@ -780,7 +784,6 @@ func TestLabelMsg(t *testing.T) {
 			expectMsg: MsgLabeled,
 		},
 		{
-			name: "add another label",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"a": "b"},
@@ -795,7 +798,6 @@ func TestLabelMsg(t *testing.T) {
 			expectMsg: MsgLabeled,
 		},
 		{
-			name: "add another label use resource version",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"a": "b"},
@@ -812,7 +814,6 @@ func TestLabelMsg(t *testing.T) {
 			expectMsg: MsgLabeled,
 		},
 		{
-			name: "remove the only label",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"a": "b"},
@@ -828,7 +829,6 @@ func TestLabelMsg(t *testing.T) {
 			expectMsg: MsgUnLabeled,
 		},
 		{
-			name: "both add and remove labels",
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"a": "b", "c": "d"},
@@ -844,10 +844,26 @@ func TestLabelMsg(t *testing.T) {
 					},
 				},
 			},
-			expectMsg: MsgModified,
+			expectMsg: MsgLabeled,
 		},
 		{
-			name: "reject modification when overwrite unset",
+			obj: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{"status": "unhealthy"},
+				},
+			},
+			labels:    map[string]string{"status": "healthy"},
+			overwrite: true,
+			expectObj: &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Labels: map[string]string{
+						"status": "healthy",
+					},
+				},
+			},
+			expectMsg: MsgLabeled,
+		},
+		{
 			obj: &v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{"status": "unhealthy"},
@@ -862,27 +878,34 @@ func TestLabelMsg(t *testing.T) {
 					},
 				},
 			},
+			expectMsg: MsgNotLabeled,
 			expectErr: true,
 		},
 	}
 
 	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			added, removed, err := labelFunc(test.obj, test.overwrite, test.resourceVersion, test.labels, test.remove)
-			if test.expectErr {
-				if err == nil {
-					t.Errorf("unexpected non-error: %v", test)
-				}
-				return
-			}
-			if !test.expectErr && err != nil {
-				t.Errorf("unexpected error: %v %v", err, test)
-			}
+		oldData, err := json.Marshal(test.obj)
+		if err != nil {
+			t.Errorf("unexpected error: %v %v", err, test)
+		}
 
-			dataChangeMsg := updateDataChangeMsg(added, removed)
-			if dataChangeMsg != test.expectMsg {
-				t.Errorf("unexpected dataChangeMsg: expected = %v; got = %v (test %#v)", test.expectMsg, dataChangeMsg, test)
-			}
-		})
+		err = labelFunc(test.obj, test.overwrite, test.resourceVersion, test.labels, test.remove)
+		if test.expectErr && err == nil {
+			t.Errorf("unexpected non-error: %v", test)
+			continue
+		}
+		if !test.expectErr && err != nil {
+			t.Errorf("unexpected error: %v %v", err, test)
+		}
+
+		newObj, err := json.Marshal(test.obj)
+		if err != nil {
+			t.Errorf("unexpected error: %v %v", err, test)
+		}
+
+		dataChangeMsg := updateDataChangeMsg(oldData, newObj, test.overwrite)
+		if dataChangeMsg != test.expectMsg {
+			t.Errorf("unexpected dataChangeMsg: %v != %v, %v", dataChangeMsg, test.expectMsg, test)
+		}
 	}
 }

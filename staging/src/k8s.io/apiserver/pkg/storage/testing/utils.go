@@ -22,17 +22,13 @@ import (
 	"fmt"
 	"path"
 	"reflect"
-	"strconv"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"k8s.io/apimachinery/pkg/api/meta"
-	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/fields"
-	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
@@ -40,6 +36,11 @@ import (
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/value"
 )
+
+// CreateObj will create a single object using the storage interface.
+func CreateObj(helper storage.Interface, name string, obj, out runtime.Object, ttl uint64) error {
+	return helper.Create(context.TODO(), name, obj, out, ttl)
+}
 
 // CreateObjList will create a list from the array of objects.
 func CreateObjList(prefix string, helper storage.Interface, items []runtime.Object) error {
@@ -49,7 +50,7 @@ func CreateObjList(prefix string, helper storage.Interface, items []runtime.Obje
 		if err != nil {
 			return err
 		}
-		err = helper.Create(context.Background(), path.Join(prefix, meta.GetName()), obj, obj, 0)
+		err = CreateObj(helper, path.Join(prefix, meta.GetName()), obj, obj, 0)
 		if err != nil {
 			return err
 		}
@@ -81,18 +82,18 @@ func DeepEqualSafePodSpec() example.PodSpec {
 	}
 }
 
-func computePodKey(obj *example.Pod) string {
-	return fmt.Sprintf("/pods/%s/%s", obj.Namespace, obj.Name)
+// TestPropagateStore helps propagates store with objects, automates key generation, and returns
+// keys and stored objects.
+func TestPropagateStore(ctx context.Context, t *testing.T, store storage.Interface, obj *example.Pod) (string, *example.Pod) {
+	// Setup store with a key and grab the output for returning.
+	key := fmt.Sprintf("/%s/%s", obj.Namespace, obj.Name)
+	return key, TestPropagateStoreWithKey(ctx, t, store, key, obj)
 }
 
-// testPropagateStore helps propagates store with objects, automates key generation, and returns
-// keys and stored objects.
-func testPropagateStore(ctx context.Context, t *testing.T, store storage.Interface, obj *example.Pod) (string, *example.Pod) {
-	// Setup store with a key and grab the output for returning.
-	key := computePodKey(obj)
-
+// TestPropagateStoreWithKey helps propagate store with objects, the given object will be stored at the specified key.
+func TestPropagateStoreWithKey(ctx context.Context, t *testing.T, store storage.Interface, key string, obj *example.Pod) *example.Pod {
 	// Setup store with the specified key and grab the output for returning.
-	err := store.Delete(ctx, key, &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+	err := store.Delete(ctx, key, &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil)
 	if err != nil && !storage.IsNotFound(err) {
 		t.Fatalf("Cleanup failed: %v", err)
 	}
@@ -100,16 +101,16 @@ func testPropagateStore(ctx context.Context, t *testing.T, store storage.Interfa
 	if err := store.Create(ctx, key, obj, setOutput, 0); err != nil {
 		t.Fatalf("Set failed: %v", err)
 	}
-	return key, setOutput
+	return setOutput
 }
 
-func expectNoDiff(t *testing.T, msg string, expected, actual interface{}) {
+func ExpectNoDiff(t *testing.T, msg string, expected, got interface{}) {
 	t.Helper()
-	if !reflect.DeepEqual(expected, actual) {
-		if diff := cmp.Diff(expected, actual); diff != "" {
+	if !reflect.DeepEqual(expected, got) {
+		if diff := cmp.Diff(expected, got); diff != "" {
 			t.Errorf("%s: %s", msg, diff)
 		} else {
-			t.Errorf("%s:\nexpected: %#v\ngot: %#v", msg, expected, actual)
+			t.Errorf("%s:\nexpected: %#v\ngot: %#v", msg, expected, got)
 		}
 	}
 }
@@ -134,7 +135,7 @@ func ExpectContains(t *testing.T, msg string, expectedList []interface{}, got in
 
 const dummyPrefix = "adapter"
 
-func encodeContinueOrDie(key string, resourceVersion int64) string {
+func EncodeContinueOrDie(key string, resourceVersion int64) string {
 	token, err := storage.EncodeContinue(dummyPrefix+key, dummyPrefix, resourceVersion)
 	if err != nil {
 		panic(err)
@@ -142,7 +143,7 @@ func encodeContinueOrDie(key string, resourceVersion int64) string {
 	return token
 }
 
-func testCheckEventType(t *testing.T, w watch.Interface, expectEventType watch.EventType) {
+func TestCheckEventType(t *testing.T, expectEventType watch.EventType, w watch.Interface) {
 	select {
 	case res := <-w.ResultChan():
 		if res.Type != expectEventType {
@@ -153,56 +154,29 @@ func testCheckEventType(t *testing.T, w watch.Interface, expectEventType watch.E
 	}
 }
 
-func testCheckResult(t *testing.T, w watch.Interface, expectEvent watch.Event) {
-	testCheckResultFunc(t, w, func(actualEvent watch.Event) {
-		expectNoDiff(t, "incorrect event", expectEvent, actualEvent)
+func TestCheckResult(t *testing.T, expectEventType watch.EventType, w watch.Interface, expectObj *example.Pod) {
+	TestCheckResultFunc(t, expectEventType, w, func(object runtime.Object) error {
+		ExpectNoDiff(t, "incorrect object", expectObj, object)
+		return nil
 	})
 }
 
-func testCheckResultFunc(t *testing.T, w watch.Interface, check func(actualEvent watch.Event)) {
+func TestCheckResultFunc(t *testing.T, expectEventType watch.EventType, w watch.Interface, check func(object runtime.Object) error) {
 	select {
 	case res := <-w.ResultChan():
-		obj := res.Object
-		if co, ok := obj.(runtime.CacheableObject); ok {
-			res.Object = co.GetObject()
+		if res.Type != expectEventType {
+			t.Errorf("event type want=%v, get=%v", expectEventType, res.Type)
+			return
 		}
-		check(res)
+		if err := check(res.Object); err != nil {
+			t.Error(err)
+		}
 	case <-time.After(wait.ForeverTestTimeout):
 		t.Errorf("time out after waiting %v on ResultChan", wait.ForeverTestTimeout)
 	}
 }
 
-func testCheckResultWithIgnoreFunc(t *testing.T, w watch.Interface, expectedEvents []watch.Event, ignore func(watch.Event) bool) {
-	checkIndex := 0
-	for {
-		select {
-		case event := <-w.ResultChan():
-			obj := event.Object
-			if co, ok := obj.(runtime.CacheableObject); ok {
-				event.Object = co.GetObject()
-			}
-			if ignore != nil && ignore(event) {
-				continue
-			}
-			if checkIndex < len(expectedEvents) {
-				expectNoDiff(t, "incorrect event", expectedEvents[checkIndex], event)
-				checkIndex++
-			} else {
-				t.Fatalf("cannot receive correct event, expect no event, but get a event: %+v", event)
-			}
-		case <-time.After(150 * time.Millisecond):
-			// wait 150ms forcibly in order to receive watchEvents including bookmark event.
-			// we cannot guarantee that we will receive all bookmark events within 150ms,
-			// but too large timeout value will lead to exceed the timeout of package test.
-			if checkIndex < len(expectedEvents) {
-				t.Fatalf("cannot receive enough events within specific time, rest expected events: %+v", expectedEvents[checkIndex:])
-			}
-			return
-		}
-	}
-}
-
-func testCheckStop(t *testing.T, w watch.Interface) {
+func TestCheckStop(t *testing.T, w watch.Interface) {
 	select {
 	case e, ok := <-w.ResultChan():
 		if ok {
@@ -220,36 +194,10 @@ func testCheckStop(t *testing.T, w watch.Interface) {
 	}
 }
 
-func TestCheckResultsInStrictOrder(t *testing.T, w watch.Interface, expectedEvents []watch.Event) {
-	for _, expectedEvent := range expectedEvents {
-		testCheckResult(t, w, expectedEvent)
-	}
-}
-
-func TestCheckNoMoreResultsWithIgnoreFunc(t *testing.T, w watch.Interface, ignore func(watch.Event) bool) {
-	select {
-	case e := <-w.ResultChan():
-		if ignore == nil || !ignore(e) {
-			t.Errorf("Unexpected: %#v event received, expected no events", e)
-		}
-	// We consciously make the timeout short here to speed up tests.
-	case <-time.After(100 * time.Millisecond):
-		return
-	}
-}
-
-func toInterfaceSlice[T any](s []T) []interface{} {
-	result := make([]interface{}, len(s))
-	for i, v := range s {
-		result[i] = v
-	}
-	return result
-}
-
-// resourceVersionNotOlderThan returns a function to validate resource versions. Resource versions
+// ResourceVersionNotOlderThan returns a function to validate resource versions. Resource versions
 // referring to points in logical time before the sentinel generate an error. All logical times as
 // new as the sentinel or newer generate no error.
-func resourceVersionNotOlderThan(sentinel string) func(string) error {
+func ResourceVersionNotOlderThan(sentinel string) func(string) error {
 	return func(resourceVersion string) error {
 		objectVersioner := storage.APIObjectVersioner{}
 		actualRV, err := objectVersioner.ParseResourceVersion(resourceVersion)
@@ -265,36 +213,6 @@ func resourceVersionNotOlderThan(sentinel string) func(string) error {
 		}
 		return nil
 	}
-}
-
-// StorageInjectingListErrors injects a dummy error for first N GetList calls.
-type StorageInjectingListErrors struct {
-	storage.Interface
-
-	lock   sync.Mutex
-	Errors int
-}
-
-func (s *StorageInjectingListErrors) GetList(ctx context.Context, key string, opts storage.ListOptions, listObj runtime.Object) error {
-	err := func() error {
-		s.lock.Lock()
-		defer s.lock.Unlock()
-		if s.Errors > 0 {
-			s.Errors--
-			return fmt.Errorf("injected error")
-		}
-		return nil
-	}()
-	if err != nil {
-		return err
-	}
-	return s.Interface.GetList(ctx, key, opts, listObj)
-}
-
-func (s *StorageInjectingListErrors) ErrorsConsumed() (bool, error) {
-	s.lock.Lock()
-	defer s.lock.Unlock()
-	return s.Errors == 0, nil
 }
 
 // PrefixTransformer adds and verifies that all data has the correct prefix on its way in and out.
@@ -377,65 +295,4 @@ func (ft *failingTransformer) TransformFromStorage(ctx context.Context, data []b
 
 func (ft *failingTransformer) TransformToStorage(ctx context.Context, data []byte, dataCtx value.Context) ([]byte, error) {
 	return data, nil
-}
-
-type sortablePodList []example.Pod
-
-func (s sortablePodList) Len() int {
-	return len(s)
-}
-
-func (s sortablePodList) Less(i, j int) bool {
-	return computePodKey(&s[i]) < computePodKey(&s[j])
-}
-
-func (s sortablePodList) Swap(i, j int) {
-	s[i], s[j] = s[j], s[i]
-}
-
-func CreatePodPredicate(field fields.Selector, namespaceScoped bool, indexField []string) storage.SelectionPredicate {
-	return storage.SelectionPredicate{
-		Label:       labels.Everything(),
-		Field:       field,
-		GetAttrs:    determinePodGetAttrFunc(namespaceScoped, indexField),
-		IndexFields: indexField,
-	}
-}
-
-func determinePodGetAttrFunc(namespaceScoped bool, indexField []string) storage.AttrFunc {
-	if indexField != nil {
-		if namespaceScoped {
-			return namespacedScopedNodeNameAttrFunc
-		}
-		return clusterScopedNodeNameAttrFunc
-	}
-	if namespaceScoped {
-		return storage.DefaultNamespaceScopedAttr
-	}
-	return storage.DefaultClusterScopedAttr
-}
-
-func namespacedScopedNodeNameAttrFunc(obj runtime.Object) (labels.Set, fields.Set, error) {
-	pod := obj.(*example.Pod)
-	return nil, fields.Set{
-		"spec.nodeName":      pod.Spec.NodeName,
-		"metadata.name":      pod.ObjectMeta.Name,
-		"metadata.namespace": pod.ObjectMeta.Namespace,
-	}, nil
-}
-
-func clusterScopedNodeNameAttrFunc(obj runtime.Object) (labels.Set, fields.Set, error) {
-	pod := obj.(*example.Pod)
-	return nil, fields.Set{
-		"spec.nodeName": pod.Spec.NodeName,
-		"metadata.name": pod.ObjectMeta.Name,
-	}, nil
-}
-
-func mustAtoi(str string) int {
-	result, err := strconv.Atoi(str)
-	if err != nil {
-		panic(err)
-	}
-	return result
 }

@@ -25,17 +25,17 @@ import (
 	"testing"
 	"time"
 
-	openapi_v2 "github.com/google/gnostic-models/openapiv2"
+	openapi_v2 "github.com/google/gnostic/openapiv2"
 	"github.com/google/go-cmp/cmp"
-	"sigs.k8s.io/randfill"
+	fuzz "github.com/google/gofuzz"
+	"gopkg.in/yaml.v2"
 
-	yaml "go.yaml.in/yaml/v2"
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
 	structuralschema "k8s.io/apiextensions-apiserver/pkg/apiserver/schema"
 	"k8s.io/kube-openapi/pkg/util/proto"
 	"k8s.io/kube-openapi/pkg/validation/spec"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 func Test_ConvertJSONSchemaPropsToOpenAPIv2Schema(t *testing.T) {
@@ -632,6 +632,7 @@ func Test_ConvertJSONSchemaPropsToOpenAPIv2SchemaByType(t *testing.T) {
 			},
 			expected: new(spec.Schema).
 				WithExternalDocs(testStr, testStr2),
+			expectDiff: true,
 		},
 		{
 			name: "example",
@@ -640,11 +641,12 @@ func Test_ConvertJSONSchemaPropsToOpenAPIv2SchemaByType(t *testing.T) {
 			},
 			expected: new(spec.Schema).
 				WithExample(testStr),
+			expectDiff: true,
 		},
 		{
 			name: "preserve-unknown-fields in arrays",
 			in: &apiextensions.JSONSchemaProps{
-				XPreserveUnknownFields: ptr.To(true),
+				XPreserveUnknownFields: pointer.BoolPtr(true),
 				Type:                   "array",
 				Items: &apiextensions.JSONSchemaPropsOrArray{Schema: &apiextensions.JSONSchemaProps{
 					Type: "string",
@@ -655,7 +657,7 @@ func Test_ConvertJSONSchemaPropsToOpenAPIv2SchemaByType(t *testing.T) {
 		{
 			name: "preserve-unknown-fields in objects",
 			in: &apiextensions.JSONSchemaProps{
-				XPreserveUnknownFields: ptr.To(true),
+				XPreserveUnknownFields: pointer.BoolPtr(true),
 				Type:                   "object",
 				Properties: map[string]apiextensions.JSONSchemaProps{
 					"foo": {
@@ -702,15 +704,15 @@ func refEqual(x spec.Ref, y spec.Ref) bool {
 func TestKubeOpenapiRejectionFiltering(t *testing.T) {
 	// 1000 iterations runs for ~2 seconds with race detection enabled
 	for i := 0; i < 1000; i++ {
-		f := randfill.New()
+		f := fuzz.New()
 		seed := time.Now().UnixNano()
 		randSource := rand.New(rand.NewSource(seed))
 		f.RandSource(randSource)
 		t.Logf("iteration %d with seed %d", i, seed)
 
-		fuzzFuncs(f, func(ref *spec.Ref, c randfill.Continue, visible bool) {
+		fuzzFuncs(f, func(ref *spec.Ref, c fuzz.Continue, visible bool) {
 			var url string
-			if c.Bool() {
+			if c.RandBool() {
 				url = fmt.Sprintf("http://%d", c.Intn(100000))
 			} else {
 				url = "#/definitions/test"
@@ -724,7 +726,7 @@ func TestKubeOpenapiRejectionFiltering(t *testing.T) {
 
 		// create go-openapi object and fuzz it (we start here because we have the powerful fuzzer already
 		s := &spec.Schema{}
-		f.Fill(s)
+		f.Fuzz(s)
 
 		// convert to apiextensions v1beta1
 		bs, err := json.Marshal(s)
@@ -788,7 +790,7 @@ func TestKubeOpenapiRejectionFiltering(t *testing.T) {
 }
 
 // fuzzFuncs is copied from kube-openapi/pkg/aggregator. It fuzzes go-openapi/spec schemata.
-func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Continue, visible bool)) {
+func fuzzFuncs(f *fuzz.Fuzzer, refFunc func(ref *spec.Ref, c fuzz.Continue, visible bool)) {
 	invisible := 0 // == 0 means visible, > 0 means invisible
 	depth := 0
 	maxDepth := 3
@@ -800,14 +802,14 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 		f.NumElements(0, max(0, maxDepth-depth))
 	}
 	updateFuzzer(depth)
-	enter := func(o interface{}, recursive bool, c randfill.Continue) {
+	enter := func(o interface{}, recursive bool, c fuzz.Continue) {
 		if recursive {
 			depth++
 			updateFuzzer(depth)
 		}
 
 		invisible++
-		c.FillNoCustom(o)
+		c.FuzzNoCustom(o)
 		invisible--
 	}
 	leave := func(recursive bool) {
@@ -817,31 +819,31 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 		}
 	}
 	f.Funcs(
-		func(ref *spec.Ref, c randfill.Continue) {
+		func(ref *spec.Ref, c fuzz.Continue) {
 			refFunc(ref, c, invisible == 0)
 		},
-		func(sa *spec.SchemaOrStringArray, c randfill.Continue) {
+		func(sa *spec.SchemaOrStringArray, c fuzz.Continue) {
 			*sa = spec.SchemaOrStringArray{}
-			if c.Bool() {
-				c.Fill(&sa.Schema)
+			if c.RandBool() {
+				c.Fuzz(&sa.Schema)
 			} else {
-				c.Fill(&sa.Property)
+				c.Fuzz(&sa.Property)
 			}
 			if sa.Schema == nil && len(sa.Property) == 0 {
 				*sa = spec.SchemaOrStringArray{Schema: &spec.Schema{}}
 			}
 		},
-		func(url *spec.SchemaURL, c randfill.Continue) {
+		func(url *spec.SchemaURL, c fuzz.Continue) {
 			*url = spec.SchemaURL("http://url")
 		},
-		func(s *spec.Dependencies, c randfill.Continue) {
+		func(s *spec.Dependencies, c fuzz.Continue) {
 			enter(s, false, c)
 			defer leave(false)
 
 			// and nothing with invisible==false
 		},
-		func(p *spec.SimpleSchema, c randfill.Continue) {
-			// randfill is broken and calls this even for *SimpleSchema fields, ignoring NilChance, leading to infinite recursion
+		func(p *spec.SimpleSchema, c fuzz.Continue) {
+			// gofuzz is broken and calls this even for *SimpleSchema fields, ignoring NilChance, leading to infinite recursion
 			if c.Float64() > nilChance(depth) {
 				return
 			}
@@ -849,7 +851,7 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 			enter(p, true, c)
 			defer leave(true)
 
-			c.FillNoCustom(p)
+			c.FuzzNoCustom(p)
 
 			// reset JSON fields to some correct JSON
 			if p.Default != nil {
@@ -857,12 +859,12 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 			}
 			p.Example = nil
 		},
-		func(s *spec.SwaggerSchemaProps, c randfill.Continue) {
+		func(s *spec.SwaggerSchemaProps, c fuzz.Continue) {
 			// nothing allowed
 			*s = spec.SwaggerSchemaProps{}
 		},
-		func(s *spec.SchemaProps, c randfill.Continue) {
-			// randfill is broken and calls this even for *SchemaProps fields, ignoring NilChance, leading to infinite recursion
+		func(s *spec.SchemaProps, c fuzz.Continue) {
+			// gofuzz is broken and calls this even for *SchemaProps fields, ignoring NilChance, leading to infinite recursion
 			if c.Float64() > nilChance(depth) {
 				return
 			}
@@ -870,9 +872,9 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 			enter(s, true, c)
 			defer leave(true)
 
-			c.FillNoCustom(s)
+			c.FuzzNoCustom(s)
 
-			if c.Bool() {
+			if c.RandBool() {
 				types := []string{"object", "array", "boolean", "string", "integer", "number"}
 				s.Type = []string{types[c.Intn(len(types))]}
 			} else {
@@ -889,7 +891,7 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 
 			if len(s.Type) == 1 && s.Type[0] == "array" {
 				s.Items = &spec.SchemaOrArray{Schema: &spec.Schema{}}
-				c.Fill(s.Items.Schema)
+				c.Fuzz(s.Items.Schema)
 			} else {
 				s.Items = nil
 			}
@@ -902,7 +904,7 @@ func fuzzFuncs(f *randfill.Filler, refFunc func(ref *spec.Ref, c randfill.Contin
 				s.Enum[i] = "42"
 			}
 		},
-		func(i *interface{}, c randfill.Continue) {
+		func(i *interface{}, c fuzz.Continue) {
 			// do nothing for examples and defaults. These are free form JSON fields.
 		},
 	)
@@ -934,4 +936,11 @@ func TestFilterOut(t *testing.T) {
 			}
 		})
 	}
+}
+
+func max(i, j int) int {
+	if i > j {
+		return i
+	}
+	return j
 }

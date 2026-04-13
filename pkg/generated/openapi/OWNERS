@@ -2,12 +2,10 @@ approvers:
   - sttts
   - roycaihw
   - liggitt
-  # APIs frequently hit this directory for zz_generate.openapi.go
-  - api-approvers
 reviewers:
   - sttts
   - roycaihw
   - liggitt
 labels:
-  - kind/api-change
+  - sig/api-machinery
   - area/code-generation

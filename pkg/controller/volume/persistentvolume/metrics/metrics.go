@@ -23,10 +23,8 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
-	storagehelpers "k8s.io/component-helpers/storage/volume"
 	"k8s.io/kubernetes/pkg/volume"
 	metricutil "k8s.io/kubernetes/pkg/volume/util"
-	"k8s.io/utils/ptr"
 )
 
 const (
@@ -41,11 +39,10 @@ const (
 	unboundPVCKey = "unbound_pvc_count"
 
 	// Label names.
-	namespaceLabel             = "namespace"
-	storageClassLabel          = "storage_class"
-	volumeAttributesClassLabel = "volume_attributes_class"
-	pluginNameLabel            = "plugin_name"
-	volumeModeLabel            = "volume_mode"
+	namespaceLabel    = "namespace"
+	storageClassLabel = "storage_class"
+	pluginNameLabel   = "plugin_name"
+	volumeModeLabel   = "volume_mode"
 
 	// String to use when plugin name cannot be determined
 	pluginNameNotAvailable = "N/A"
@@ -68,7 +65,6 @@ func Register(pvLister PVLister, pvcLister PVCLister, pluginMgr *volume.VolumePl
 	registerMetrics.Do(func() {
 		legacyregistry.CustomMustRegister(newPVAndPVCCountCollector(pvLister, pvcLister, pluginMgr))
 		legacyregistry.MustRegister(volumeOperationErrorsMetric)
-		legacyregistry.MustRegister(volumeOperationErrorMetric)
 		legacyregistry.MustRegister(retroactiveStorageClassMetric)
 		legacyregistry.MustRegister(retroactiveStorageClassErrorMetric)
 	})
@@ -88,19 +84,6 @@ type pvAndPVCCountCollector struct {
 	pvcLister PVCLister
 	// Volume plugin manager
 	pluginMgr *volume.VolumePluginMgr
-}
-
-// Holds all dimensions for bound/unbound PVC metrics
-type pvcBindingMetricDimensions struct {
-	namespace, storageClassName, volumeAttributesClassName string
-}
-
-func getPVCMetricDimensions(pvc *v1.PersistentVolumeClaim) pvcBindingMetricDimensions {
-	return pvcBindingMetricDimensions{
-		namespace:                 pvc.Namespace,
-		storageClassName:          storagehelpers.GetPersistentVolumeClaimClass(pvc),
-		volumeAttributesClassName: ptr.Deref(pvc.Spec.VolumeAttributesClassName, ""),
-	}
 }
 
 // Check if our collector implements necessary collector interface
@@ -126,26 +109,17 @@ var (
 	boundPVCCountDesc = metrics.NewDesc(
 		metrics.BuildFQName("", pvControllerSubsystem, boundPVCKey),
 		"Gauge measuring number of persistent volume claim currently bound",
-		[]string{namespaceLabel, storageClassLabel, volumeAttributesClassLabel}, nil,
+		[]string{namespaceLabel}, nil,
 		metrics.ALPHA, "")
 	unboundPVCCountDesc = metrics.NewDesc(
 		metrics.BuildFQName("", pvControllerSubsystem, unboundPVCKey),
 		"Gauge measuring number of persistent volume claim currently unbound",
-		[]string{namespaceLabel, storageClassLabel, volumeAttributesClassLabel}, nil,
+		[]string{namespaceLabel}, nil,
 		metrics.ALPHA, "")
 
 	volumeOperationErrorsMetric = metrics.NewCounterVec(
 		&metrics.CounterOpts{
-			Name:              "volume_operation_total_errors",
-			Help:              "Total volume operation errors",
-			StabilityLevel:    metrics.ALPHA,
-			DeprecatedVersion: "1.36.0",
-		},
-		[]string{"plugin_name", "operation_name"})
-
-	volumeOperationErrorMetric = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Name:           "volume_operation_errors_total",
+			Name:           "volume_operation_total_errors",
 			Help:           "Total volume operation errors",
 			StabilityLevel: metrics.ALPHA,
 		},
@@ -244,32 +218,32 @@ func (collector *pvAndPVCCountCollector) pvCollect(ch chan<- metrics.Metric) {
 }
 
 func (collector *pvAndPVCCountCollector) pvcCollect(ch chan<- metrics.Metric) {
-	boundNumber := make(map[pvcBindingMetricDimensions]int)
-	unboundNumber := make(map[pvcBindingMetricDimensions]int)
+	boundNumberByNamespace := make(map[string]int)
+	unboundNumberByNamespace := make(map[string]int)
 	for _, pvcObj := range collector.pvcLister.List() {
 		pvc, ok := pvcObj.(*v1.PersistentVolumeClaim)
 		if !ok {
 			continue
 		}
 		if pvc.Status.Phase == v1.ClaimBound {
-			boundNumber[getPVCMetricDimensions(pvc)]++
+			boundNumberByNamespace[pvc.Namespace]++
 		} else {
-			unboundNumber[getPVCMetricDimensions(pvc)]++
+			unboundNumberByNamespace[pvc.Namespace]++
 		}
 	}
-	for pvcLabels, number := range boundNumber {
+	for namespace, number := range boundNumberByNamespace {
 		ch <- metrics.NewLazyConstMetric(
 			boundPVCCountDesc,
 			metrics.GaugeValue,
 			float64(number),
-			pvcLabels.namespace, pvcLabels.storageClassName, pvcLabels.volumeAttributesClassName)
+			namespace)
 	}
-	for pvcLabels, number := range unboundNumber {
+	for namespace, number := range unboundNumberByNamespace {
 		ch <- metrics.NewLazyConstMetric(
 			unboundPVCCountDesc,
 			metrics.GaugeValue,
 			float64(number),
-			pvcLabels.namespace, pvcLabels.storageClassName, pvcLabels.volumeAttributesClassName)
+			namespace)
 	}
 }
 
@@ -292,7 +266,6 @@ func RecordVolumeOperationErrorMetric(pluginName, opName string) {
 		pluginName = "N/A"
 	}
 	volumeOperationErrorsMetric.WithLabelValues(pluginName, opName).Inc()
-	volumeOperationErrorMetric.WithLabelValues(pluginName, opName).Inc()
 }
 
 // operationTimestamp stores the start time of an operation by a plugin

@@ -17,7 +17,6 @@ limitations under the License.
 package server
 
 import (
-	"context"
 	"net/http"
 	"strings"
 
@@ -25,35 +24,26 @@ import (
 	"k8s.io/apiserver/pkg/authentication/authenticator"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
-	"k8s.io/apiserver/pkg/server/dynamiccertificates"
-	"k8s.io/apiserver/pkg/server/flagz"
-	"k8s.io/apiserver/pkg/server/healthz"
-	"k8s.io/apiserver/pkg/server/statusz"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/component-base/configz"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/features"
 )
 
 // KubeletAuth implements AuthInterface
 type KubeletAuth struct {
 	// authenticator identifies the user for requests to the Kubelet API
 	authenticator.Request
-	// KubeletRequestAttributesGetter builds authorization.Attributes for a request to the Kubelet API
-	NodeRequestAttributesGetter
+	// authorizerAttributeGetter builds authorization.Attributes for a request to the Kubelet API
+	authorizer.RequestAttributesGetter
 	// authorizer determines whether a given authorization.Attributes is allowed
 	authorizer.Authorizer
-	// CAContentProvider returns CA content for client CA authorization
-	dynamiccertificates.CAContentProvider
 }
 
 // NewKubeletAuth returns a kubelet.AuthInterface composed of the given authenticator, attribute getter, and authorizer
-func NewKubeletAuth(authenticator authenticator.Request, authorizerAttributeGetter NodeRequestAttributesGetter, authorizer authorizer.Authorizer, clientCAProvider dynamiccertificates.CAContentProvider) AuthInterface {
-	return &KubeletAuth{authenticator, authorizerAttributeGetter, authorizer, clientCAProvider}
+func NewKubeletAuth(authenticator authenticator.Request, authorizerAttributeGetter authorizer.RequestAttributesGetter, authorizer authorizer.Authorizer) AuthInterface {
+	return &KubeletAuth{authenticator, authorizerAttributeGetter, authorizer}
 }
 
 // NewNodeAuthorizerAttributesGetter creates a new authorizer.RequestAttributesGetter for the node.
-func NewNodeAuthorizerAttributesGetter(nodeName types.NodeName) NodeRequestAttributesGetter {
+func NewNodeAuthorizerAttributesGetter(nodeName types.NodeName) authorizer.RequestAttributesGetter {
 	return nodeAuthorizerAttributesGetter{nodeName: nodeName}
 }
 
@@ -70,18 +60,11 @@ func isSubpath(subpath, path string) bool {
 // Default attributes are: {apiVersion=v1,verb=<http verb from request>,resource=nodes,name=<node name>,subresource=proxy}
 // More specific verb/resource is set for the following request patterns:
 //
-//	/stats/*		=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=stats
-//	/metrics/*		=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=metrics
-//	/logs/*			=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=log
-//	/checkpoint/*	=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=checkpoint
-//	/statusz 		=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=statusz
-//	/pods/*			=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=pods,proxy
-//	/runningPods/*	=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=pods,proxy
-//	/healthz/* 		=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=healthz,proxy
-//	/configz 		=> verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=configz,proxy
-//	/flagz 		    => verb=<api verb from request>, resource=nodes, name=<node name>, subresource(s)=configz,proxy
-func (n nodeAuthorizerAttributesGetter) GetRequestAttributes(ctx context.Context, u user.Info, r *http.Request) []authorizer.Attributes {
-	logger := klog.FromContext(ctx)
+//	/stats/*   => verb=<api verb from request>, resource=nodes, name=<node name>, subresource=stats
+//	/metrics/* => verb=<api verb from request>, resource=nodes, name=<node name>, subresource=metrics
+//	/logs/*    => verb=<api verb from request>, resource=nodes, name=<node name>, subresource=log
+func (n nodeAuthorizerAttributesGetter) GetRequestAttributes(u user.Info, r *http.Request) authorizer.Attributes {
+
 	apiVerb := ""
 	switch r.Method {
 	case "POST":
@@ -98,58 +81,33 @@ func (n nodeAuthorizerAttributesGetter) GetRequestAttributes(ctx context.Context
 
 	requestPath := r.URL.Path
 
-	var subresources []string
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletFineGrainedAuthz) {
-		switch {
-		case isSubpath(requestPath, podsPath):
-			subresources = append(subresources, "pods")
-		case isSubpath(requestPath, healthz.DefaultHealthzPath):
-			subresources = append(subresources, "healthz")
-		case isSubpath(requestPath, configz.DefaultConfigzPath):
-			subresources = append(subresources, "configz")
-		// We put runningpods last since it will allocate a new string on every
-		// check since the handler path has a trailing slash.
-		case isSubpath(requestPath, runningPodsPath):
-			subresources = append(subresources, "pods")
-		}
+	// Default attributes mirror the API attributes that would allow this access to the kubelet API
+	attrs := authorizer.AttributesRecord{
+		User:            u,
+		Verb:            apiVerb,
+		Namespace:       "",
+		APIGroup:        "",
+		APIVersion:      "v1",
+		Resource:        "nodes",
+		Subresource:     "proxy",
+		Name:            string(n.nodeName),
+		ResourceRequest: true,
+		Path:            requestPath,
 	}
 
+	// Override subresource for specific paths
+	// This allows subdividing access to the kubelet API
 	switch {
 	case isSubpath(requestPath, statsPath):
-		subresources = append(subresources, "stats")
+		attrs.Subresource = "stats"
 	case isSubpath(requestPath, metricsPath):
-		subresources = append(subresources, "metrics")
+		attrs.Subresource = "metrics"
 	case isSubpath(requestPath, logsPath):
 		// "log" to match other log subresources (pods/log, etc)
-		subresources = append(subresources, "log")
-	case isSubpath(requestPath, checkpointPath):
-		subresources = append(subresources, "checkpoint")
-	case isSubpath(requestPath, statusz.DefaultStatuszPath):
-		subresources = append(subresources, "statusz")
-	case isSubpath(requestPath, flagz.DefaultFlagzPath):
-		subresources = append(subresources, "configz")
-	default:
-		subresources = append(subresources, "proxy")
+		attrs.Subresource = "log"
 	}
 
-	var attrs []authorizer.Attributes
-	for _, subresource := range subresources {
-		attr := authorizer.AttributesRecord{
-			User:            u,
-			Verb:            apiVerb,
-			Namespace:       "",
-			APIGroup:        "",
-			APIVersion:      "v1",
-			Resource:        "nodes",
-			Subresource:     subresource,
-			Name:            string(n.nodeName),
-			ResourceRequest: true,
-			Path:            requestPath,
-		}
-		attrs = append(attrs, attr)
-	}
-
-	logger.V(5).Info("Node request attributes", "user", attrs[0].GetUser().GetName(), "verb", attrs[0].GetVerb(), "resource", attrs[0].GetResource(), "subresource(s)", subresources)
+	klog.V(5).InfoS("Node request attributes", "user", attrs.GetUser().GetName(), "verb", attrs.GetVerb(), "resource", attrs.GetResource(), "subresource", attrs.GetSubresource())
 
 	return attrs
 }

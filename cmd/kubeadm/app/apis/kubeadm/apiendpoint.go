@@ -22,7 +22,7 @@ import (
 
 	netutils "k8s.io/utils/net"
 
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	"github.com/pkg/errors"
 )
 
 // APIEndpointFromString returns an APIEndpoint struct based on a "host:port" raw string.

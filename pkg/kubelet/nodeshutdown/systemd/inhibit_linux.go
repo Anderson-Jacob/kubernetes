@@ -1,4 +1,5 @@
 //go:build linux
+// +build linux
 
 /*
 Copyright 2020 The Kubernetes Authors.
@@ -132,9 +133,9 @@ func (bus *DBusCon) ReloadLogindConf() error {
 	return nil
 }
 
-// MonitorShutdown detects the node shutdown by watching for "PrepareForShutdown" logind events.
+// MonitorShutdown detects the a node shutdown by watching for "PrepareForShutdown" logind events.
 // see https://www.freedesktop.org/wiki/Software/systemd/inhibit/ for more details.
-func (bus *DBusCon) MonitorShutdown(logger klog.Logger) (<-chan bool, error) {
+func (bus *DBusCon) MonitorShutdown() (<-chan bool, error) {
 	err := bus.SystemBus.AddMatchSignal(dbus.WithMatchInterface(logindInterface), dbus.WithMatchMember("PrepareForShutdown"), dbus.WithMatchObjectPath("/org/freedesktop/login1"))
 
 	if err != nil {
@@ -154,12 +155,12 @@ func (bus *DBusCon) MonitorShutdown(logger klog.Logger) (<-chan bool, error) {
 				return
 			}
 			if event == nil || len(event.Body) == 0 {
-				logger.Error(nil, "Failed obtaining shutdown event, PrepareForShutdown event was empty")
+				klog.ErrorS(nil, "Failed obtaining shutdown event, PrepareForShutdown event was empty")
 				continue
 			}
 			shutdownActive, ok := event.Body[0].(bool)
 			if !ok {
-				logger.Error(nil, "Failed obtaining shutdown event, PrepareForShutdown event was not bool type as expected")
+				klog.ErrorS(nil, "Failed obtaining shutdown event, PrepareForShutdown event was not bool type as expected")
 				continue
 			}
 			shutdownChan <- shutdownActive

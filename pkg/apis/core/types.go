@@ -56,7 +56,7 @@ type Volume struct {
 // VolumeSource represents the source location of a volume to mount.
 // Only one of its members may be specified.
 type VolumeSource struct {
-	// hostPath represents file or directory on the host machine that is
+	// HostPath represents file or directory on the host machine that is
 	// directly exposed to the container. This is generally used for system
 	// agents or other privileged things that are allowed to see the host
 	// machine. Most containers will NOT need this.
@@ -65,122 +65,99 @@ type VolumeSource struct {
 	// mount host directories as read/write.
 	// +optional
 	HostPath *HostPathVolumeSource
-	// emptyDir represents a temporary directory that shares a pod's lifetime.
+	// EmptyDir represents a temporary directory that shares a pod's lifetime.
 	// +optional
 	EmptyDir *EmptyDirVolumeSource
-	// gcePersistentDisk represents a GCE Disk resource that is attached to a
+	// GCEPersistentDisk represents a GCE Disk resource that is attached to a
 	// kubelet's host machine and then exposed to the pod.
-	// Deprecated: GCEPersistentDisk is deprecated. All operations for the in-tree
-	// gcePersistentDisk type are redirected to the pd.csi.storage.gke.io CSI driver.
 	// +optional
 	GCEPersistentDisk *GCEPersistentDiskVolumeSource
-	// awsElasticBlockStore represents an AWS EBS disk that is attached to a
+	// AWSElasticBlockStore represents an AWS EBS disk that is attached to a
 	// kubelet's host machine and then exposed to the pod.
-	// Deprecated: AWSElasticBlockStore is deprecated. All operations for the in-tree
-	// awsElasticBlockStore type are redirected to the ebs.csi.aws.com CSI driver.
 	// +optional
 	AWSElasticBlockStore *AWSElasticBlockStoreVolumeSource
-	// gitRepo represents a git repository at a particular revision.
-	// Deprecated: GitRepo is deprecated. To provision a container with a git repo, mount an
+	// GitRepo represents a git repository at a particular revision.
+	// DEPRECATED: GitRepo is deprecated. To provision a container with a git repo, mount an
 	// EmptyDir into an InitContainer that clones the repo using git, then mount the EmptyDir
 	// into the Pod's container.
 	// +optional
 	GitRepo *GitRepoVolumeSource
-	// secret represents a secret that should populate this volume.
+	// Secret represents a secret that should populate this volume.
 	// +optional
 	Secret *SecretVolumeSource
-	// nfs represents an NFS mount on the host that shares a pod's lifetime
+	// NFS represents an NFS mount on the host that shares a pod's lifetime
 	// +optional
 	NFS *NFSVolumeSource
-	// iscsi represents an ISCSI Disk resource that is attached to a
+	// ISCSIVolumeSource represents an ISCSI Disk resource that is attached to a
 	// kubelet's host machine and then exposed to the pod.
 	// +optional
 	ISCSI *ISCSIVolumeSource
-	// glusterfs represents a Glusterfs mount on the host that shares a pod's lifetime.
-	// Deprecated: Glusterfs is deprecated and the in-tree glusterfs type is no longer supported.
+	// Glusterfs represents a Glusterfs mount on the host that shares a pod's lifetime
 	// +optional
 	Glusterfs *GlusterfsVolumeSource
-	// persistentVolumeClaim represents a reference to a PersistentVolumeClaim in the same namespace
+	// PersistentVolumeClaimVolumeSource represents a reference to a PersistentVolumeClaim in the same namespace
 	// +optional
 	PersistentVolumeClaim *PersistentVolumeClaimVolumeSource
-	// rdb represents a Rados Block Device mount on the host that shares a pod's lifetime.
-	// Deprecated: RBD is deprecated and the in-tree rbd type is no longer supported.
+	// RBD represents a Rados Block Device mount on the host that shares a pod's lifetime
 	// +optional
 	RBD *RBDVolumeSource
 
-	// quobyte represents a Quobyte mount on the host that shares a pod's lifetime.
-	// Deprecated: Quobyte is deprecated and the in-tree quobyte type is no longer supported.
+	// Quobyte represents a Quobyte mount on the host that shares a pod's lifetime
 	// +optional
 	Quobyte *QuobyteVolumeSource
 
-	// flexVolume represents a generic volume resource that is
+	// FlexVolume represents a generic volume resource that is
 	// provisioned/attached using an exec based plugin.
-	// Deprecated: FlexVolume is deprecated. Consider using a CSIDriver instead.
 	// +optional
 	FlexVolume *FlexVolumeSource
 
-	// cinder represents a cinder volume attached and mounted on kubelet's host machine.
-	// Deprecated: Cinder is deprecated. All operations for the in-tree cinder type
-	// are redirected to the cinder.csi.openstack.org CSI driver.
+	// Cinder represents a cinder volume attached and mounted on kubelet's host machine.
 	// +optional
 	Cinder *CinderVolumeSource
 
-	// cephFS represents a Cephfs mount on the host that shares a pod's lifetime.
-	// Deprecated: CephFS is deprecated and the in-tree cephfs type is no longer supported.
+	// CephFS represents a Cephfs mount on the host that shares a pod's lifetime
 	// +optional
 	CephFS *CephFSVolumeSource
 
-	// flocker represents a Flocker volume attached to a kubelet's host machine. This depends on the Flocker control service being running.
-	// Deprecated: Flocker is deprecated and the in-tree flocker type is no longer supported.
+	// Flocker represents a Flocker volume attached to a kubelet's host machine. This depends on the Flocker control service being running
 	// +optional
 	Flocker *FlockerVolumeSource
 
-	// downwardAPI represents metadata about the pod that should populate this volume
+	// DownwardAPI represents metadata about the pod that should populate this volume
 	// +optional
 	DownwardAPI *DownwardAPIVolumeSource
-	// fc represents a Fibre Channel resource that is attached to a kubelet's host machine and then exposed to the pod.
+	// FC represents a Fibre Channel resource that is attached to a kubelet's host machine and then exposed to the pod.
 	// +optional
 	FC *FCVolumeSource
-	// azureFile represents an Azure File Service mount on the host and bind mount to the pod.
-	// Deprecated: AzureFile is deprecated. All operations for the in-tree azureFile type
-	// are redirected to the file.csi.azure.com CSI driver.
+	// AzureFile represents an Azure File Service mount on the host and bind mount to the pod.
 	// +optional
 	AzureFile *AzureFileVolumeSource
 	// ConfigMap represents a configMap that should populate this volume
 	// +optional
 	ConfigMap *ConfigMapVolumeSource
-	// vsphereVolume represents a vSphere volume attached and mounted on kubelet's host machine.
-	// Deprecated: VsphereVolume is deprecated. All operations for the in-tree vsphereVolume type
-	// are redirected to the csi.vsphere.vmware.com CSI driver.
+	// VsphereVolume represents a vSphere volume attached and mounted on kubelet's host machine
 	// +optional
 	VsphereVolume *VsphereVirtualDiskVolumeSource
-	// azureDisk represents an Azure Data Disk mount on the host and bind mount to the pod.
-	// Deprecated: AzureDisk is deprecated. All operations for the in-tree azureDisk type
-	// are redirected to the disk.csi.azure.com CSI driver.
+	// AzureDisk represents an Azure Data Disk mount on the host and bind mount to the pod.
 	// +optional
 	AzureDisk *AzureDiskVolumeSource
-	// photonPersistentDisk represents a PhotonController persistent disk attached and mounted on kubelets host machine.
-	// Deprecated: PhotonPersistentDisk is deprecated and the in-tree photonPersistentDisk type is no longer supported.
+	// PhotonPersistentDisk represents a Photon Controller persistent disk attached and mounted on kubelet's host machine
 	PhotonPersistentDisk *PhotonPersistentDiskVolumeSource
 	// Items for all in one resources secrets, configmaps, and downward API
 	Projected *ProjectedVolumeSource
-	// portworxVolume represents a portworx volume attached and mounted on kubelets host machine.
-	// Deprecated: PortworxVolume is deprecated. All operations for the in-tree portworxVolume type
-	// are redirected to the pxd.portworx.com CSI driver.
+	// PortworxVolume represents a portworx volume attached and mounted on kubelet's host machine
 	// +optional
 	PortworxVolume *PortworxVolumeSource
-	// scaleIO represents a ScaleIO persistent volume attached and mounted on Kubernetes nodes.
-	// Deprecated: ScaleIO is deprecated and the in-tree scaleIO type is no longer supported.
+	// ScaleIO represents a ScaleIO persistent volume attached and mounted on Kubernetes nodes.
 	// +optional
 	ScaleIO *ScaleIOVolumeSource
-	// storageOS represents a StorageOS volume that is attached to the kubelet's host machine and mounted into the pod.
-	// Deprecated: StorageOS is deprecated and the in-tree storageos type is no longer supported.
+	// StorageOS represents a StorageOS volume that is attached to the kubelet's host machine and mounted into the pod
 	// +optional
 	StorageOS *StorageOSVolumeSource
-	// csi (Container Storage Interface) represents ephemeral storage that is handled by certain external CSI drivers.
+	// CSI (Container Storage Interface) represents ephemeral storage that is handled by certain external CSI drivers.
 	// +optional
 	CSI *CSIVolumeSource
-	// ephemeral represents a volume that is handled by a cluster storage driver.
+	// Ephemeral represents a volume that is handled by a cluster storage driver.
 	// The volume's lifecycle is tied to the pod that defines it - it will be created before the pod starts,
 	// and deleted when the pod is removed.
 	//
@@ -207,121 +184,82 @@ type VolumeSource struct {
 	//
 	// +optional
 	Ephemeral *EphemeralVolumeSource
-	// image represents an OCI object (a container image or artifact) pulled and mounted on the kubelet's host machine.
-	// The volume is resolved at pod startup depending on which PullPolicy value is provided:
-	//
-	// - Always: the kubelet always attempts to pull the reference. Container creation will fail If the pull fails.
-	// - Never: the kubelet never pulls the reference and only uses a local image or artifact. Container creation will fail if the reference isn't present.
-	// - IfNotPresent: the kubelet pulls if the reference isn't already present on disk. Container creation will fail if the reference isn't present and the pull fails.
-	//
-	// The volume gets re-resolved if the pod gets deleted and recreated, which means that new remote content will become available on pod recreation.
-	// A failure to resolve or pull the image during pod startup will block containers from starting and may add significant latency. Failures will be retried using normal volume backoff and will be reported on the pod reason and message.
-	// The types of objects that may be mounted by this volume are defined by the container runtime implementation on a host machine and at minimum must include all valid types supported by the container image field.
-	// The OCI object gets mounted in a single directory (spec.containers[*].volumeMounts.mountPath) by merging the manifest layers in the same way as for container images.
-	// The volume will be mounted read-only (ro).
-	// Sub path mounts for containers are not supported (spec.containers[*].volumeMounts.subpath) before 1.33.
-	// The field spec.securityContext.fsGroupChangePolicy has no effect on this volume type.
-	// +optional
-	Image *ImageVolumeSource
 }
 
 // PersistentVolumeSource is similar to VolumeSource but meant for the administrator who creates PVs.
 // Exactly one of its members must be set.
 type PersistentVolumeSource struct {
-	// gcePersistentDisk represents a GCE Disk resource that is attached to a
-	// kubelet's host machine and then exposed to the pod. Provisioned by an admin.
-	// Deprecated: GCEPersistentDisk is deprecated. All operations for the in-tree
-	// gcePersistentDisk type are redirected to the pd.csi.storage.gke.io CSI driver.
+	// GCEPersistentDisk represents a GCE Disk resource that is attached to a
+	// kubelet's host machine and then exposed to the pod.
 	// +optional
 	GCEPersistentDisk *GCEPersistentDiskVolumeSource
-	// awsElasticBlockStore represents an AWS Disk resource that is attached to a
+	// AWSElasticBlockStore represents an AWS EBS disk that is attached to a
 	// kubelet's host machine and then exposed to the pod.
-	// Deprecated: AWSElasticBlockStore is deprecated. All operations for the in-tree
-	// awsElasticBlockStore type are redirected to the ebs.csi.aws.com CSI driver.
 	// +optional
 	AWSElasticBlockStore *AWSElasticBlockStoreVolumeSource
-	// hostPath represents a directory on the host.
+	// HostPath represents a directory on the host.
 	// Provisioned by a developer or tester.
 	// This is useful for single-node development and testing only!
 	// On-host storage is not supported in any way and WILL NOT WORK in a multi-node cluster.
 	// +optional
 	HostPath *HostPathVolumeSource
-	// glusterfs represents a Glusterfs volume that is attached to a host and
-	// exposed to the pod. Provisioned by an admin.
-	// Deprecated: Glusterfs is deprecated and the in-tree glusterfs type is no longer supported.
+	// Glusterfs represents a Glusterfs volume that is attached to a host and exposed to the pod
 	// +optional
 	Glusterfs *GlusterfsPersistentVolumeSource
-	// nfs represents an NFS mount on the host that shares a pod's lifetime
+	// NFS represents an NFS mount on the host that shares a pod's lifetime
 	// +optional
 	NFS *NFSVolumeSource
-	// rbd represents a Rados Block Device mount on the host that shares a pod's lifetime.
-	// Deprecated: RBD is deprecated and the in-tree rbd type is no longer supported.
+	// RBD represents a Rados Block Device mount on the host that shares a pod's lifetime
 	// +optional
 	RBD *RBDPersistentVolumeSource
-	// quobyte represents a Quobyte mount on the host that shares a pod's lifetime.
-	// Deprecated: Quobyte is deprecated and the in-tree quobyte type is no longer supported.
+	// Quobyte represents a Quobyte mount on the host that shares a pod's lifetime
 	// +optional
 	Quobyte *QuobyteVolumeSource
-	// iscsi represents an ISCSI resource that is attached to a
+	// ISCSIPersistentVolumeSource represents an ISCSI resource that is attached to a
 	// kubelet's host machine and then exposed to the pod.
 	// +optional
 	ISCSI *ISCSIPersistentVolumeSource
-	// flexVolume represents a generic volume resource that is
+	// FlexVolume represents a generic volume resource that is
 	// provisioned/attached using an exec based plugin.
-	// Deprecated: FlexVolume is deprecated. Consider using a CSIDriver instead.
 	// +optional
 	FlexVolume *FlexPersistentVolumeSource
-	// cinder represents a cinder volume attached and mounted on kubelets host machine.
-	// Deprecated: Cinder is deprecated. All operations for the in-tree cinder type
-	// are redirected to the cinder.csi.openstack.org CSI driver.
+	// Cinder represents a cinder volume attached and mounted on kubelet's host machine.
 	// +optional
 	Cinder *CinderPersistentVolumeSource
-	// cephFS represents a Ceph FS mount on the host that shares a pod's lifetime.
-	// Deprecated: CephFS is deprecated and the in-tree cephfs type is no longer supported.
+	// CephFS represents a Ceph FS mount on the host that shares a pod's lifetime
 	// +optional
 	CephFS *CephFSPersistentVolumeSource
-	// fc represents a Fibre Channel resource that is attached to a kubelet's host machine and then exposed to the pod.
+	// FC represents a Fibre Channel resource that is attached to a kubelet's host machine and then exposed to the pod.
 	// +optional
 	FC *FCVolumeSource
-	// flocker represents a Flocker volume attached to a kubelet's host machine and exposed to the pod for its usage. This depends on the Flocker control service being running.
-	// Deprecated: Flocker is deprecated and the in-tree flocker type is no longer supported.
+	// Flocker represents a Flocker volume attached to a kubelet's host machine. This depends on the Flocker control service being running
 	// +optional
 	Flocker *FlockerVolumeSource
-	// azureFile represents an Azure File Service mount on the host and bind mount to the pod.
-	// Deprecated: AzureFile is deprecated. All operations for the in-tree azureFile type
-	// are redirected to the file.csi.azure.com CSI driver.
+	// AzureFile represents an Azure File Service mount on the host and bind mount to the pod.
 	// +optional
 	AzureFile *AzureFilePersistentVolumeSource
-	// vsphereVolume represents a vSphere volume attached and mounted on kubelets host machine.
-	// Deprecated: VsphereVolume is deprecated. All operations for the in-tree vsphereVolume type
-	// are redirected to the csi.vsphere.vmware.com CSI driver.
+	// VsphereVolume represents a vSphere volume attached and mounted on kubelet's host machine
 	// +optional
 	VsphereVolume *VsphereVirtualDiskVolumeSource
-	// azureDisk represents an Azure Data Disk mount on the host and bind mount to the pod.
-	// Deprecated: AzureDisk is deprecated. All operations for the in-tree azureDisk type
-	// are redirected to the disk.csi.azure.com CSI driver.
+	// AzureDisk represents an Azure Data Disk mount on the host and bind mount to the pod.
 	// +optional
 	AzureDisk *AzureDiskVolumeSource
-	// photonPersistentDisk represents a PhotonController persistent disk attached and mounted on kubelets host machine.
-	// Deprecated: PhotonPersistentDisk is deprecated and the in-tree photonPersistentDisk type is no longer supported.
+	// PhotonPersistentDisk represents a Photon Controller persistent disk attached and mounted on kubelet's host machine
 	PhotonPersistentDisk *PhotonPersistentDiskVolumeSource
-	// portworxVolume represents a portworx volume attached and mounted on kubelets host machine.
-	// Deprecated: PortworxVolume is deprecated. All operations for the in-tree portworxVolume type
-	// are redirected to the pxd.portworx.com CSI driver.
+	// PortworxVolume represents a portworx volume attached and mounted on kubelet's host machine
 	// +optional
 	PortworxVolume *PortworxVolumeSource
-	// scaleIO represents a ScaleIO persistent volume attached and mounted on Kubernetes nodes.
-	// Deprecated: ScaleIO is deprecated and the in-tree scaleIO type is no longer supported.
+	// ScaleIO represents a ScaleIO persistent volume attached and mounted on Kubernetes nodes.
 	// +optional
 	ScaleIO *ScaleIOPersistentVolumeSource
-	// local represents directly-attached storage with node affinity
+	// Local represents directly-attached storage with node affinity
 	// +optional
 	Local *LocalVolumeSource
-	// storageOS represents a StorageOS volume that is attached to the kubelet's host machine and mounted into the pod.
-	// Deprecated: StorageOS is deprecated and the in-tree storageos type is no longer supported.
+	// StorageOS represents a StorageOS volume that is attached to the kubelet's host machine and mounted into the pod
+	// More info: https://examples.k8s.io/volumes/storageos/README.md
 	// +optional
 	StorageOS *StorageOSPersistentVolumeSource
-	// csi represents storage that is handled by an external CSI driver.
+	// CSI (Container Storage Interface) represents storage that is handled by an external CSI driver.
 	// +optional
 	CSI *CSIPersistentVolumeSource
 }
@@ -353,7 +291,7 @@ type PersistentVolume struct {
 	// +optional
 	metav1.ObjectMeta
 
-	// Spec defines a persistent volume owned by the cluster
+	//Spec defines a persistent volume owned by the cluster
 	// +optional
 	Spec PersistentVolumeSpec
 
@@ -395,18 +333,8 @@ type PersistentVolumeSpec struct {
 	VolumeMode *PersistentVolumeMode
 	// NodeAffinity defines constraints that limit what nodes this volume can be accessed from.
 	// This field influences the scheduling of pods that use this volume.
-	// This field is mutable if MutablePVNodeAffinity feature gate is enabled.
 	// +optional
 	NodeAffinity *VolumeNodeAffinity
-	// Name of VolumeAttributesClass to which this persistent volume belongs. Empty value
-	// is not allowed. When this field is not set, it indicates that this volume does not belong to any
-	// VolumeAttributesClass. This field is mutable and can be changed by the CSI driver
-	// after a volume has been updated successfully to a new class.
-	// For an unbound PersistentVolume, the volumeAttributesClassName will be matched with unbound
-	// PersistentVolumeClaims during the binding process.
-	// +featureGate=VolumeAttributesClass
-	// +optional
-	VolumeAttributesClassName *string
 }
 
 // VolumeNodeAffinity defines constraints that limit what nodes this volume can be accessed from.
@@ -452,10 +380,6 @@ type PersistentVolumeStatus struct {
 	// Reason is a brief CamelCase string that describes any failure and is meant for machine parsing and tidy display in the CLI
 	// +optional
 	Reason string
-	// LastPhaseTransitionTime is the time the phase transitioned from one to another
-	// and automatically resets to current time everytime a volume phase transitions.
-	// +optional
-	LastPhaseTransitionTime *metav1.Time
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -510,7 +434,7 @@ type PersistentVolumeClaimSpec struct {
 	// that are lower than previous value but must still be higher than capacity recorded in the
 	// status field of the claim.
 	// +optional
-	Resources VolumeResourceRequirements
+	Resources ResourceRequirements
 	// VolumeName is the binding reference to the PersistentVolume backing this
 	// claim. When set to non-empty value Selector is not evaluated
 	// +optional
@@ -528,163 +452,62 @@ type PersistentVolumeClaimSpec struct {
 	// * An existing PVC (PersistentVolumeClaim)
 	// If the provisioner or an external controller can support the specified data source,
 	// it will create a new volume based on the contents of the specified data source.
-	// dataSource contents will be copied to dataSourceRef, and dataSourceRef contents
-	// will be copied to dataSource when dataSourceRef.namespace is not specified.
-	// If the namespace is specified, then dataSourceRef will not be copied to dataSource.
+	// If the AnyVolumeDataSource feature gate is enabled, this field will always have
+	// the same contents as the DataSourceRef field.
 	// +optional
 	DataSource *TypedLocalObjectReference
 	// Specifies the object from which to populate the volume with data, if a non-empty
-	// volume is desired. This may be any object from a non-empty API group (non
+	// volume is desired. This may be any local object from a non-empty API group (non
 	// core object) or a PersistentVolumeClaim object.
 	// When this field is specified, volume binding will only succeed if the type of
 	// the specified object matches some installed volume populator or dynamic
 	// provisioner.
-	// This field will replace the functionality of the dataSource field and as such
+	// This field will replace the functionality of the DataSource field and as such
 	// if both fields are non-empty, they must have the same value. For backwards
-	// compatibility, when namespace isn't specified in dataSourceRef,
-	// both fields (dataSource and dataSourceRef) will be set to the same
+	// compatibility, both fields (DataSource and DataSourceRef) will be set to the same
 	// value automatically if one of them is empty and the other is non-empty.
-	// When namespace is specified in dataSourceRef,
-	// dataSource isn't set to the same value and must be empty.
-	// There are three important differences between dataSource and dataSourceRef:
-	// * While dataSource only allows two specific types of objects, dataSourceRef
+	// There are two important differences between DataSource and DataSourceRef:
+	// * While DataSource only allows two specific types of objects, DataSourceRef
 	//   allows any non-core object, as well as PersistentVolumeClaim objects.
-	// * While dataSource ignores disallowed values (dropping them), dataSourceRef
+	// * While DataSource ignores disallowed values (dropping them), DataSourceRef
 	//   preserves all values, and generates an error if a disallowed value is
 	//   specified.
-	// * While dataSource only allows local objects, dataSourceRef allows objects
-	//   in any namespaces.
+	// (Beta) Using this field requires the AnyVolumeDataSource feature gate to be enabled.
 	// +optional
-	DataSourceRef *TypedObjectReference
-	// volumeAttributesClassName may be used to set the VolumeAttributesClass used by this claim.
-	// If specified, the CSI driver will create or update the volume with the attributes defined
-	// in the corresponding VolumeAttributesClass. This has a different purpose than storageClassName,
-	// it can be changed after the claim is created. An empty string or nil value indicates that no
-	// VolumeAttributesClass will be applied to the claim. If the claim enters an Infeasible error state,
-	// this field can be reset to its previous value (including nil) to cancel the modification.
-	// If the resource referred to by volumeAttributesClass does not exist, this PersistentVolumeClaim will be
-	// set to a Pending state, as reflected by the modifyVolumeStatus field, until such as a resource
-	// exists.
-	// More info: https://kubernetes.io/docs/concepts/storage/volume-attributes-classes/
-	// +featureGate=VolumeAttributesClass
-	// +optional
-	VolumeAttributesClassName *string
-}
-
-type TypedObjectReference struct {
-	// APIGroup is the group for the resource being referenced.
-	// If APIGroup is not specified, the specified Kind must be in the core API group.
-	// For any other third-party types, APIGroup is required.
-	// +optional
-	APIGroup *string
-	// Kind is the type of resource being referenced
-	Kind string
-	// Name is the name of resource being referenced
-	Name string
-	// Namespace is the namespace of resource being referenced
-	// Note that when a namespace is specified, a gateway.networking.k8s.io/ReferenceGrant object is required in the referent namespace to allow that namespace's owner to accept the reference. See the ReferenceGrant documentation for details.
-	// (Alpha) This field requires the CrossNamespaceVolumeDataSource feature gate to be enabled.
-	// +featureGate=CrossNamespaceVolumeDataSource
-	// +optional
-	Namespace *string
+	DataSourceRef *TypedLocalObjectReference
 }
 
 // PersistentVolumeClaimConditionType defines the condition of PV claim.
-// Valid values are:
-//   - "Resizing", "FileSystemResizePending"
-//
-// If RecoverVolumeExpansionFailure feature gate is enabled, then following additional values can be expected:
-//   - "ControllerResizeError", "NodeResizeError"
-//
-// If VolumeAttributesClass feature gate is enabled, then following additional values can be expected:
-//   - "ModifyVolumeError", "ModifyingVolume"
+// Valid values are either "Resizing" or "FileSystemResizePending".
 type PersistentVolumeClaimConditionType string
 
-// These are valid conditions of PVC
+// These are valid conditions of Pvc
 const (
 	// An user trigger resize of pvc has been started
 	PersistentVolumeClaimResizing PersistentVolumeClaimConditionType = "Resizing"
 	// PersistentVolumeClaimFileSystemResizePending - controller resize is finished and a file system resize is pending on node
 	PersistentVolumeClaimFileSystemResizePending PersistentVolumeClaimConditionType = "FileSystemResizePending"
-
-	// PersistentVolumeClaimControllerResizeError indicates an error while resizing volume for size in the controller
-	PersistentVolumeClaimControllerResizeError PersistentVolumeClaimConditionType = "ControllerResizeError"
-	// PersistentVolumeClaimNodeResizeError indicates an error while resizing volume for size in the node.
-	PersistentVolumeClaimNodeResizeError PersistentVolumeClaimConditionType = "NodeResizeError"
-
-	// Applying the target VolumeAttributesClass encountered an error
-	PersistentVolumeClaimVolumeModifyVolumeError PersistentVolumeClaimConditionType = "ModifyVolumeError"
-	// Volume is being modified
-	PersistentVolumeClaimVolumeModifyingVolume PersistentVolumeClaimConditionType = "ModifyingVolume"
-
-	// PersistentVolumeClaimUnused indicates whether the PVC is currently not in use by any Pod.
-	// When status is True, the PVC is not referenced by any non-terminal Pod.
-	// The lastTransitionTime indicates when the PVC last transitioned to being unused.
-	//
-	// Both in-use time and unused time duration indicated by this condition may be shorter or
-	// slightly longer than actual in-use time or unused time because of processing delays or
-	// when this feature was enabled in the cluster.
-	//
-	// Requires PersistentVolumeClaimUnusedSinceTime alpha featuregate
-	PersistentVolumeClaimUnused PersistentVolumeClaimConditionType = "Unused"
 )
 
 // +enum
-// When a controller receives persistentvolume claim update with ClaimResourceStatus for a resource
-// that it does not recognizes, then it should ignore that update and let other controllers
-// handle it.
-type ClaimResourceStatus string
+type PersistentVolumeClaimResizeStatus string
 
 const (
-	// State set when resize controller starts resizing the volume in control-plane
-	PersistentVolumeClaimControllerResizeInProgress ClaimResourceStatus = "ControllerResizeInProgress"
-
-	// State set when resize has failed in resize controller with a terminal unrecoverable error.
-	// Transient errors such as timeout should not set this status and should leave allocatedResourceStatus
+	// When expansion is complete, the empty string is set by resize controller or kubelet.
+	PersistentVolumeClaimNoExpansionInProgress PersistentVolumeClaimResizeStatus = ""
+	// State set when resize controller starts expanding the volume in control-plane
+	PersistentVolumeClaimControllerExpansionInProgress PersistentVolumeClaimResizeStatus = "ControllerExpansionInProgress"
+	// State set when expansion has failed in resize controller with a terminal error.
+	// Transient errors such as timeout should not set this status and should leave ResizeStatus
 	// unmodified, so as resize controller can resume the volume expansion.
-	PersistentVolumeClaimControllerResizeInfeasible ClaimResourceStatus = "ControllerResizeInfeasible"
-
-	// State set when resize controller has finished resizing the volume but further resizing of volume
-	// is needed on the node.
-	PersistentVolumeClaimNodeResizePending ClaimResourceStatus = "NodeResizePending"
-	// State set when kubelet starts resizing the volume.
-	PersistentVolumeClaimNodeResizeInProgress ClaimResourceStatus = "NodeResizeInProgress"
-	// State set when resizing has failed in kubelet with a terminal unrecoverable error. Transient errors
-	// shouldn't set this status
-	PersistentVolumeClaimNodeResizeInfeasible ClaimResourceStatus = "NodeResizeInfeasible"
+	PersistentVolumeClaimControllerExpansionFailed PersistentVolumeClaimResizeStatus = "ControllerExpansionFailed"
+	// State set when resize controller has finished expanding the volume but further expansion is needed on the node.
+	PersistentVolumeClaimNodeExpansionPending PersistentVolumeClaimResizeStatus = "NodeExpansionPending"
+	// State set when kubelet starts expanding the volume.
+	PersistentVolumeClaimNodeExpansionInProgress PersistentVolumeClaimResizeStatus = "NodeExpansionInProgress"
+	// State set when expansion has failed in kubelet with a terminal error. Transient errors don't set NodeExpansionFailed.
+	PersistentVolumeClaimNodeExpansionFailed PersistentVolumeClaimResizeStatus = "NodeExpansionFailed"
 )
-
-// +enum
-// New statuses can be added in the future. Consumers should check for unknown statuses and fail appropriately
-type PersistentVolumeClaimModifyVolumeStatus string
-
-const (
-	// Pending indicates that the PersistentVolumeClaim cannot be modified due to unmet requirements, such as
-	// the specified VolumeAttributesClass not existing
-	PersistentVolumeClaimModifyVolumePending PersistentVolumeClaimModifyVolumeStatus = "Pending"
-	// InProgress indicates that the volume is being modified
-	PersistentVolumeClaimModifyVolumeInProgress PersistentVolumeClaimModifyVolumeStatus = "InProgress"
-	// Infeasible indicates that the request has been rejected as invalid by the CSI driver. To
-	// resolve the error, a valid VolumeAttributesClass needs to be specified
-	PersistentVolumeClaimModifyVolumeInfeasible PersistentVolumeClaimModifyVolumeStatus = "Infeasible"
-)
-
-// ModifyVolumeStatus represents the status object of ControllerModifyVolume operation
-type ModifyVolumeStatus struct {
-	// targetVolumeAttributesClassName is the name of the VolumeAttributesClass the PVC currently being reconciled
-	TargetVolumeAttributesClassName string
-	// status is the status of the ControllerModifyVolume operation. It can be in any of following states:
-	//  - Pending
-	//    Pending indicates that the PersistentVolumeClaim cannot be modified due to unmet requirements, such as
-	//    the specified VolumeAttributesClass not existing.
-	//  - InProgress
-	//    InProgress indicates that the volume is being modified.
-	//  - Infeasible
-	//   Infeasible indicates that the request has been rejected as invalid by the CSI driver. To
-	// 	  resolve the error, a valid VolumeAttributesClass needs to be specified.
-	// Note: New statuses can be added in the future. Consumers should check for unknown statuses and fail appropriately.
-	Status PersistentVolumeClaimModifyVolumeStatus
-}
 
 // PersistentVolumeClaimCondition represents the current condition of PV claim
 type PersistentVolumeClaimCondition struct {
@@ -713,74 +536,24 @@ type PersistentVolumeClaimStatus struct {
 	Capacity ResourceList
 	// +optional
 	Conditions []PersistentVolumeClaimCondition
-	// AllocatedResources tracks the resources allocated to a PVC including its capacity.
-	// Key names follow standard Kubernetes label syntax. Valid values are either:
-	// 	* Un-prefixed keys:
-	//		- storage - the capacity of the volume.
-	//	* Custom resources must use implementation-defined prefixed names such as "example.com/my-custom-resource"
-	// Apart from above values - keys that are unprefixed or have kubernetes.io prefix are considered
-	// reserved and hence may not be used.
-	//
-	// Capacity reported here may be larger than the actual capacity when a volume expansion operation
-	// is requested.
+	// The storage resource within AllocatedResources tracks the capacity allocated to a PVC. It may
+	// be larger than the actual capacity when a volume expansion operation is requested.
 	// For storage quota, the larger value from allocatedResources and PVC.spec.resources is used.
 	// If allocatedResources is not set, PVC.spec.resources alone is used for quota calculation.
 	// If a volume expansion capacity request is lowered, allocatedResources is only
 	// lowered if there are no expansion operations in progress and if the actual volume capacity
 	// is equal or lower than the requested capacity.
-	//
-	// A controller that receives PVC update with previously unknown resourceName
-	// should ignore the update for the purpose it was designed. For example - a controller that
-	// only is responsible for resizing capacity of the volume, should ignore PVC updates that change other valid
-	// resources associated with PVC.
+	// This is an alpha field and requires enabling RecoverVolumeExpansionFailure feature.
+	// +featureGate=RecoverVolumeExpansionFailure
 	// +optional
 	AllocatedResources ResourceList
-	// AllocatedResourceStatuses stores status of resource being resized for the given PVC.
-	// Key names follow standard Kubernetes label syntax. Valid values are either:
-	// 	* Un-prefixed keys:
-	//		- storage - the capacity of the volume.
-	//	* Custom resources must use implementation-defined prefixed names such as "example.com/my-custom-resource"
-	// Apart from above values - keys that are unprefixed or have kubernetes.io prefix are considered
-	// reserved and hence may not be used.
-	//
-	// ClaimResourceStatus can be in any of following states:
-	//	- ControllerResizeInProgress:
-	//		State set when resize controller starts resizing the volume in control-plane.
-	// 	- ControllerResizeFailed:
-	//		State set when resize has failed in resize controller with a terminal error.
-	//	- NodeResizePending:
-	//		State set when resize controller has finished resizing the volume but further resizing of
-	//		volume is needed on the node.
-	//	- NodeResizeInProgress:
-	//		State set when kubelet starts resizing the volume.
-	//	- NodeResizeFailed:
-	//		State set when resizing has failed in kubelet with a terminal error. Transient errors don't set
-	//		NodeResizeFailed.
-	// For example: if expanding a PVC for more capacity - this field can be one of the following states:
-	// 	- pvc.status.allocatedResourceStatus['storage'] = "ControllerResizeInProgress"
-	//      - pvc.status.allocatedResourceStatus['storage'] = "ControllerResizeFailed"
-	//      - pvc.status.allocatedResourceStatus['storage'] = "NodeResizePending"
-	//      - pvc.status.allocatedResourceStatus['storage'] = "NodeResizeInProgress"
-	//      - pvc.status.allocatedResourceStatus['storage'] = "NodeResizeFailed"
-	// When this field is not set, it means that no resize operation is in progress for the given PVC.
-	//
-	// A controller that receives PVC update with previously unknown resourceName or ClaimResourceStatus
-	// should ignore the update for the purpose it was designed. For example - a controller that
-	// only is responsible for resizing capacity of the volume, should ignore PVC updates that change other valid
-	// resources associated with PVC.
-	// +mapType=granular
+	// ResizeStatus stores status of resize operation.
+	// ResizeStatus is not set by default but when expansion is complete resizeStatus is set to empty
+	// string by resize controller or kubelet.
+	// This is an alpha field and requires enabling RecoverVolumeExpansionFailure feature.
+	// +featureGate=RecoverVolumeExpansionFailure
 	// +optional
-	AllocatedResourceStatuses map[ResourceName]ClaimResourceStatus
-	// currentVolumeAttributesClassName is the current name of the VolumeAttributesClass the PVC is using.
-	// When unset, there is no VolumeAttributeClass applied to this PersistentVolumeClaim
-	// +featureGate=VolumeAttributesClass
-	// +optional
-	CurrentVolumeAttributesClassName *string
-	// ModifyVolumeStatus represents the status object of ControllerModifyVolume operation.
-	// When this is unset, there is no ModifyVolume operation being attempted.
-	// +featureGate=VolumeAttributesClass
-	// +optional
-	ModifyVolumeStatus *ModifyVolumeStatus
+	ResizeStatus *PersistentVolumeClaimResizeStatus
 }
 
 // PersistentVolumeAccessMode defines various access modes for PV.
@@ -884,7 +657,7 @@ type EmptyDirVolumeSource struct {
 	// The maximum usage on memory medium EmptyDir would be the minimum value between
 	// the SizeLimit specified here and the sum of memory limits of all containers in a pod.
 	// The default is nil which means that the limit is undefined.
-	// More info: https://kubernetes.io/docs/concepts/storage/volumes#emptydir
+	// More info: http://kubernetes.io/docs/user-guide/volumes#emptydir
 	// +optional
 	SizeLimit *resource.Quantity
 }
@@ -1831,99 +1604,6 @@ type ServiceAccountTokenProjection struct {
 	Path string
 }
 
-// ClusterTrustBundleProjection allows a pod to access the
-// `.spec.trustBundle` field of a ClusterTrustBundle object in an auto-updating
-// file.
-type ClusterTrustBundleProjection struct {
-	// Select a single ClusterTrustBundle by object name.   Mutually-exclusive
-	// with SignerName and LabelSelector.
-	Name *string
-
-	// Select all ClusterTrustBundles for this signer that match LabelSelector.
-	// Mutually-exclusive with Name.
-	SignerName *string
-
-	// Select all ClusterTrustBundles that match this LabelSelecotr.
-	// Mutually-exclusive with Name.
-	LabelSelector *metav1.LabelSelector
-
-	// Block pod startup if the selected ClusterTrustBundle(s) aren't available?
-	Optional *bool
-
-	// Relative path from the volume root to write the bundle.
-	Path string
-}
-
-// PodCertificateProjection provides a private key and X.509 certificate in
-// a combined file.
-type PodCertificateProjection struct {
-	// Kubelet's generated CSRs will be addressed to this signer.
-	SignerName string
-
-	// The type of keypair Kubelet will generate for the pod.
-	//
-	// Valid values are "RSA3072", "RSA4096", "ECDSAP256", "ECDSAP384",
-	// "ECDSAP521", and "ED25519".
-	KeyType string
-
-	// maxExpirationSeconds is the maximum lifetime permitted for the
-	// certificate.
-	//
-	// Kubelet copies this value verbatim into the PodCertificateRequests it
-	// generates for this projection.
-	//
-	// If omitted, kube-apiserver will set it to 86400(24 hours). kube-apiserver
-	// will reject values shorter than 3600 (1 hour).  The maximum allowable
-	// value is 7862400 (91 days).
-	//
-	// The signer implementation is then free to issue a certificate with any
-	// lifetime *shorter* than MaxExpirationSeconds, but no shorter than 3600
-	// seconds (1 hour).  This constraint is enforced by kube-apiserver.
-	// `kubernetes.io` signers will never issue certificates with a lifetime
-	// longer than 24 hours.
-	MaxExpirationSeconds *int32
-
-	// Write the credential bundle at this path in the projected volume.
-	//
-	// The credential bundle is a single file that contains multiple PEM blocks.
-	// The first PEM block is a PRIVATE KEY block, containing a PKCS#8 private
-	// key.
-	//
-	// The remaining blocks are CERTIFICATE blocks, containing the issued
-	// certificate chain from the signer (leaf and any intermediates).
-	//
-	// Using credentialBundlePath lets your Pod's application code make a single
-	// atomic read that retrieves a consistent key and certificate chain.  If you
-	// project them to separate files, your application code will need to
-	// additionally check that the leaf certificate was issued to the key.
-	CredentialBundlePath string
-
-	// Write the key at this path in the projected volume.
-	//
-	// When using keyPath and certificateChainPath, your application needs to check
-	// that the key and leaf certificate are consistent, because it is possible to
-	// read the files mid-rotation.
-	KeyPath string
-
-	// Write the certificate chain at this path in the projected volume.
-	CertificateChainPath string
-
-	// userAnnotations allow pod authors to pass additional information to
-	// the signer implementation.  Kubernetes does not restrict or validate this
-	// metadata in any way.
-	//
-	// These values are copied verbatim into the `spec.unverifiedUserAnnotations` field of
-	// the PodCertificateRequest objects that Kubelet creates.
-	//
-	// Entries are subject to the same validation as object metadata annotations,
-	// with the addition that all keys must be domain-prefixed. No restrictions
-	// are placed on values, except an overall size limitation on the entire field.
-	//
-	// Signers should document the keys and values they support. Signers should
-	// deny requests that contain keys they do not recognize.
-	UserAnnotations map[string]string
-}
-
 // ProjectedVolumeSource represents a projected volume source
 type ProjectedVolumeSource struct {
 	// list of volume projections
@@ -1949,10 +1629,6 @@ type VolumeProjection struct {
 	ConfigMap *ConfigMapProjection
 	// information about the serviceAccountToken data to project
 	ServiceAccountToken *ServiceAccountTokenProjection
-	// information about the ClusterTrustBundle data to project
-	ClusterTrustBundle *ClusterTrustBundleProjection
-	// information about the pod certificate to project.
-	PodCertificate *PodCertificateProjection
 }
 
 // KeyToPath maps a string key to a path within a volume.
@@ -1973,7 +1649,7 @@ type KeyToPath struct {
 	Mode *int32
 }
 
-// LocalVolumeSource represents directly-attached storage with node affinity
+// LocalVolumeSource represents directly-attached storage with node affinity (Beta feature)
 type LocalVolumeSource struct {
 	// The full path to the volume on the node.
 	// It can be either a directory or block device (disk, partition, ...).
@@ -2040,6 +1716,7 @@ type CSIPersistentVolumeSource struct {
 	// ControllerExpandSecretRef is a reference to the secret object containing
 	// sensitive information to pass to the CSI driver to complete the CSI
 	// ControllerExpandVolume call.
+	// This is an beta field and requires enabling ExpandCSIVolumes feature gate.
 	// This field is optional, and may be empty if no secret is required. If the
 	// secret object contains more than one secret, all secrets are passed.
 	// +optional
@@ -2048,6 +1725,7 @@ type CSIPersistentVolumeSource struct {
 	// NodeExpandSecretRef is a reference to the secret object containing
 	// sensitive information to pass to the CSI driver to complete the CSI
 	// NodeExpandVolume call.
+	// This is an alpha field and requires enabling CSINodeExpandSecret feature gate.
 	// This field is optional, may be omitted if no secret is required. If the
 	// secret object contains more than one secret, all secrets are passed.
 	// +optional
@@ -2155,24 +1833,6 @@ type VolumeMount struct {
 	// Optional: Defaults to false (read-write).
 	// +optional
 	ReadOnly bool
-	// RecursiveReadOnly specifies whether read-only mounts should be handled
-	// recursively.
-	//
-	// If ReadOnly is false, this field has no meaning and must be unspecified.
-	//
-	// If ReadOnly is true, and this field is set to Disabled, the mount is not made
-	// recursively read-only.  If this field is set to IfPossible, the mount is made
-	// recursively read-only, if it is supported by the container runtime.  If this
-	// field is set to Enabled, the mount is made recursively read-only if it is
-	// supported by the container runtime, otherwise the pod will not be started and
-	// an error will be generated to indicate the reason.
-	//
-	// If this field is set to IfPossible or Enabled, MountPropagation must be set to
-	// None (or be unspecified, which defaults to None).
-	//
-	// If this field is not specified, it is treated as an equivalent of Disabled.
-	// +optional
-	RecursiveReadOnly *RecursiveReadOnlyMode
 	// Required. If the path is not an absolute path (e.g. some/path) it
 	// will be prepended with the appropriate root prefix for the operating
 	// system.  On Linux this is '/', on Windows this is 'C:\'.
@@ -2185,8 +1845,6 @@ type VolumeMount struct {
 	// to container and the other way around.
 	// When not set, MountPropagationNone is used.
 	// This field is beta in 1.10.
-	// When RecursiveReadOnly is set to IfPossible or to Enabled, MountPropagation must be None or unspecified
-	// (which defaults to None).
 	// +optional
 	MountPropagation *MountPropagationMode
 	// Expanded path within the volume from which the container's volume should be mounted.
@@ -2222,18 +1880,6 @@ const (
 	MountPropagationBidirectional MountPropagationMode = "Bidirectional"
 )
 
-// RecursiveReadOnlyMode describes recursive-readonly mode.
-type RecursiveReadOnlyMode string
-
-const (
-	// RecursiveReadOnlyDisabled disables recursive-readonly mode.
-	RecursiveReadOnlyDisabled RecursiveReadOnlyMode = "Disabled"
-	// RecursiveReadOnlyIfPossible enables recursive-readonly mode if possible.
-	RecursiveReadOnlyIfPossible RecursiveReadOnlyMode = "IfPossible"
-	// RecursiveReadOnlyEnabled enables recursive-readonly mode, or raise an error.
-	RecursiveReadOnlyEnabled RecursiveReadOnlyMode = "Enabled"
-)
-
 // VolumeDevice describes a mapping of a raw block device within a container.
 type VolumeDevice struct {
 	// name must match the name of a persistentVolumeClaim in the pod
@@ -2244,8 +1890,7 @@ type VolumeDevice struct {
 
 // EnvVar represents an environment variable present in a Container.
 type EnvVar struct {
-	// Required: Name of the environment variable.
-	// May consist of any printable ASCII characters except '='.
+	// Required: This must be a C_IDENTIFIER.
 	Name string
 	// Optional: no more than one of the following may be specified.
 	// Optional: Defaults to ""; variable references $(VAR_NAME) are expanded
@@ -2280,38 +1925,6 @@ type EnvVarSource struct {
 	// Selects a key of a secret in the pod's namespace.
 	// +optional
 	SecretKeyRef *SecretKeySelector
-	// FileKeyRef selects a key of the env file.
-	// Requires the EnvFiles feature gate to be enabled.
-	//
-	// +featureGate=EnvFiles
-	// +optional
-	FileKeyRef *FileKeySelector
-}
-
-// FileKeySelector selects a key of the env file.
-type FileKeySelector struct {
-	// The name of the volume mount containing the env file.
-	// +required
-	VolumeName string
-	// The path within the volume from which to select the file.
-	// Must be relative and may not contain the '..' path or start with '..'.
-	// +required
-	Path string
-	// The key within the env file. An invalid key will prevent the pod from starting.
-	// The keys defined within a source may consist of any printable ASCII characters except '='.
-	// During Alpha stage of the EnvFiles feature gate, the key size is limited to 128 characters.
-	// +required
-	Key string
-	// Specify whether the file or its key must be defined. If the file or key
-	// does not exist, then the env var is not published.
-	// If optional is set to true and the specified key does not exist,
-	// the environment variable will not be set in the Pod's containers.
-	//
-	// If optional is set to false and the specified key does not exist,
-	// an error will be returned during Pod creation.
-	// +optional
-	// +default=false
-	Optional *bool
 }
 
 // ObjectFieldSelector selects an APIVersioned field of an object.
@@ -2358,17 +1971,16 @@ type SecretKeySelector struct {
 	Optional *bool
 }
 
-// EnvFromSource represents the source of a set of ConfigMaps or Secrets
+// EnvFromSource represents the source of a set of ConfigMaps
 type EnvFromSource struct {
-	// Optional text to prepend to the name of each environment variable.
-	// May consist of any printable ASCII characters except '='.
+	// An optional identifier to prepend to each key in the ConfigMap.
 	// +optional
 	Prefix string
 	// The ConfigMap to select from.
-	// +optional
+	//+optional
 	ConfigMapRef *ConfigMapEnvSource
 	// The Secret to select from.
-	// +optional
+	//+optional
 	SecretRef *SecretEnvSource
 }
 
@@ -2400,8 +2012,7 @@ type SecretEnvSource struct {
 
 // HTTPHeader describes a custom header to be used in HTTP probes
 type HTTPHeader struct {
-	// The header field name.
-	// This will be canonicalized upon output, so case-variant names will be understood as the same header.
+	// The header field name
 	Name string
 	// The header field value
 	Value string
@@ -2457,12 +2068,6 @@ type ExecAction struct {
 	Command []string
 }
 
-// SleepAction describes a "sleep" action.
-type SleepAction struct {
-	// Seconds is the number of seconds to sleep.
-	Seconds int64
-}
-
 // Probe describes a health check to be performed against a container to determine whether it is
 // alive or ready to receive traffic.
 type Probe struct {
@@ -2508,33 +2113,6 @@ const (
 	// PullIfNotPresent means that kubelet pulls if the image isn't present on disk. Container will fail if the image isn't present and the pull fails.
 	PullIfNotPresent PullPolicy = "IfNotPresent"
 )
-
-// ResourceResizeRestartPolicy specifies how to handle container resource resize.
-type ResourceResizeRestartPolicy string
-
-// These are the valid resource resize restart policy values:
-const (
-	// 'NotRequired' means Kubernetes will try to resize the container
-	// without restarting it, if possible. Kubernetes may however choose to
-	// restart the container if it is unable to actuate resize without a
-	// restart. For e.g. the runtime doesn't support restart-free resizing.
-	NotRequired ResourceResizeRestartPolicy = "NotRequired"
-	// 'RestartContainer' means Kubernetes will resize the container in-place
-	// by stopping and starting the container when new resources are applied.
-	// This is needed for legacy applications. For e.g. java apps using the
-	// -xmxN flag which are unable to use resized memory without restarting.
-	RestartContainer ResourceResizeRestartPolicy = "RestartContainer"
-)
-
-// ContainerResizePolicy represents resource resize policy for the container.
-type ContainerResizePolicy struct {
-	// Name of the resource to which this resource resize policy applies.
-	// Supported values: cpu, memory.
-	ResourceName ResourceName
-	// Restart policy to apply when specified resource is resized.
-	// If not specified, it defaults to NotRequired.
-	RestartPolicy ResourceResizeRestartPolicy
-}
 
 // PreemptionPolicy describes a policy for if/when to preempt a pod.
 type PreemptionPolicy string
@@ -2582,44 +2160,6 @@ type ResourceRequirements struct {
 	// otherwise to an implementation-defined value
 	// +optional
 	Requests ResourceList
-	// Claims lists the names of resources, defined in spec.resourceClaims,
-	// that are used by this container.
-	//
-	// This field depends on the
-	// DynamicResourceAllocation feature gate.
-	//
-	// This field is immutable. It can only be set for containers.
-	//
-	// +featureGate=DynamicResourceAllocation
-	// +optional
-	Claims []ResourceClaim
-}
-
-// VolumeResourceRequirements describes the storage resource requirements for a volume.
-type VolumeResourceRequirements struct {
-	// Limits describes the maximum amount of compute resources allowed.
-	// +optional
-	Limits ResourceList
-	// Requests describes the minimum amount of compute resources required.
-	// If Request is omitted for a container, it defaults to Limits if that is explicitly specified,
-	// otherwise to an implementation-defined value
-	// +optional
-	Requests ResourceList
-}
-
-// ResourceClaim references one entry in PodSpec.ResourceClaims.
-type ResourceClaim struct {
-	// Name must match the name of one entry in pod.spec.resourceClaims of
-	// the Pod where this field is used. It makes that resource available
-	// inside a container.
-	Name string
-
-	// Request is the name chosen for a request in the referenced claim.
-	// If empty, everything from the claim is made available, otherwise
-	// only the result of this request.
-	//
-	// +optional
-	Request string
 }
 
 // Container represents a single container that is expected to be run on the host.
@@ -2651,8 +2191,7 @@ type Container struct {
 	// +optional
 	Ports []ContainerPort
 	// List of sources to populate environment variables in the container.
-	// The keys defined within a source may consist of any printable ASCII characters except '='.
-	// All invalid keys
+	// The keys defined within a source must be a C_IDENTIFIER. All invalid keys
 	// will be reported as an event when the container is starting. When a key exists in multiple
 	// sources, the value associated with the last source will take precedence.
 	// Values defined by an Env with a duplicate key will take precedence.
@@ -2664,50 +2203,6 @@ type Container struct {
 	// Compute resource requirements.
 	// +optional
 	Resources ResourceRequirements
-	// Resources resize policy for the container.
-	// This field cannot be set on ephemeral containers.
-	// +featureGate=InPlacePodVerticalScaling
-	// +optional
-	ResizePolicy []ContainerResizePolicy
-	// RestartPolicy defines the restart behavior of individual containers in a pod.
-	// This overrides the pod-level restart policy. When this field is not specified,
-	// the restart behavior is defined by the Pod's restart policy and the container type.
-	// If restartPolicyRules are specified, the container-level restartPolicy is also
-	// required as the "default" policy if no rules matched. The restartPolicyRules takes
-	// precedence over the container-level restart policies. This is an alpha-level feature
-	// and is controlled by the feature gate "ContainerRestartRules". If the feature is
-	// not enabled, the only allowed value is "Always".
-	// Additionally, setting the RestartPolicy as "Always" for the init container will
-	// have the following effect:
-	// this init container will be continually restarted on
-	// exit until all regular containers have terminated. Once all regular
-	// containers have completed, all init containers with restartPolicy "Always"
-	// will be shut down. This lifecycle differs from normal init containers and
-	// is often referred to as a "sidecar" container. Although this init
-	// container still starts in the init container sequence, it does not wait
-	// for the container to complete before proceeding to the next init
-	// container. Instead, the next init container starts immediately after this
-	// init container is started, or after any startupProbe has successfully
-	// completed.
-	// +optional
-	RestartPolicy *ContainerRestartPolicy
-	// Represents a list of rules to be checked to determine if the
-	// container should be restarted on exit. The rules are evaluated in
-	// order. Once a rule matches a container exit condition, the remaining
-	// rules are ignored. If no rule matches the container exit condition,
-	// the Container-level restart policy determines the whether the container
-	// is restarted or not. This is an alpha-level feature, and controlled by
-	// the feature gate "ContainerRestartRules". If the feature is not enabled,
-	// this field is not allowed. Constraints on the rules:
-	// - At most 20 rules are allowed.
-	// - Rules can have the same action.
-	// - Identical rules are not forbidden in validations.
-	// When rules are specified, container MUST set RestartPolicy explicitly
-	// even it if matches the Pod's RestartPolicy.
-	// +featureGate=ContainerRestartRules
-	// +optional
-	// +listType=atomic
-	RestartPolicyRules []ContainerRestartRule
 	// +optional
 	VolumeMounts []VolumeMount
 	// volumeDevices is the list of block devices to be used by the container.
@@ -2757,6 +2252,8 @@ type ProbeHandler struct {
 	TCPSocket *TCPSocketAction
 
 	// GRPC specifies an action involving a GRPC port.
+	// This is a beta field and requires enabling GRPCContainerProbe feature gate.
+	// +featureGate=GRPCContainerProbe
 	// +optional
 	GRPC *GRPCAction
 }
@@ -2775,9 +2272,6 @@ type LifecycleHandler struct {
 	// lifecycle hooks will fail in runtime when tcp handler is specified.
 	// +optional
 	TCPSocket *TCPSocketAction
-	// Sleep represents the duration that the container should sleep before being terminated.
-	// +optional
-	Sleep *SleepAction
 }
 
 type GRPCAction struct {
@@ -2792,78 +2286,6 @@ type GRPCAction struct {
 	// +optional
 	Service *string
 }
-
-// Signal defines the stop signal of containers
-// +enum
-type Signal string
-
-const (
-	SIGABRT         Signal = "SIGABRT"
-	SIGALRM         Signal = "SIGALRM"
-	SIGBUS          Signal = "SIGBUS"
-	SIGCHLD         Signal = "SIGCHLD"
-	SIGCLD          Signal = "SIGCLD"
-	SIGCONT         Signal = "SIGCONT"
-	SIGFPE          Signal = "SIGFPE"
-	SIGHUP          Signal = "SIGHUP"
-	SIGILL          Signal = "SIGILL"
-	SIGINT          Signal = "SIGINT"
-	SIGIO           Signal = "SIGIO"
-	SIGIOT          Signal = "SIGIOT"
-	SIGKILL         Signal = "SIGKILL"
-	SIGPIPE         Signal = "SIGPIPE"
-	SIGPOLL         Signal = "SIGPOLL"
-	SIGPROF         Signal = "SIGPROF"
-	SIGPWR          Signal = "SIGPWR"
-	SIGQUIT         Signal = "SIGQUIT"
-	SIGSEGV         Signal = "SIGSEGV"
-	SIGSTKFLT       Signal = "SIGSTKFLT"
-	SIGSTOP         Signal = "SIGSTOP"
-	SIGSYS          Signal = "SIGSYS"
-	SIGTERM         Signal = "SIGTERM"
-	SIGTRAP         Signal = "SIGTRAP"
-	SIGTSTP         Signal = "SIGTSTP"
-	SIGTTIN         Signal = "SIGTTIN"
-	SIGTTOU         Signal = "SIGTTOU"
-	SIGURG          Signal = "SIGURG"
-	SIGUSR1         Signal = "SIGUSR1"
-	SIGUSR2         Signal = "SIGUSR2"
-	SIGVTALRM       Signal = "SIGVTALRM"
-	SIGWINCH        Signal = "SIGWINCH"
-	SIGXCPU         Signal = "SIGXCPU"
-	SIGXFSZ         Signal = "SIGXFSZ"
-	SIGRTMIN        Signal = "SIGRTMIN"
-	SIGRTMINPLUS1   Signal = "SIGRTMIN+1"
-	SIGRTMINPLUS2   Signal = "SIGRTMIN+2"
-	SIGRTMINPLUS3   Signal = "SIGRTMIN+3"
-	SIGRTMINPLUS4   Signal = "SIGRTMIN+4"
-	SIGRTMINPLUS5   Signal = "SIGRTMIN+5"
-	SIGRTMINPLUS6   Signal = "SIGRTMIN+6"
-	SIGRTMINPLUS7   Signal = "SIGRTMIN+7"
-	SIGRTMINPLUS8   Signal = "SIGRTMIN+8"
-	SIGRTMINPLUS9   Signal = "SIGRTMIN+9"
-	SIGRTMINPLUS10  Signal = "SIGRTMIN+10"
-	SIGRTMINPLUS11  Signal = "SIGRTMIN+11"
-	SIGRTMINPLUS12  Signal = "SIGRTMIN+12"
-	SIGRTMINPLUS13  Signal = "SIGRTMIN+13"
-	SIGRTMINPLUS14  Signal = "SIGRTMIN+14"
-	SIGRTMINPLUS15  Signal = "SIGRTMIN+15"
-	SIGRTMAXMINUS14 Signal = "SIGRTMAX-14"
-	SIGRTMAXMINUS13 Signal = "SIGRTMAX-13"
-	SIGRTMAXMINUS12 Signal = "SIGRTMAX-12"
-	SIGRTMAXMINUS11 Signal = "SIGRTMAX-11"
-	SIGRTMAXMINUS10 Signal = "SIGRTMAX-10"
-	SIGRTMAXMINUS9  Signal = "SIGRTMAX-9"
-	SIGRTMAXMINUS8  Signal = "SIGRTMAX-8"
-	SIGRTMAXMINUS7  Signal = "SIGRTMAX-7"
-	SIGRTMAXMINUS6  Signal = "SIGRTMAX-6"
-	SIGRTMAXMINUS5  Signal = "SIGRTMAX-5"
-	SIGRTMAXMINUS4  Signal = "SIGRTMAX-4"
-	SIGRTMAXMINUS3  Signal = "SIGRTMAX-3"
-	SIGRTMAXMINUS2  Signal = "SIGRTMAX-2"
-	SIGRTMAXMINUS1  Signal = "SIGRTMAX-1"
-	SIGRTMAX        Signal = "SIGRTMAX"
-)
 
 // Lifecycle describes actions that the management system should take in response to container lifecycle
 // events.  For the PostStart and PreStop lifecycle handlers, management of the container blocks
@@ -2885,11 +2307,6 @@ type Lifecycle struct {
 	// More info: https://kubernetes.io/docs/concepts/containers/container-lifecycle-hooks/#container-hooks
 	// +optional
 	PreStop *LifecycleHandler
-	// StopSignal defines which signal will be sent to a container when it is being stopped.
-	// If not specified, the default is defined by the container runtime in use.
-	// StopSignal can only be set for Pods with a non-empty .spec.os.name
-	// +optional
-	StopSignal *Signal
 }
 
 // The below types are used by kube_client and api_server.
@@ -2952,166 +2369,24 @@ type ContainerState struct {
 	Terminated *ContainerStateTerminated
 }
 
-// ContainerStatus contains details for the current status of this container.
+// ContainerStatus represents the status of a container
 type ContainerStatus struct {
-	// Name is a DNS_LABEL representing the unique name of the container.
-	// Each container in a pod must have a unique name across all container types.
-	// Cannot be updated.
+	// Each container in a pod must have a unique name.
 	Name string
-	// State holds details about the container's current condition.
 	// +optional
 	State ContainerState
-	// LastTerminationState holds the last termination state of the container to
-	// help debug container crashes and restarts. This field is not
-	// populated if the container is still running and RestartCount is 0.
 	// +optional
 	LastTerminationState ContainerState
-	// Ready specifies whether the container is currently passing its readiness check.
-	// The value will change as readiness probes keep executing. If no readiness
-	// probes are specified, this field defaults to true once the container is
-	// fully started (see Started field).
-	//
-	// The value is typically used to determine whether a container is ready to
-	// accept traffic.
+	// Ready specifies whether the container has passed its readiness check.
 	Ready bool
-	// RestartCount holds the number of times the container has been restarted.
-	// Kubelet makes an effort to always increment the value, but there
-	// are cases when the state may be lost due to node restarts and then the value
-	// may be reset to 0. The value is never negative.
+	// Note that this is calculated from dead containers.  But those containers are subject to
+	// garbage collection.  This value will get capped at 5 by GC.
 	RestartCount int32
-	// Image is the name of container image that the container is running.
-	// The container image may not match the image used in the PodSpec,
-	// as it may have been resolved by the runtime.
-	// More info: https://kubernetes.io/docs/concepts/containers/images.
-	Image string
-	// ImageID is the image ID of the container's image. The image ID may not
-	// match the image ID of the image used in the PodSpec, as it may have been
-	// resolved by the runtime.
-	ImageID string
-	// ContainerID is the ID of the container in the format '<type>://<container_id>'.
-	// Where type is a container runtime identifier, returned from Version call of CRI API
-	// (for example "containerd").
+	Image        string
+	ImageID      string
 	// +optional
 	ContainerID string
-	// Started indicates whether the container has finished its postStart lifecycle hook
-	// and passed its startup probe.
-	// Initialized as false, becomes true after startupProbe is considered
-	// successful. Resets to false when the container is restarted, or if kubelet
-	// loses state temporarily. In both cases, startup probes will run again.
-	// Is always true when no startupProbe is defined and container is running and
-	// has passed the postStart lifecycle hook. The null value must be treated the
-	// same as false.
-	// +optional
-	Started *bool
-	// AllocatedResources represents the compute resources allocated for this container by the
-	// node. Kubelet sets this value to Container.Resources.Requests upon successful pod admission
-	// and after successfully admitting desired pod resize.
-	// +optional
-	AllocatedResources ResourceList
-	// Resources represents the compute resource requests and limits that have been successfully
-	// enacted on the running container after it has been started or has been successfully resized.
-	// +featureGate=InPlacePodVerticalScaling
-	// +optional
-	Resources *ResourceRequirements
-	// Status of volume mounts.
-	// +listType=atomic
-	// +optional
-	VolumeMounts []VolumeMountStatus
-	// User represents user identity information initially attached to the first process of the container
-	// +featureGate=SupplementalGroupsPolicy
-	// +optional
-	User *ContainerUser
-	// AllocatedResourcesStatus represents the status of various resources
-	// allocated for this Pod.
-	// +featureGate=ResourceHealthStatus
-	// +optional
-	AllocatedResourcesStatus []ResourceStatus
-	// StopSignal is the signal which will be sent to this container when it is stopped.  This might be
-	// the stop signal specified by the user, the signal specified in the container image, or the default
-	// stop signal of the container runtime on this node.
-	// +featureGate=ContainerStopSignals
-	// +optional
-	StopSignal *Signal
-}
-
-type ResourceStatus struct {
-	// Name of the resource. Must be unique within the pod and in case of non-DRA resource, match one of the resources from the pod spec.
-	// For DRA resources, the value must be "claim:<claim_name>/<request>".
-	// When this status is reported about a container, the "claim_name" and "request" must match one of the claims of this container.
-	// +required
-	Name ResourceName
-	// List of unique resources health. Each element in the list contains an unique resource ID and its health.
-	// At a minimum, for the lifetime of a Pod, resource ID must uniquely identify the resource allocated to the Pod on the Node.
-	// If other Pod on the same Node reports the status with the same resource ID, it must be the same resource they share.
-	// See ResourceID type definition for a specific format it has in various use cases.
-	// +listType=map
-	// +listMapKey=resourceID
-	Resources []ResourceHealth
-
-	// allow to extend this struct in future with the overall health fields or things like Device Plugin version
-}
-
-// ResourceID is calculated based on the source of this resource health information.
-// For DevicePlugin:
-//
-//	DeviceID, where DeviceID is how device plugin identifies the device. The same DeviceID can be found in PodResources API.
-//
-// DevicePlugin ID is usually a constant for the lifetime of a Node and typically can be used to uniquely identify the device on the node.
-//
-// For DRA:
-//
-//	<driver name>/<pool name>/<device name>: such a device can be looked up in the information published by that DRA driver to learn more about it. It is designed to be globally unique in a cluster.
-type ResourceID string
-
-type ResourceHealthStatus string
-
-const (
-	ResourceHealthStatusHealthy   ResourceHealthStatus = "Healthy"
-	ResourceHealthStatusUnhealthy ResourceHealthStatus = "Unhealthy"
-	ResourceHealthStatusUnknown   ResourceHealthStatus = "Unknown"
-)
-
-// ResourceHealth represents the health of a resource. It has the latest device health information.
-// This is a part of KEP https://kep.k8s.io/4680.
-type ResourceHealth struct {
-	// ResourceID is the unique identifier of the resource. See the ResourceID type for more information.
-	ResourceID ResourceID
-	// Health of the resource.
-	// can be one of:
-	//  - Healthy: operates as normal
-	//  - Unhealthy: reported unhealthy. We consider this a temporary health issue
-	//               since we do not have a mechanism today to distinguish
-	//               temporary and permanent issues.
-	//  - Unknown: The status cannot be determined.
-	//             For example, Device Plugin got unregistered and hasn't been re-registered since.
-	//
-	// In future we may want to introduce the PermanentlyUnhealthy Status.
-	Health ResourceHealthStatus
-	// Message provides human-readable context for Health (e.g. "ECC error count exceeded threshold").
-	// This field is populated by the kubelet when ResourceHealthStatusMessage is enabled.
-	Message *string
-}
-
-// ContainerUser represents user identity information
-type ContainerUser struct {
-	// Linux holds user identity information initially attached to the first process of the containers in Linux.
-	// Note that the actual running identity can be changed if the process has enough privilege to do so.
-	// +optional
-	Linux *LinuxContainerUser
-
-	// Windows holds user identity information of the first process of the containers in Windows
-	// This is just reserved for future use.
-	// Windows *WindowsContainerUser
-}
-
-// LinuxContainerUser represents user identity information in Linux containers
-type LinuxContainerUser struct {
-	// UID is the primary uid initially attached to the first process in the container
-	UID int64
-	// GID is the primary gid initially attached to the first process in the container
-	GID int64
-	// SupplementalGroups are the supplemental groups initially attached to the first process in the container
-	SupplementalGroups []int64
+	Started     *bool
 }
 
 // PodPhase is a label for the condition of a pod at the current time.
@@ -3150,32 +2425,21 @@ const (
 	PodReady PodConditionType = "Ready"
 	// PodInitialized means that all init containers in the pod have started successfully.
 	PodInitialized PodConditionType = "Initialized"
+	// PodReasonUnschedulable reason in PodScheduled PodCondition means that the scheduler
+	// can't schedule the pod right now, for example due to insufficient resources in the cluster.
+	PodReasonUnschedulable = "Unschedulable"
 	// ContainersReady indicates whether all containers in the pod are ready.
 	ContainersReady PodConditionType = "ContainersReady"
-	// DisruptionTarget indicates the pod is about to be terminated due to a
+	// AlphaNoCompatGuaranteeDisruptionTarget indicates the pod is about to be deleted due to a
 	// disruption (such as preemption, eviction API or garbage-collection).
-	DisruptionTarget PodConditionType = "DisruptionTarget"
-	// PodResizePending indicates that the pod has been resized, but kubelet has not
-	// yet allocated the resources. If both PodResizePending and PodResizeInProgress
-	// are set, it means that a new resize was requested in the middle of a previous
-	// pod resize that is still in progress.
-	PodResizePending PodConditionType = "PodResizePending"
-	// PodResizeInProgress indicates that a resize is in progress, and is present whenever
-	// the Kubelet has allocated resources for the resize, but has not yet actuated all of
-	// the required changes.
-	// If both PodResizePending and PodResizeInProgress are set, it means that a new resize was
-	// requested in the middle of a previous pod resize that is still in progress.
-	PodResizeInProgress PodConditionType = "PodResizeInProgress"
-	// AllContainersRestarting indicates that all containers of the pod is being restarted.
-	AllContainersRestarting PodConditionType = "AllContainersRestarting"
+	// The constant is to be renamed once the name is accepted within the KEP-3329.
+	AlphaNoCompatGuaranteeDisruptionTarget PodConditionType = "DisruptionTarget"
 )
 
 // PodCondition represents pod's condition
 type PodCondition struct {
-	Type PodConditionType
-	// +optional
-	ObservedGeneration int64
-	Status             ConditionStatus
+	Type   PodConditionType
+	Status ConditionStatus
 	// +optional
 	LastProbeTime metav1.Time
 	// +optional
@@ -3184,56 +2448,6 @@ type PodCondition struct {
 	Reason string
 	// +optional
 	Message string
-}
-
-// Deprecated: PodResizeStatus shows status of desired resize of a pod's containers.
-type PodResizeStatus string
-
-const (
-	// Pod resources resize has been accepted by node and is being actuated.
-	PodResizeStatusInProgress PodResizeStatus = "InProgress"
-	// Node cannot resize the pod at this time and will keep retrying.
-	PodResizeStatusDeferred PodResizeStatus = "Deferred"
-	// Requested pod resize is not feasible and will not be re-evaluated.
-	PodResizeStatusInfeasible PodResizeStatus = "Infeasible"
-)
-
-// VolumeMountStatus shows status of volume mounts.
-type VolumeMountStatus struct {
-	// Name corresponds to the name of the original VolumeMount.
-	Name string
-	// MountPath corresponds to the original VolumeMount.
-	MountPath string
-	// ReadOnly corresponds to the original VolumeMount.
-	// +optional
-	ReadOnly bool
-	// RecursiveReadOnly must be set to Disabled, Enabled, or unspecified (for non-readonly mounts).
-	// An IfPossible value in the original VolumeMount must be translated to Disabled or Enabled,
-	// depending on the mount result.
-	// +optional
-	RecursiveReadOnly *RecursiveReadOnlyMode
-	// volumeStatus represents volume-type-specific status about the mounted
-	// volume.
-	// +optional
-	VolumeStatus *VolumeStatus
-}
-
-// VolumeStatus represents the status of a mounted volume.
-// At most one of its members must be specified.
-type VolumeStatus struct {
-	// image represents an OCI object (a container image or artifact) pulled and mounted on the kubelet's host machine.
-	// +featureGate=ImageVolumeWithDigest
-	// +optional
-	Image *ImageVolumeStatus
-}
-
-type ImageVolumeStatus struct {
-	// ImageRef is the digest of the image used for this volume.
-	// It should have a value that's similar to the pod's status.containerStatuses[i].imageID.
-	// The ImageRef length should not exceed 256 characters.
-	// +kubebuilder:validation:MaxLength=256
-	// +required
-	ImageRef string
 }
 
 // RestartPolicy describes how the container should be restarted.
@@ -3247,72 +2461,6 @@ const (
 	RestartPolicyAlways    RestartPolicy = "Always"
 	RestartPolicyOnFailure RestartPolicy = "OnFailure"
 	RestartPolicyNever     RestartPolicy = "Never"
-)
-
-// ContainerRestartPolicy is the restart policy for a single container.
-// The only allowed values are "Always", "Never", and "OnFailure".
-type ContainerRestartPolicy string
-
-const (
-	ContainerRestartPolicyAlways    ContainerRestartPolicy = "Always"
-	ContainerRestartPolicyNever     ContainerRestartPolicy = "Never"
-	ContainerRestartPolicyOnFailure ContainerRestartPolicy = "OnFailure"
-)
-
-// ContainerRestartRule describes how a container exit is handled.
-type ContainerRestartRule struct {
-	// Specifies the action taken on a container exit if the requirements
-	// are satisfied. The only possible value is "Restart" to restart the
-	// container.
-	// +required
-	Action ContainerRestartRuleAction
-
-	// Represents the exit codes to check on container exits.
-	// +optional
-	ExitCodes *ContainerRestartRuleOnExitCodes
-}
-
-// ContainerRestartRuleAction describes the action to take when the
-// container exits.
-type ContainerRestartRuleAction string
-
-// These are valid restart rule actions.
-const (
-	// The container will be restarted if the rule matches. Only valid on normal init container and
-	// regular containers. Not valid on sidecar containers and ephemeral containers.
-	ContainerRestartRuleActionRestart ContainerRestartRuleAction = "Restart"
-	// All containers (except ephemeral containers) inside the pod will be terminated and restarted.
-	// Valid on normal init container, sidecar containers, and regular containers. Not valid on
-	// ephemeral containers.
-	ContainerRestartRuleActionRestartAllContainers ContainerRestartRuleAction = "RestartAllContainers"
-)
-
-// ContainerRestartRuleOnExitCodes describes the condition
-// for handling an exited container based on its exit codes.
-type ContainerRestartRuleOnExitCodes struct {
-	// Represents the relationship between the container exit code(s) and the
-	// specified values. Possible values are:
-	// - In: the requirement is satisfied if the container exit code is in the
-	//   set of specified values.
-	// - NotIn: the requirement is satisfied if the container exit code is
-	//   not in the set of specified values.
-	// +required
-	Operator ContainerRestartRuleOnExitCodesOperator
-
-	// Specifies the set of values to check for container exit codes.
-	// At most 255 elements are allowed.
-	// +optional
-	// +listType=set
-	Values []int32
-}
-
-// ContainerRestartRuleOnExitCodesOperator describes the operator
-// to take for the exit codes.
-type ContainerRestartRuleOnExitCodesOperator string
-
-const (
-	ContainerRestartRuleOnExitCodesOpIn    ContainerRestartRuleOnExitCodesOperator = "In"
-	ContainerRestartRuleOnExitCodesOpNotIn ContainerRestartRuleOnExitCodesOperator = "NotIn"
 )
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -3354,7 +2502,7 @@ const (
 // over a set of nodes; that is, it represents the OR of the selectors represented
 // by the node selector terms.
 type NodeSelector struct {
-	// Required. A list of node selector terms. The terms are ORed.
+	//Required. A list of node selector terms. The terms are ORed.
 	NodeSelectorTerms []NodeSelectorTerm
 }
 
@@ -3497,8 +2645,8 @@ type PodAntiAffinity struct {
 	// most preferred is the one with the greatest sum of weights, i.e.
 	// for each node that meets all of the scheduling requirements (resource
 	// request, requiredDuringScheduling anti-affinity expressions, etc.),
-	// compute a sum by iterating through the elements of this field and subtracting
-	// "weight" from the sum if the node has pods which matches the corresponding podAffinityTerm; the
+	// compute a sum by iterating through the elements of this field and adding
+	// "weight" to the sum if the node has pods which matches the corresponding podAffinityTerm; the
 	// node(s) with the highest sum are the most preferred.
 	// +optional
 	PreferredDuringSchedulingIgnoredDuringExecution []WeightedPodAffinityTerm
@@ -3522,7 +2670,6 @@ type WeightedPodAffinityTerm struct {
 // a pod of the set of pods is running.
 type PodAffinityTerm struct {
 	// A label query over a set of resources, in this case pods.
-	// If it's null, this PodAffinityTerm matches with no Pods.
 	// +optional
 	LabelSelector *metav1.LabelSelector
 	// namespaces specifies a static list of namespace names that the term applies to.
@@ -3544,30 +2691,6 @@ type PodAffinityTerm struct {
 	// An empty selector ({}) matches all namespaces.
 	// +optional
 	NamespaceSelector *metav1.LabelSelector
-	// MatchLabelKeys is a set of pod label keys to select which pods will
-	// be taken into consideration. The keys are used to lookup values from the
-	// incoming pod labels, those key-value labels are merged with `labelSelector` as `key in (value)`
-	// to select the group of existing pods which pods will be taken into consideration
-	// for the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming
-	// pod labels will be ignored. The default value is empty.
-	// The same key is forbidden to exist in both matchLabelKeys and labelSelector.
-	// Also, matchLabelKeys cannot be set when labelSelector isn't set.
-	//
-	// +listType=atomic
-	// +optional
-	MatchLabelKeys []string
-	// MismatchLabelKeys is a set of pod label keys to select which pods will
-	// be taken into consideration. The keys are used to lookup values from the
-	// incoming pod labels, those key-value labels are merged with `labelSelector` as `key notin (value)`
-	// to select the group of existing pods which pods will be taken into consideration
-	// for the incoming pod's pod (anti) affinity. Keys that don't exist in the incoming
-	// pod labels will be ignored. The default value is empty.
-	// The same key is forbidden to exist in both mismatchLabelKeys and labelSelector.
-	// Also, mismatchLabelKeys cannot be set when labelSelector isn't set.
-	//
-	// +listType=atomic
-	// +optional
-	MismatchLabelKeys []string
 }
 
 // NodeAffinity is a group of node affinity scheduling rules.
@@ -3624,6 +2747,7 @@ type Taint struct {
 	// Valid effects are NoSchedule, PreferNoSchedule and NoExecute.
 	Effect TaintEffect
 	// TimeAdded represents the time at which the taint was added.
+	// It is only written for NoExecute taints.
 	// +optional
 	TimeAdded *metav1.Time
 }
@@ -3662,10 +2786,9 @@ type Toleration struct {
 	// +optional
 	Key string
 	// Operator represents a key's relationship to the value.
-	// Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+	// Valid operators are Exists and Equal. Defaults to Equal.
 	// Exists is equivalent to wildcard for value, so that a pod can
 	// tolerate all taints of a particular category.
-	// Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
 	// +optional
 	Operator TolerationOperator
 	// Value is the taint value the toleration matches to.
@@ -3691,8 +2814,6 @@ type TolerationOperator string
 const (
 	TolerationOpExists TolerationOperator = "Exists"
 	TolerationOpEqual  TolerationOperator = "Equal"
-	TolerationOpLt     TolerationOperator = "Lt"
-	TolerationOpGt     TolerationOperator = "Gt"
 )
 
 // PodReadinessGate contains the reference to a pod condition
@@ -3748,11 +2869,9 @@ type PodSpec struct {
 	// +optional
 	AutomountServiceAccountToken *bool
 
-	// NodeName indicates in which node this pod is scheduled.
-	// If empty, this pod is a candidate for scheduling by the scheduler defined in schedulerName.
-	// Once this field is set, the kubelet for this node becomes responsible for the lifecycle of this pod.
-	// This field should not be used to express a desire for the pod to be scheduled on a specific node.
-	// https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/#nodename
+	// NodeName is a request to schedule this pod onto a specific node.  If it is non-empty,
+	// the scheduler simply schedules this pod onto that node, assuming that it fits resource
+	// requirements.
 	// +optional
 	NodeName string
 	// SecurityContext holds pod-level security attributes and common container settings.
@@ -3788,7 +2907,7 @@ type PodSpec struct {
 	// +optional
 	Tolerations []Toleration
 	// HostAliases is an optional list of hosts and IPs that will be injected into the pod's hosts
-	// file if specified.
+	// file if specified. This is only valid for non-hostNetwork pods.
 	// +optional
 	HostAliases []HostAlias
 	// If specified, indicates the pod's priority. "system-node-critical" and
@@ -3858,8 +2977,6 @@ type PodSpec struct {
 	// - spec.hostPID
 	// - spec.hostIPC
 	// - spec.hostUsers
-	// - spec.resources
-	// - spec.securityContext.appArmorProfile
 	// - spec.securityContext.seLinuxOptions
 	// - spec.securityContext.seccompProfile
 	// - spec.securityContext.fsGroup
@@ -3869,8 +2986,6 @@ type PodSpec struct {
 	// - spec.securityContext.runAsUser
 	// - spec.securityContext.runAsGroup
 	// - spec.securityContext.supplementalGroups
-	// - spec.securityContext.supplementalGroupsPolicy
-	// - spec.containers[*].securityContext.appArmorProfile
 	// - spec.containers[*].securityContext.seLinuxOptions
 	// - spec.containers[*].securityContext.seccompProfile
 	// - spec.containers[*].securityContext.capabilities
@@ -3882,168 +2997,6 @@ type PodSpec struct {
 	// - spec.containers[*].securityContext.runAsGroup
 	// +optional
 	OS *PodOS
-
-	// SchedulingGates is an opaque list of values that if specified will block scheduling the pod.
-	// If schedulingGates is not empty, the pod will stay in the SchedulingGated state and the
-	// scheduler will not attempt to schedule the pod.
-	//
-	// SchedulingGates can only be set at pod creation time, and be removed only afterwards.
-	//
-	// +optional
-	SchedulingGates []PodSchedulingGate
-	// ResourceClaims defines which ResourceClaims must be allocated
-	// and reserved before the Pod is allowed to start. The resources
-	// will be made available to those containers which consume them
-	// by name.
-	//
-	// This is a stable field but requires that the
-	// DynamicResourceAllocation feature gate is enabled.
-	//
-	// This field is immutable.
-	//
-	// +featureGate=DynamicResourceAllocation
-	// +optional
-	ResourceClaims []PodResourceClaim
-	// Resources is the total amount of CPU and Memory resources required by all
-	// containers in the pod. It supports specifying Requests and Limits for
-	// "cpu", "memory" and "hugepages-" resource names only. ResourceClaims are not supported.
-	//
-	// This field enables fine-grained control over resource allocation for the
-	// entire pod, allowing resource sharing among containers in a pod.
-	// TODO: For beta graduation, expand this comment with a detailed explanation.
-	//
-	// This is an alpha field and requires enabling the PodLevelResources feature
-	// gate.
-	//
-	// +featureGate=PodLevelResources
-	// +optional
-	Resources *ResourceRequirements
-	// HostnameOverride specifies an explicit override for the pod's hostname as perceived by the pod.
-	// This field only specifies the pod's hostname and does not affect its DNS records.
-	// When this field is set to a non-empty string:
-	// - It takes precedence over the values set in `hostname` and `subdomain`.
-	// - The Pod's hostname will be set to this value.
-	// - `setHostnameAsFQDN` must be nil or set to false.
-	// - `hostNetwork` must be set to false.
-	//
-	// This field must be a valid DNS subdomain as defined in RFC 1123 and contain at most 64 characters.
-	// Requires the HostnameOverride feature gate to be enabled.
-	//
-	// +featureGate=HostnameOverride
-	// +optional
-	HostnameOverride *string
-	// SchedulingGroup provides a reference to the immediate scheduling runtime
-	// grouping object that this Pod belongs to.
-	// This field is used by the scheduler to identify the group and apply the
-	// correct group scheduling policies. The association with a group also
-	// impacts other lifecycle aspects of a Pod that are relevant in a wider context
-	// of scheduling like preemption, resource attachment, etc. If not specified,
-	// the Pod is treated as a single unit in all of these aspects.
-	// The group object referenced by this field may not exist at the time the
-	// Pod is created.
-	// This field is immutable, but a group object with the same name may be
-	// recreated with different policies. Doing this during pod scheduling
-	// may result in the placement not conforming to the expected policies.
-	//
-	// +featureGate=GenericWorkload
-	// +optional
-	SchedulingGroup *PodSchedulingGroup
-}
-
-// PodResourceClaim references exactly one ResourceClaim through a ClaimSource.
-// It adds a name to it that uniquely identifies the ResourceClaim inside the Pod.
-// Containers that need access to the ResourceClaim reference it with this name.
-//
-// When the DRAWorkloadResourceClaims feature gate is enabled and this Pod
-// belongs to a PodGroup, a PodResourceClaim is matched to a
-// PodGroupResourceClaim if all of their fields are equal (Name,
-// ResourceClaimName, and ResourceClaimTemplateName). A matched claim references
-// a single ResourceClaim shared across all Pods in the PodGroup, reserved for
-// the PodGroup in ResourceClaimStatus.ReservedFor rather than for individual
-// Pods.
-type PodResourceClaim struct {
-	// Name uniquely identifies this resource claim inside the pod.
-	// This must be a DNS_LABEL.
-	Name string
-
-	// ResourceClaimName is the name of a ResourceClaim object in the same
-	// namespace as this pod.
-	//
-	// Exactly one of ResourceClaimName and ResourceClaimTemplateName must
-	// be set.
-	ResourceClaimName *string
-
-	// ResourceClaimTemplateName is the name of a ResourceClaimTemplate
-	// object in the same namespace as this pod.
-	//
-	// The template will be used to create a new ResourceClaim, which will
-	// be bound to this pod. When this pod is deleted, the ResourceClaim
-	// will also be deleted. The pod name and resource name, along with a
-	// generated component, will be used to form a unique name for the
-	// ResourceClaim, which will be recorded in pod.status.resourceClaimStatuses.
-	//
-	// When the DRAWorkloadResourceClaims feature gate is enabled and the pod
-	// belongs to a PodGroup that defines a PodGroupResourceClaim with the same
-	// Name and ResourceClaimTemplateName, this PodResourceClaim resolves to the
-	// ResourceClaim generated for the PodGroup. All pods in the group that
-	// define an equivalent PodResourceClaim matching the
-	// PodGroupResourceClaim's Name and ResourceClaimTemplateName share the same
-	// generated ResourceClaim. ResourceClaims generated for a PodGroup are
-	// owned by the PodGroup and their lifecycles are tied to the PodGroup
-	// instead of any individual pod.
-	//
-	// This field is immutable and no changes will be made to the
-	// corresponding ResourceClaim by the control plane after creating the
-	// ResourceClaim.
-	//
-	// Exactly one of ResourceClaimName and ResourceClaimTemplateName must
-	// be set.
-	ResourceClaimTemplateName *string
-}
-
-// PodResourceClaimStatus is stored in the PodStatus for each PodResourceClaim
-// which references a ResourceClaimTemplate. It stores the generated name for
-// the corresponding ResourceClaim.
-type PodResourceClaimStatus struct {
-	// Name uniquely identifies this resource claim inside the pod.
-	// This must match the name of an entry in pod.spec.resourceClaims,
-	// which implies that the string must be a DNS_LABEL.
-	Name string
-
-	// ResourceClaimName is the name of the ResourceClaim that was
-	// generated for the Pod in the namespace of the Pod.
-	//
-	// When the DRAWorkloadResourceClaims feature is enabled and the
-	// corresponding PodResourceClaim matches a PodGroupResourceClaim
-	// made by the Pod's PodGroup, then this is the name of the
-	// ResourceClaim generated and reserved for the PodGroup.
-	//
-	// If this is unset, then generating a ResourceClaim was not
-	// necessary. The pod.spec.resourceClaims entry can be ignored in
-	// this case.
-	ResourceClaimName *string
-}
-
-// PodExtendedResourceClaimStatus is stored in the PodStatus for the extended
-// resource requests backed by DRA. It stores the generated name for
-// the corresponding special ResourceClaim created by the scheduler.
-type PodExtendedResourceClaimStatus struct {
-	// RequestMapping identifies the mapping of <container, extended resource backed by DRA> to  device request
-	// in the generated ResourceClaim.
-	RequestMappings []ContainerExtendedResourceRequest
-
-	// ResourceClaimName is the name of the ResourceClaim that was
-	// generated for the Pod in the namespace of the Pod.
-	ResourceClaimName string
-}
-
-type ContainerExtendedResourceRequest struct {
-	// The name of the container requesting resources.
-	ContainerName string
-	// The name of the extended resource in that container which gets backed by DRA.
-	ResourceName string
-	// The name of the request in the special ResourceClaim which corresponds to the extended resource.
-	RequestName string
 }
 
 // OSName is the set of OS'es that can be used in OS.
@@ -4062,27 +3015,6 @@ type PodOS struct {
 	// https://github.com/opencontainers/runtime-spec/blob/master/config.md#platform-specific-configuration
 	// Clients should expect to handle additional values and treat unrecognized values in this field as os: null
 	Name OSName
-}
-
-// PodSchedulingGate is associated to a Pod to guard its scheduling.
-type PodSchedulingGate struct {
-	// Name of the scheduling gate.
-	// Each scheduling gate must have a unique name field.
-	Name string
-}
-
-// PodSchedulingGroup identifies the runtime scheduling group instance that a Pod belongs to.
-// The scheduler uses this information to apply workload-aware scheduling semantics.
-// Exactly one field must be specified.
-// +union
-type PodSchedulingGroup struct {
-	// PodGroupName specifies the name of the standalone PodGroup object
-	// that represents the runtime instance of this group.
-	// Must be a DNS subdomain.
-	//
-	// +optional
-	// +oneOf=GroupSelection
-	PodGroupName *string
 }
 
 // HostAlias holds the mapping between IP and hostnames that will be injected as an entry in the
@@ -4114,38 +3046,6 @@ const (
 	// should always be changed whenever volume is mounted inside a Pod. This the default
 	// behavior.
 	FSGroupChangeAlways PodFSGroupChangePolicy = "Always"
-)
-
-// SupplementalGroupsPolicy defines how supplemental groups
-// of the first container processes are calculated.
-type SupplementalGroupsPolicy string
-
-const (
-	// SupplementalGroupsPolicyMerge means that the container's provided
-	// SupplementalGroups and FsGroup (specified in SecurityContext) will be
-	// merged with the primary user's groups as defined in the container image
-	// (in /etc/group).
-	SupplementalGroupsPolicyMerge SupplementalGroupsPolicy = "Merge"
-	// SupplementalGroupsPolicyStrict means that the container's provided
-	// SupplementalGroups and FsGroup (specified in SecurityContext) will be
-	// used instead of any groups defined in the container image.
-	SupplementalGroupsPolicyStrict SupplementalGroupsPolicy = "Strict"
-)
-
-// PodSELinuxChangePolicy defines how the container's SELinux label is applied to all volumes used by the Pod.
-type PodSELinuxChangePolicy string
-
-const (
-	// Recursive relabeling of all Pod volumes by the container runtime.
-	// This may be slow for large volumes, but allows mixing privileged and unprivileged Pods sharing the same volume on the same node.
-	SELinuxChangePolicyRecursive PodSELinuxChangePolicy = "Recursive"
-	// MountOption mounts all eligible Pod volumes with `-o context` mount option.
-	// This requires all Pods that share the same volume to use the same SELinux label.
-	// It is not possible to share the same volume among privileged and unprivileged Pods.
-	// Eligible volumes are in-tree FibreChannel and iSCSI volumes, and all CSI volumes
-	// whose CSI driver announces SELinux support by setting spec.seLinuxMount: true in their
-	// CSIDriver instance. Other volumes are always re-labelled recursively.
-	SELinuxChangePolicyMountOption PodSELinuxChangePolicy = "MountOption"
 )
 
 // PodSecurityContext holds pod-level security attributes and common container settings.
@@ -4230,26 +3130,12 @@ type PodSecurityContext struct {
 	// for that container.
 	// +optional
 	RunAsNonRoot *bool
-	// A list of groups applied to the first process run in each container, in
-	// addition to the container's primary GID and fsGroup (if specified).  If
-	// the SupplementalGroupsPolicy feature is enabled, the
-	// supplementalGroupsPolicy field determines whether these are in addition
-	// to or instead of any group memberships defined in the container image.
-	// If unspecified, no additional groups are added, though group memberships
-	// defined in the container image may still be used, depending on the
-	// supplementalGroupsPolicy field.
+	// A list of groups applied to the first process run in each container, in addition
+	// to the container's primary GID.  If unspecified, no groups will be added to
+	// any container.
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
 	SupplementalGroups []int64
-	// Defines how supplemental groups of the first container processes are calculated.
-	// Valid values are "Merge" and "Strict". If not specified, "Merge" is used.
-	// (Alpha) Using the field requires the SupplementalGroupsPolicy feature gate to be enabled
-	// and the container runtime must implement support for this feature.
-	// Note that this field cannot be set when spec.os.name is windows.
-	// TODO: update the default value to "Merge" when spec.os.name is not windows in v1.34
-	// +featureGate=SupplementalGroupsPolicy
-	// +optional
-	SupplementalGroupsPolicy *SupplementalGroupsPolicy
 	// A special supplemental group that applies to all containers in a pod.
 	// Some volume types allow the Kubelet to change the ownership of that volume
 	// to be owned by the pod:
@@ -4280,36 +3166,6 @@ type PodSecurityContext struct {
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
 	SeccompProfile *SeccompProfile
-	// appArmorProfile is the AppArmor options to use by the containers in this pod.
-	// Note that this field cannot be set when spec.os.name is windows.
-	// +optional
-	AppArmorProfile *AppArmorProfile
-	// seLinuxChangePolicy defines how the container's SELinux label is applied to all volumes used by the Pod.
-	// It has no effect on nodes that do not support SELinux or to volumes does not support SELinux.
-	// Valid values are "MountOption" and "Recursive".
-	//
-	// "Recursive" means relabeling of all files on all Pod volumes by the container runtime.
-	// This may be slow for large volumes, but allows mixing privileged and unprivileged Pods sharing the same volume on the same node.
-	//
-	// "MountOption" mounts all eligible Pod volumes with `-o context` mount option.
-	// This requires all Pods that share the same volume to use the same SELinux label.
-	// It is not possible to share the same volume among privileged and unprivileged Pods.
-	// Eligible volumes are in-tree FibreChannel and iSCSI volumes, and all CSI volumes
-	// whose CSI driver announces SELinux support by setting spec.seLinuxMount: true in their
-	// CSIDriver instance. Other volumes are always re-labelled recursively.
-	// "MountOption" value is allowed only when SELinuxMount feature gate is enabled.
-	//
-	// If not specified and SELinuxMount feature gate is enabled, "MountOption" is used.
-	// If not specified and SELinuxMount feature gate is disabled, "MountOption" is used for ReadWriteOncePod volumes
-	// and "Recursive" for all other volumes.
-	//
-	// This field affects only Pods that have SELinux label set, either in PodSecurityContext or in SecurityContext of all containers.
-	//
-	// All Pods that use the same volume should use the same seLinuxChangePolicy, otherwise some pods can get stuck in ContainerCreating state.
-	// Note that this field cannot be set when spec.os.name is windows.
-	// +featureGate=SELinuxChangePolicy
-	// +optional
-	SELinuxChangePolicy *PodSELinuxChangePolicy
 }
 
 // SeccompProfile defines a pod/container's seccomp profile settings.
@@ -4335,38 +3191,6 @@ const (
 	SeccompProfileTypeRuntimeDefault SeccompProfileType = "RuntimeDefault"
 	// SeccompProfileTypeLocalhost represents custom made profiles stored on the node's disk.
 	SeccompProfileTypeLocalhost SeccompProfileType = "Localhost"
-)
-
-// AppArmorProfile defines a pod or container's AppArmor settings.
-// +union
-type AppArmorProfile struct {
-	// type indicates which kind of AppArmor profile will be applied.
-	// Valid options are:
-	//   Localhost - a profile pre-loaded on the node.
-	//   RuntimeDefault - the container runtime's default profile.
-	//   Unconfined - no AppArmor enforcement.
-	// +unionDiscriminator
-	Type AppArmorProfileType
-
-	// localhostProfile indicates a profile loaded on the node that should be used.
-	// The profile must be preconfigured on the node to work.
-	// Must match the loaded name of the profile.
-	// Must be set if and only if type is "Localhost".
-	// +optional
-	LocalhostProfile *string
-}
-
-// +enum
-type AppArmorProfileType string
-
-const (
-	// AppArmorProfileTypeUnconfined indicates that no AppArmor profile should be enforced.
-	AppArmorProfileTypeUnconfined AppArmorProfileType = "Unconfined"
-	// AppArmorProfileTypeRuntimeDefault indicates that the container runtime's default AppArmor
-	// profile should be used.
-	AppArmorProfileTypeRuntimeDefault AppArmorProfileType = "RuntimeDefault"
-	// AppArmorProfileTypeLocalhost indicates that a profile pre-loaded on the node should be used.
-	AppArmorProfileTypeLocalhost AppArmorProfileType = "Localhost"
 )
 
 // PodQOSClass defines the supported qos classes of Pods.
@@ -4411,15 +3235,12 @@ type PodDNSConfigOption struct {
 	Value *string
 }
 
-// PodIP represents a single IP address allocated to the pod.
+// PodIP represents the IP address of a pod.
+// IP address information. Each entry includes:
+//
+//	IP: An IP address allocated to the pod. Routable at least within
+//	    the cluster.
 type PodIP struct {
-	// IP is the IP address assigned to the pod
-	IP string
-}
-
-// HostIP represents a single IP address allocated to the host.
-type HostIP struct {
-	// IP is the IP address assigned to the host
 	IP string
 }
 
@@ -4456,8 +3277,7 @@ type EphemeralContainerCommon struct {
 	// +optional
 	Ports []ContainerPort
 	// List of sources to populate environment variables in the container.
-	// The keys defined within a source may consist of any printable ASCII characters except '='.
-	// All invalid keys
+	// The keys defined within a source must be a C_IDENTIFIER. All invalid keys
 	// will be reported as an event when the container is starting. When a key exists in multiple
 	// sources, the value associated with the last source will take precedence.
 	// Values defined by an Env with a duplicate key will take precedence.
@@ -4470,28 +3290,6 @@ type EphemeralContainerCommon struct {
 	// already allocated to the pod.
 	// +optional
 	Resources ResourceRequirements
-	// Resources resize policy for the container.
-	// +featureGate=InPlacePodVerticalScaling
-	// +optional
-	ResizePolicy []ContainerResizePolicy
-	// Restart policy for the container to manage the restart behavior of each
-	// container within a pod. Must be specified if restartPolicyRules are used.
-	// You cannot set this field on ephemeral containers.
-	// +optional
-	RestartPolicy *ContainerRestartPolicy
-	// Represents a list of rules to be checked to determine if the
-	// container should be restarted on exit. The rules are evaluated in
-	// order. Once a rule matches a container exit condition, the remaining
-	// rules are ignored. If no rule matches the container exit condition,
-	// the Pod-level restart policy determines the whether the container
-	// is restarted or not. Constraints on the rules:
-	// - At most 20 rules are allowed.
-	// - Rules can have the same action.
-	// - Identical rules are not forbidden in validations.
-	// +featureGate=ContainerRestartRules
-	// +optional
-	// +listType=atomic
-	RestartPolicyRules []ContainerRestartRule
 	// Pod volumes to mount into the container's filesystem. Subpath mounts are not allowed for ephemeral containers.
 	// +optional
 	VolumeMounts []VolumeMount
@@ -4564,9 +3362,6 @@ type EphemeralContainer struct {
 // PodStatus represents information about the status of a pod. Status may trail the actual
 // state of a system.
 type PodStatus struct {
-	// If set, this represents the .metadata.generation that the pod status was set based upon.
-	// +optional
-	ObservedGeneration int64
 	// +optional
 	Phase PodPhase
 	// +optional
@@ -4584,20 +3379,8 @@ type PodStatus struct {
 	// give the resources on this node to a higher priority pod that is created after preemption.
 	// +optional
 	NominatedNodeName string
-
-	// HostIP holds the IP address of the host to which the pod is assigned. Empty if the pod has not started yet.
-	// A pod can be assigned to a node that has a problem in kubelet which in turns mean that HostIP will
-	// not be updated even if there is a node is assigned to pod
 	// +optional
 	HostIP string
-
-	// HostIPs holds the IP addresses allocated to the host. If this field is specified, the first entry must
-	// match the hostIP field. This list is empty if the pod has not started yet.
-	// A pod can be assigned to a node that has a problem in kubelet which in turns means that HostIPs will
-	// not be updated even if there is a node is assigned to this pod.
-	// match the hostIP field. This list is empty if no IPs have been allocated yet.
-	// +optional
-	HostIPs []HostIP
 
 	// PodIPs holds all of the known IP addresses allocated to the pod. Pods may be assigned AT MOST
 	// one value for each of IPv4 and IPv6.
@@ -4611,82 +3394,18 @@ type PodStatus struct {
 	// +optional
 	QOSClass PodQOSClass
 
-	// Statuses of init containers in this pod. The most recent successful non-restartable
+	// The list has one entry per init container in the manifest. The most recent successful
 	// init container will have ready = true, the most recently started container will have
 	// startTime set.
-	// Each init container in the pod should have at most one status in this list,
-	// and all statuses should be for containers in the pod.
-	// However this is not enforced.
-	// If a status for a non-existent container is present in the list, or the list has duplicate names,
-	// the behavior of various Kubernetes components is not defined and those statuses might be
-	// ignored.
 	// More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#pod-and-container-status
 	InitContainerStatuses []ContainerStatus
-
-	// Statuses of containers in this pod.
-	// Each container in the pod should have at most one status in this list,
-	// and all statuses should be for containers in the pod.
-	// However this is not enforced.
-	// If a status for a non-existent container is present in the list, or the list has duplicate names,
-	// the behavior of various Kubernetes components is not defined and those statuses might be
-	// ignored.
-	// More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#pod-and-container-status
+	// The list has one entry per app container in the manifest.
 	// +optional
 	ContainerStatuses []ContainerStatus
 
-	// Statuses for any ephemeral containers that have run in this pod.
-	// Each ephemeral container in the pod should have at most one status in this list,
-	// and all statuses should be for containers in the pod.
-	// However this is not enforced.
-	// If a status for a non-existent container is present in the list, or the list has duplicate names,
-	// the behavior of various Kubernetes components is not defined and those statuses might be
-	// ignored.
-	// More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle#pod-and-container-status
+	// Status for any ephemeral containers that have run in this pod.
 	// +optional
 	EphemeralContainerStatuses []ContainerStatus
-
-	// Status of resources resize desired for pod's containers.
-	// It is empty if no resources resize is pending.
-	// Any changes to container resources will automatically set this to "Proposed"
-	// Deprecated: Resize status is moved to two pod conditions PodResizePending and PodResizeInProgress.
-	// PodResizePending will track states where the spec has been resized, but the Kubelet has not yet allocated the resources.
-	// PodResizeInProgress will track in-progress resizes, and should be present whenever allocated resources != acknowledged resources.
-	// +featureGate=InPlacePodVerticalScaling
-	// +optional
-	Resize PodResizeStatus
-
-	// Status of resource claims.
-	// +featureGate=DynamicResourceAllocation
-	// +optional
-	ResourceClaimStatuses []PodResourceClaimStatus
-
-	// Status of claim of extended resource backed by DRA.
-	// +featureGate=DRAExtendedResource
-	// +optional
-	ExtendedResourceClaimStatus *PodExtendedResourceClaimStatus
-
-	// AllocatedResources is the total requests allocated for this pod by the node.
-	// If pod-level requests are not set, this will be the total requests aggregated
-	// across containers in the pod.
-	// +featureGate=InPlacePodLevelResourcesVerticalScaling
-	// +optional
-	AllocatedResources ResourceList
-
-	// Resources represents the compute resource requests and limits that have been
-	// applied at the pod level
-	// +featureGate=InPlacePodLevelResourcesVerticalScaling
-	// +optional
-	Resources *ResourceRequirements
-
-	// NodeAllocatableResourceClaimStatuses contains the status of node-allocatable resources
-	// that were allocated for this pod through DRA claims. This includes resources currently
-	// reported in v1.Node `status.allocatable` that are not extended resources
-	// (see https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/#extended-resources).
-	// Examples include "cpu", "memory", "ephemeral-storage", and hugepages.
-	// +featureGate=DRANodeAllocatableResources
-	// +optional
-	// +listType=atomic
-	NodeAllocatableResourceClaimStatuses []NodeAllocatableResourceClaimStatus
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -4760,7 +3479,7 @@ type PodTemplateList struct {
 // a TemplateRef or a Template set.
 type ReplicationControllerSpec struct {
 	// Replicas is the number of desired replicas.
-	Replicas *int32
+	Replicas int32
 
 	// Minimum number of seconds for which a newly created pod should be ready
 	// without any of its container crashing, for it to be considered available.
@@ -4775,12 +3494,11 @@ type ReplicationControllerSpec struct {
 	// insufficient replicas are detected. This reference is ignored if a Template is set.
 	// Must be set before converting to a versioned API object
 	// +optional
-	// TemplateRef *ObjectReference
+	//TemplateRef *ObjectReference
 
 	// Template is the object that describes the pod that will be created if
 	// insufficient replicas are detected. Internally, this takes precedence over a
 	// TemplateRef.
-	// The only allowed template.spec.restartPolicy value is "Always".
 	// +optional
 	Template *PodTemplateSpec
 }
@@ -4945,56 +3663,33 @@ const (
 	ServiceTypeExternalName ServiceType = "ExternalName"
 )
 
-// ServiceInternalTrafficPolicy describes the endpoint-selection policy for
+// ServiceInternalTrafficPolicyType describes the endpoint-selection policy for
 // traffic sent to the ClusterIP.
-type ServiceInternalTrafficPolicy string
+type ServiceInternalTrafficPolicyType string
 
 const (
 	// ServiceInternalTrafficPolicyCluster routes traffic to all endpoints.
-	ServiceInternalTrafficPolicyCluster ServiceInternalTrafficPolicy = "Cluster"
+	ServiceInternalTrafficPolicyCluster ServiceInternalTrafficPolicyType = "Cluster"
 
 	// ServiceInternalTrafficPolicyLocal routes traffic only to endpoints on the same
 	// node as the traffic was received on (dropping the traffic if there are no
 	// local endpoints).
-	ServiceInternalTrafficPolicyLocal ServiceInternalTrafficPolicy = "Local"
+	ServiceInternalTrafficPolicyLocal ServiceInternalTrafficPolicyType = "Local"
 )
 
-// ServiceExternalTrafficPolicy describes the endpoint-selection policy for
+// ServiceExternalTrafficPolicyType describes the endpoint-selection policy for
 // traffic to external service entrypoints (NodePorts, ExternalIPs, and
 // LoadBalancer IPs).
-type ServiceExternalTrafficPolicy string
+type ServiceExternalTrafficPolicyType string
 
 const (
-	// ServiceExternalTrafficPolicyCluster routes traffic to all endpoints.
-	ServiceExternalTrafficPolicyCluster ServiceExternalTrafficPolicy = "Cluster"
+	// ServiceExternalTrafficPolicyTypeCluster routes traffic to all endpoints.
+	ServiceExternalTrafficPolicyTypeCluster ServiceExternalTrafficPolicyType = "Cluster"
 
-	// ServiceExternalTrafficPolicyLocal preserves the source IP of the traffic by
+	// ServiceExternalTrafficPolicyTypeLocal preserves the source IP of the traffic by
 	// routing only to endpoints on the same node as the traffic was received on
 	// (dropping the traffic if there are no local endpoints).
-	ServiceExternalTrafficPolicyLocal ServiceExternalTrafficPolicy = "Local"
-)
-
-// These are valid values for the TrafficDistribution field of a Service.
-const (
-	// ServiceTrafficDistributionPreferSameZone indicates a preference for routing
-	// traffic to endpoints that are in the same zone as the client. Users should only
-	// set this value if they have ensured that clients and endpoints are distributed
-	// in such a way that the "same zone" preference will not result in endpoints
-	// getting overloaded.
-	ServiceTrafficDistributionPreferSameZone = "PreferSameZone"
-
-	// ServiceTrafficDistributionPreferSameNode indicates a preference for routing
-	// traffic to endpoints that are on the same node as the client. Users should only
-	// set this value if they have ensured that clients and endpoints are distributed
-	// in such a way that the "same node" preference will not result in endpoints
-	// getting overloaded.
-	ServiceTrafficDistributionPreferSameNode = "PreferSameNode"
-
-	// ServiceTrafficDistributionPreferClose is the original name of "PreferSameZone".
-	// Despite the generic-sounding name, it has exactly the same meaning as
-	// "PreferSameZone".
-	// Deprecated: use "PreferSameZone" instead.
-	ServiceTrafficDistributionPreferClose = "PreferClose"
+	ServiceExternalTrafficPolicyTypeLocal ServiceExternalTrafficPolicyType = "Local"
 )
 
 // These are the valid conditions of a service.
@@ -5036,15 +3731,6 @@ type LoadBalancerIngress struct {
 	// (typically AWS load-balancers)
 	// +optional
 	Hostname string
-
-	// IPMode specifies how the load-balancer IP behaves, and may only be specified when the ip field is specified.
-	// Setting this to "VIP" indicates that traffic is delivered to the node with
-	// the destination set to the load-balancer's IP and port.
-	// Setting this to "Proxy" indicates that traffic is delivered to the node or pod with
-	// the destination set to the node's IP and node port or the pod's IP and port.
-	// Service implementations may use this information to adjust traffic routing.
-	// +optional
-	IPMode *LoadBalancerIPMode
 
 	// Ports is a list of records of service ports
 	// If used, every port defined in the service should have an entry in it
@@ -5166,8 +3852,6 @@ type ServiceSpec struct {
 
 	// ExternalIPs are used by external load balancers, or can be set by
 	// users to handle external traffic that arrives at a node.
-	//
-	// Deprecated: ExternalIPs is deprecated and may be removed in a future version.
 	// +optional
 	ExternalIPs []string
 
@@ -5176,9 +3860,10 @@ type ServiceSpec struct {
 	// This feature depends on whether the underlying cloud-provider supports specifying
 	// the loadBalancerIP when a load balancer is created.
 	// This field will be ignored if the cloud-provider does not support the feature.
-	// Deprecated: This field was under-specified and its meaning varies across implementations.
-	// Using it is non-portable and it may not support dual-stack.
-	// Users are encouraged to use implementation-specific annotations when available.
+	// Deprecated: This field was under-specified and its meaning varies across implementations,
+	// and it cannot support dual-stack.
+	// As of Kubernetes v1.24, users are encouraged to use implementation-specific annotations when available.
+	// This field may be removed in a future API version.
 	// +optional
 	LoadBalancerIP string
 
@@ -5210,7 +3895,7 @@ type ServiceSpec struct {
 	// a NodePort from within the cluster may need to take traffic policy into account
 	// when picking a node.
 	// +optional
-	ExternalTrafficPolicy ServiceExternalTrafficPolicy
+	ExternalTrafficPolicy ServiceExternalTrafficPolicyType
 
 	// healthCheckNodePort specifies the healthcheck nodePort for the service.
 	// If not specified, HealthCheckNodePort is created by the service api
@@ -5260,17 +3945,9 @@ type ServiceSpec struct {
 	// dropping the traffic if there are no local endpoints. The default value,
 	// "Cluster", uses the standard behavior of routing to all endpoints evenly
 	// (possibly modified by topology and other features).
+	// +featureGate=ServiceInternalTrafficPolicy
 	// +optional
-	InternalTrafficPolicy *ServiceInternalTrafficPolicy
-
-	// TrafficDistribution offers a way to express preferences for how traffic
-	// is distributed to Service endpoints. Implementations can use this field
-	// as a hint, but are not required to guarantee strict adherence. If the
-	// field is not set, the implementation will apply its default routing
-	// strategy. If set to "PreferClose", implementations should prioritize
-	// endpoints that are in the same zone.
-	// +optional
-	TrafficDistribution *string
+	InternalTrafficPolicy *ServiceInternalTrafficPolicyType
 }
 
 // ServicePort represents the port on which the service is exposed
@@ -5285,19 +3962,10 @@ type ServicePort struct {
 	Protocol Protocol
 
 	// The application protocol for this port.
-	// This is used as a hint for implementations to offer richer behavior for protocols that they understand.
 	// This field follows standard Kubernetes label syntax.
-	// Valid values are either:
-	//
-	// * Un-prefixed protocol names - reserved for IANA standard service names (as per
+	// Un-prefixed names are reserved for IANA standard service names (as per
 	// RFC-6335 and https://www.iana.org/assignments/service-names).
-	//
-	// * Kubernetes-defined prefixed names:
-	//   * 'kubernetes.io/h2c' - HTTP/2 prior knowledge over cleartext as described in https://www.rfc-editor.org/rfc/rfc9113.html#name-starting-http-2-with-prior-
-	//   * 'kubernetes.io/ws'  - WebSocket over cleartext as described in https://www.rfc-editor.org/rfc/rfc6455
-	//   * 'kubernetes.io/wss' - WebSocket over TLS as described in https://www.rfc-editor.org/rfc/rfc6455
-	//
-	// * Other protocols should use implementation-defined prefixed names such as
+	// Non-standard protocols should use prefixed names such as
 	// mycompany.com/my-custom-protocol.
 	// +optional
 	AppProtocol *string
@@ -5350,8 +4018,6 @@ type ServiceAccount struct {
 
 	// Secrets is a list of the secrets in the same namespace that pods running using this ServiceAccount are allowed to use.
 	// Pods are only limited to this list if this service account has a "kubernetes.io/enforce-mountable-secrets" annotation set to "true".
-	// The "kubernetes.io/enforce-mountable-secrets" annotation is deprecated since v1.32.
-	// Prefer separate namespaces to isolate access to mounted secrets.
 	// This field should not be used to find auto-generated service account token secrets for use outside of pods.
 	// Instead, tokens can be requested directly using the TokenRequest API, or service account token secrets can be manually created.
 	Secrets []ObjectReference
@@ -5425,8 +4091,9 @@ type EndpointSubset struct {
 // EndpointAddress is a tuple that describes single IP address.
 type EndpointAddress struct {
 	// The IP of this endpoint.
-	// May not be loopback (127.0.0.0/8 or ::1), link-local (169.254.0.0/16 or fe80::/10),
-	// or link-local multicast (224.0.0.0/24 or ff02::/16).
+	// IPv6 is also accepted but not fully supported on all platforms. Also, certain
+	// kubernetes components, like kube-proxy, are not IPv6 ready.
+	// TODO: This should allow hostname or IP, see #4447.
 	IP string
 	// Optional: Hostname of this endpoint
 	// Meant to be used by DNS servers etc.
@@ -5452,19 +4119,10 @@ type EndpointPort struct {
 	Protocol Protocol
 
 	// The application protocol for this port.
-	// This is used as a hint for implementations to offer richer behavior for protocols that they understand.
 	// This field follows standard Kubernetes label syntax.
-	// Valid values are either:
-	//
-	// * Un-prefixed protocol names - reserved for IANA standard service names (as per
+	// Un-prefixed names are reserved for IANA standard service names (as per
 	// RFC-6335 and https://www.iana.org/assignments/service-names).
-	//
-	// * Kubernetes-defined prefixed names:
-	//   * 'kubernetes.io/h2c' - HTTP/2 prior knowledge over cleartext as described in https://www.rfc-editor.org/rfc/rfc9113.html#name-starting-http-2-with-prior-
-	//   * 'kubernetes.io/ws'  - WebSocket over cleartext as described in https://www.rfc-editor.org/rfc/rfc6455
-	//   * 'kubernetes.io/wss' - WebSocket over TLS as described in https://www.rfc-editor.org/rfc/rfc6455
-	//
-	// * Other protocols should use implementation-defined prefixed names such as
+	// Non-standard protocols should use prefixed names such as
 	// mycompany.com/my-custom-protocol.
 	// +optional
 	AppProtocol *string
@@ -5561,36 +4219,6 @@ type NodeDaemonEndpoints struct {
 	KubeletEndpoint DaemonEndpoint
 }
 
-// NodeRuntimeHandlerFeatures is a set of features implemented by the runtime handler.
-type NodeRuntimeHandlerFeatures struct {
-	// RecursiveReadOnlyMounts is set to true if the runtime handler supports RecursiveReadOnlyMounts.
-	// +optional
-	RecursiveReadOnlyMounts *bool
-	// UserNamespaces is set to true if the runtime handler supports UserNamespaces, including for volumes.
-	// +optional
-	UserNamespaces *bool
-}
-
-// NodeRuntimeHandler is a set of runtime handler information.
-type NodeRuntimeHandler struct {
-	// Runtime handler name.
-	// Empty for the default runtime handler.
-	// +optional
-	Name string
-	// Supported features.
-	// +optional
-	Features *NodeRuntimeHandlerFeatures
-}
-
-// NodeFeatures describes the set of features implemented by the CRI implementation.
-// The features contained in the NodeFeatures should depend only on the cri implementation
-// independent of runtime handlers.
-type NodeFeatures struct {
-	// SupplementalGroupsPolicy is set to true if the runtime supports SupplementalGroupsPolicy and ContainerUser.
-	// +optional
-	SupplementalGroupsPolicy *bool
-}
-
 // NodeSystemInfo is a set of ids/uuids to uniquely identify the node.
 type NodeSystemInfo struct {
 	// MachineID reported by the node. For unique machine identification
@@ -5611,21 +4239,12 @@ type NodeSystemInfo struct {
 	ContainerRuntimeVersion string
 	// Kubelet Version reported by the node.
 	KubeletVersion string
-	// Deprecated: KubeProxy Version reported by the node.
+	// KubeProxy Version reported by the node.
 	KubeProxyVersion string
 	// The Operating System reported by the node
 	OperatingSystem string
 	// The Architecture reported by the node
 	Architecture string
-	// Swap Info reported by the node.
-	Swap *NodeSwapStatus
-}
-
-// NodeSwapStatus represents swap memory information.
-type NodeSwapStatus struct {
-	// Total amount of swap memory in bytes.
-	// +optional
-	Capacity *int64
 }
 
 // NodeConfigStatus describes the status of the config assigned by Node.Spec.ConfigSource.
@@ -5710,17 +4329,6 @@ type NodeStatus struct {
 	// Status of the config assigned to the node via the dynamic Kubelet config feature.
 	// +optional
 	Config *NodeConfigStatus
-	// The available runtime handlers.
-	// +optional
-	RuntimeHandlers []NodeRuntimeHandler
-	// Features describes the set of features implemented by the CRI implementation.
-	// +featureGate=SupplementalGroupsPolicy
-	// +optional
-	Features *NodeFeatures
-	// DeclaredFeatures represents the declared features of a node.
-	// +featureGate=NodeDeclaredFeatures
-	// +optional
-	DeclaredFeatures []string
 }
 
 // UniqueVolumeName defines the name of attached volume
@@ -5794,8 +4402,9 @@ const (
 // NodeConditionType defines node's condition
 type NodeConditionType string
 
-// These are valid but not exhaustive conditions of node. A cloud provider may set a condition not listed here.
-// Relevant events contain "NodeReady", "NodeNotReady", "NodeSchedulable", and "NodeNotSchedulable".
+// These are valid conditions of node. Currently, we don't have enough information to decide
+// node condition. In the future, we will add more. The proposed set of conditions are:
+// NodeReady, NodeReachable
 const (
 	// NodeReady means kubelet is healthy and ready to accept pods.
 	NodeReady NodeConditionType = "Ready"
@@ -5872,6 +4481,14 @@ type NodeAddress struct {
 	Address string
 }
 
+// NodeResources is an object for conveying resource information about a node.
+// see https://kubernetes.io/docs/concepts/architecture/nodes/#capacity for more details.
+type NodeResources struct {
+	// Capacity represents the available resources of a node
+	// +optional
+	Capacity ResourceList
+}
+
 // ResourceName is the name identifying various resources in a ResourceList.
 type ResourceName string
 
@@ -5888,6 +4505,7 @@ const (
 	// Volume size, in bytes (e,g. 5Gi = 5GiB = 5 * 1024 * 1024 * 1024)
 	ResourceStorage ResourceName = "storage"
 	// Local ephemeral storage, in bytes. (500Gi = 500GiB = 500 * 1024 * 1024 * 1024)
+	// The resource name for ResourceEphemeralStorage is alpha and it can change across releases.
 	ResourceEphemeralStorage ResourceName = "ephemeral-storage"
 )
 
@@ -6023,6 +4641,7 @@ type NamespaceList struct {
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // Binding ties one object to another; for example, a pod is bound to a node by a scheduler.
+// Deprecated in 1.7, please use the bindings subresource of pods instead.
 type Binding struct {
 	metav1.TypeMeta
 	// ObjectMeta describes the object that is being bound.
@@ -6039,15 +4658,6 @@ type Preconditions struct {
 	// +optional
 	UID *types.UID
 }
-
-const (
-	// LogStreamStdout is the stream type for stdout.
-	LogStreamStdout = "Stdout"
-	// LogStreamStderr is the stream type for stderr.
-	LogStreamStderr = "Stderr"
-	// LogStreamAll represents the combined stdout and stderr.
-	LogStreamAll = "All"
-)
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
@@ -6075,8 +4685,7 @@ type PodLogOptions struct {
 	// of log output.
 	Timestamps bool
 	// If set, the number of lines from the end of the logs to show. If not specified,
-	// logs are shown from the creation of the container or sinceSeconds or sinceTime.
-	// Note that when "TailLines" is specified, "Stream" can only be set to nil or "All".
+	// logs are shown from the creation of the container or sinceSeconds or sinceTime
 	TailLines *int64
 	// If set, the number of bytes to read from the server before terminating the
 	// log output. This may not display a complete final line of logging, and may return
@@ -6091,14 +4700,6 @@ type PodLogOptions struct {
 	// the actual log data coming from the real kubelet).
 	// +optional
 	InsecureSkipTLSVerifyBackend bool
-
-	// Specify which container log stream to return to the client.
-	// Acceptable values are "All", "Stdout" and "Stderr". If not specified, "All" is used, and both stdout and stderr
-	// are returned interleaved.
-	// Note that when "TailLines" is specified, "Stream" can only be set to nil or "All".
-	// +featureGate=PodLogsQuerySplitStreams
-	// +optional
-	Stream *string
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
@@ -6229,7 +4830,7 @@ type ObjectReference struct {
 
 // LocalObjectReference contains enough information to let you locate the referenced object inside the same namespace.
 type LocalObjectReference struct {
-	// TODO: Add other useful fields.  apiVersion, kind, uid?
+	//TODO: Add other useful fields.  apiVersion, kind, uid?
 	Name string
 }
 
@@ -6288,6 +4889,7 @@ type Event struct {
 	metav1.ObjectMeta
 
 	// The object that this event is about. Mapped to events.Event.regarding
+	// +optional
 	InvolvedObject ObjectReference
 
 	// Optional; this should be a short, machine understandable string that gives the reason
@@ -6470,8 +5072,6 @@ const (
 	ResourceLimitsMemory ResourceName = "limits.memory"
 	// Local ephemeral storage limit, in bytes. (500Gi = 500GiB = 500 * 1024 * 1024 * 1024)
 	ResourceLimitsEphemeralStorage ResourceName = "limits.ephemeral-storage"
-	// resource.k8s.io devices requested with a certain DeviceClass, number
-	ResourceClaimsPerClass string = ".deviceclass.resource.k8s.io/devices"
 )
 
 // The following identify resource prefix for Kubernetes object types
@@ -6500,9 +5100,6 @@ const (
 	ResourceQuotaScopePriorityClass ResourceQuotaScope = "PriorityClass"
 	// Match all pod objects that have cross-namespace pod (anti)affinity mentioned
 	ResourceQuotaScopeCrossNamespacePodAffinity ResourceQuotaScope = "CrossNamespacePodAffinity"
-
-	// Match all pvc objects that have volume attributes class mentioned.
-	ResourceQuotaScopeVolumeAttributesClass ResourceQuotaScope = "VolumeAttributesClass"
 )
 
 // ResourceQuotaSpec defines the desired hard limits to enforce for Quota
@@ -6914,7 +5511,7 @@ type SecurityContext struct {
 	// +optional
 	AllowPrivilegeEscalation *bool
 	// ProcMount denotes the type of proc mount to use for the containers.
-	// The default value is Default which uses the container runtime defaults for
+	// The default is DefaultProcMount which uses the container runtime defaults for
 	// readonly paths and masked paths.
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
@@ -6925,11 +5522,6 @@ type SecurityContext struct {
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
 	SeccompProfile *SeccompProfile
-	// appArmorProfile is the AppArmor options to use by this container. If set, this profile
-	// overrides the pod's appArmorProfile.
-	// Note that this field cannot be set when spec.os.name is windows.
-	// +optional
-	AppArmorProfile *AppArmorProfile
 }
 
 // ProcMountType defines the type of proc mount
@@ -6983,9 +5575,12 @@ type WindowsSecurityContextOptions struct {
 	RunAsUserName *string
 
 	// HostProcess determines if a container should be run as a 'Host Process' container.
-	// All of a Pod's containers must have the same effective HostProcess value
-	// (it is not allowed to have a mix of HostProcess containers and non-HostProcess containers).
-	// In addition, if HostProcess is true then HostNetwork must also be set to true.
+	// This field is alpha-level and will only be honored by components that enable the
+	// WindowsHostProcessContainers feature flag. Setting this field without the feature
+	// flag will result in errors when validating the Pod. All of a Pod's containers must
+	// have the same effective HostProcess value (it is not allowed to have a mix of HostProcess
+	// containers and non-HostProcess containers).  In addition, if HostProcess is true
+	// then HostNetwork must also be set to true.
 	// +optional
 	HostProcess *bool
 }
@@ -7131,6 +5726,8 @@ type TopologySpreadConstraint struct {
 	// In this situation, new pod with the same labelSelector cannot be scheduled,
 	// because computed skew will be 3(3 - 0) if new Pod is scheduled to any of the three zones,
 	// it will violate MaxSkew.
+	//
+	// This is a beta field and requires the MinDomainsInPodTopologySpread feature gate to be enabled (enabled by default).
 	// +optional
 	MinDomains *int32
 	// NodeAffinityPolicy indicates how we will treat Pod's nodeAffinity/nodeSelector
@@ -7139,6 +5736,7 @@ type TopologySpreadConstraint struct {
 	// - Ignore: nodeAffinity/nodeSelector are ignored. All nodes are included in the calculations.
 	//
 	// If this value is nil, the behavior is equivalent to the Honor policy.
+	// This is a alpha-level feature enabled by the NodeInclusionPolicyInPodTopologySpread feature flag.
 	// +optional
 	NodeAffinityPolicy *NodeInclusionPolicy
 	// NodeTaintsPolicy indicates how we will treat node taints when calculating
@@ -7148,18 +5746,15 @@ type TopologySpreadConstraint struct {
 	// - Ignore: node taints are ignored. All nodes are included.
 	//
 	// If this value is nil, the behavior is equivalent to the Ignore policy.
+	// This is a alpha-level feature enabled by the NodeInclusionPolicyInPodTopologySpread feature flag.
 	// +optional
 	NodeTaintsPolicy *NodeInclusionPolicy
 	// MatchLabelKeys is a set of pod label keys to select the pods over which
 	// spreading will be calculated. The keys are used to lookup values from the
 	// incoming pod labels, those key-value labels are ANDed with labelSelector
 	// to select the group of existing pods over which spreading will be calculated
-	// for the incoming pod. The same key is forbidden to exist in both MatchLabelKeys and LabelSelector.
-	// MatchLabelKeys cannot be set when LabelSelector isn't set.
-	// Keys that don't exist in the incoming pod labels will
+	// for the incoming pod. Keys that don't exist in the incoming pod labels will
 	// be ignored. A null or empty list means only match against labelSelector.
-	//
-	// This is a beta field and requires the MatchLabelKeysInPodTopologySpread feature gate to be enabled (enabled by default).
 	// +listType=atomic
 	// +optional
 	MatchLabelKeys []string
@@ -7192,50 +5787,4 @@ type PortStatus struct {
 	// +kubebuilder:validation:Pattern=`^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$`
 	// +kubebuilder:validation:MaxLength=316
 	Error *string
-}
-
-// LoadBalancerIPMode represents the mode of the LoadBalancer ingress IP
-type LoadBalancerIPMode string
-
-const (
-	// LoadBalancerIPModeVIP indicates that traffic is delivered to the node with
-	// the destination set to the load-balancer's IP and port.
-	LoadBalancerIPModeVIP LoadBalancerIPMode = "VIP"
-	// LoadBalancerIPModeProxy indicates that traffic is delivered to the node or pod with
-	// the destination set to the node's IP and port or the pod's IP and port.
-	LoadBalancerIPModeProxy LoadBalancerIPMode = "Proxy"
-)
-
-// ImageVolumeSource represents a image volume resource.
-type ImageVolumeSource struct {
-	// Required: Image or artifact reference to be used.
-	// Behaves in the same way as pod.spec.containers[*].image.
-	// Pull secrets will be assembled in the same way as for the container image by looking up node credentials, SA image pull secrets, and pod spec image pull secrets.
-	// More info: https://kubernetes.io/docs/concepts/containers/images
-	// This field is optional to allow higher level config management to default or override
-	// container images in workload controllers like Deployments and StatefulSets.
-	// +optional
-	Reference string
-
-	// Policy for pulling OCI objects. Possible values are:
-	// Always: the kubelet always attempts to pull the reference. Container creation will fail If the pull fails.
-	// Never: the kubelet never pulls the reference and only uses a local image or artifact. Container creation will fail if the reference isn't present.
-	// IfNotPresent: the kubelet pulls if the reference isn't already present on disk. Container creation will fail if the reference isn't present and the pull fails.
-	// Defaults to Always if :latest tag is specified, or IfNotPresent otherwise.
-	// +optional
-	PullPolicy PullPolicy
-}
-
-// NodeAllocatableResourceClaimStatus describes the status of node allocatable resources allocated via DRA.
-type NodeAllocatableResourceClaimStatus struct {
-	// ResourceClaimName is the resource claim referenced by the pod that resulted in this node allocatable resource allocation.
-	// +required
-	ResourceClaimName string
-	// Containers lists the names of all containers in this pod that reference the claim.
-	// +optional
-	// +listType=set
-	Containers []string
-	// Resources is a map of the node-allocatable resource name to the aggregate quantity allocated to the claim.
-	// +required
-	Resources map[ResourceName]resource.Quantity
 }

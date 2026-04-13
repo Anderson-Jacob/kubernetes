@@ -18,30 +18,22 @@ package memorymanager
 
 import (
 	"fmt"
+	"reflect"
 	"sort"
-	"strings"
 
-	"github.com/go-logr/logr"
 	cadvisorapi "github.com/google/cadvisor/info/v1"
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	resourcehelper "k8s.io/component-helpers/resource"
 	"k8s.io/klog/v2"
-	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	corehelper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
-	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/pkg/kubelet/cm/admission"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager/state"
-	cmqos "k8s.io/kubernetes/pkg/kubelet/cm/qos"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
-	"k8s.io/kubernetes/pkg/kubelet/metrics"
 )
 
-const PolicyTypeStatic policyType = "Static"
+const policyTypeStatic policyType = "Static"
 
 type systemReservedMemory map[int]map[v1.ResourceName]uint64
 type reusableMemory map[string]map[string]map[v1.ResourceName]uint64
@@ -54,17 +46,14 @@ type staticPolicy struct {
 	systemReserved systemReservedMemory
 	// topology manager reference to get container Topology affinity
 	affinity topologymanager.Store
-	// initContainersReusableMemory contains the memory allocated for init
-	// containers that can be reused.
-	// Note that the restartable init container memory is not included here,
-	// because it is not reusable.
+	// initContainersReusableMemory contains the memory allocated for init containers that can be reused
 	initContainersReusableMemory reusableMemory
 }
 
 var _ Policy = &staticPolicy{}
 
 // NewPolicyStatic returns new static policy instance
-func NewPolicyStatic(logger klog.Logger, machineInfo *cadvisorapi.MachineInfo, reserved systemReservedMemory, affinity topologymanager.Store) (Policy, error) {
+func NewPolicyStatic(machineInfo *cadvisorapi.MachineInfo, reserved systemReservedMemory, affinity topologymanager.Store) (Policy, error) {
 	var totalSystemReserved uint64
 	for _, node := range reserved {
 		if _, ok := node[v1.ResourceMemory]; !ok {
@@ -87,378 +76,38 @@ func NewPolicyStatic(logger klog.Logger, machineInfo *cadvisorapi.MachineInfo, r
 }
 
 func (p *staticPolicy) Name() string {
-	return string(PolicyTypeStatic)
+	return string(policyTypeStatic)
 }
 
-func (p *staticPolicy) Start(logger klog.Logger, s state.State) error {
-	if err := p.validateState(logger, s); err != nil {
-		logger.Error(err, "Invalid state, please drain node and remove policy state file")
+func (p *staticPolicy) Start(s state.State) error {
+	if err := p.validateState(s); err != nil {
+		klog.ErrorS(err, "Invalid state, please drain node and remove policy state file")
 		return err
 	}
 	return nil
-}
-
-// validatePodScopeResources checks for the "empty shared pool" scenario. This
-// occurs when the sum of exclusive container memory requests consumes the
-// entire pod-level budget, leaving no memory for containers that require a
-// shared pool. Such a configuration is invalid because it would lead to
-// containers in the shared pool having no memory allocated, causing them to
-// fail.
-func (p *staticPolicy) validatePodScopeResources(logger logr.Logger, pod *v1.Pod) error {
-	podTotalMemory, err := getPodRequestedResources(logger, pod)
-	if err != nil {
-		return err
-	}
-
-	hasSharedLongRunningContainers := false
-	// Sum memory requests for all containers that run for the full pod lifetime
-	// (main containers and restartable init containers) to determine the
-	// total exclusive memory usage that might impact the shared pool.
-	sumOfLongRunningExclusiveMemory := make(map[v1.ResourceName]uint64)
-
-	// Check for empty shared pool for standard init containers.
-	for _, container := range pod.Spec.InitContainers {
-		containerReqs, err := getContainerRequestedResources(logger, pod, &container)
-		if err != nil {
-			return err
-		}
-
-		if !podutil.IsRestartableInitContainer(&container) {
-			if len(containerReqs) == 0 {
-				// This check ensures that if there are any standard init containers that need a
-				// shared pool, that pool is not empty. An empty pool would occur if the pod
-				// budget is fully consumed by sidecars.
-				for resourceName, poolSize := range podTotalMemory {
-					if sumOfLongRunningExclusiveMemory[resourceName] >= poolSize {
-						return fmt.Errorf("pod rejected, pod has shared init containers but no %s available for them", resourceName)
-					}
-				}
-			}
-		} else {
-			// If there are restartable init containers, keep track for the empty shared pool check.
-			if len(containerReqs) == 0 {
-				hasSharedLongRunningContainers = true
-			} else {
-				for resourceName, reqAmount := range containerReqs {
-					sumOfLongRunningExclusiveMemory[resourceName] += reqAmount
-				}
-			}
-		}
-	}
-
-	// Check for empty shared pool for concurrently running containers (app and restartable init containers).
-	for _, container := range pod.Spec.Containers {
-		containerReqs, err := getContainerRequestedResources(logger, pod, &container)
-		if err != nil {
-			return err
-		}
-
-		if len(containerReqs) == 0 {
-			hasSharedLongRunningContainers = true
-		} else {
-			for resourceName, val := range containerReqs {
-				sumOfLongRunningExclusiveMemory[resourceName] += val
-			}
-		}
-	}
-
-	// This check ensures that if there are any standard containers that need a shared
-	// pool, that pool is not empty. An empty pool would occur if the pod budget is
-	// fully consumed by sidecars and main containers with exclusive resources.
-	if hasSharedLongRunningContainers {
-		for resourceName, totalPodResource := range podTotalMemory {
-			if sumOfLongRunningExclusiveMemory[resourceName] >= totalPodResource {
-				return fmt.Errorf("pod rejected, sum of exclusive container %s requests equals pod budget, leaving no memory for shared containers", resourceName)
-			}
-		}
-	}
-
-	return nil
-}
-
-// AllocatePod is the entry point for pod-level resource allocation.
-// It's called once per pod by the Topology Manager's pod-scope admit handler.
-// The logic here allocates a single NUMA-aligned "bubble" of memory for the
-// entire pod. All containers within the pod will share this NUMA binding.
-func (p *staticPolicy) AllocatePod(logger klog.Logger, s state.State, pod *v1.Pod) (rerr error) {
-	podUID := string(pod.UID)
-	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod))
-	logger.V(4).Info("AllocatePod called for pod-level managed pod")
-
-	qos := v1qos.GetPodQOS(pod)
-	if qos != v1.PodQOSGuaranteed {
-		return nil
-	}
-
-	// 1. Calculate memory resources.
-	podTotalMemory, err := getPodRequestedResources(logger, pod)
-	if err != nil {
-		logger.Error(err, "Failed to get pod requested resources", "podUID", podUID)
-		return nil
-	}
-	logger.V(4).Info("Calculated total pod memory", "podTotalMemory", podTotalMemory)
-
-	metrics.MemoryManagerPinningRequestTotal.Inc()
-	defer func() {
-		if rerr != nil {
-			metrics.MemoryManagerPinningErrorsTotal.Inc()
-			metrics.ResourceManagerAllocationErrorsTotal.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerPod).Inc()
-		}
-	}()
-
-	// 2. Validate for the "empty shared pool" case.
-	// Even though this is checked during hint generation, we must re-evaluate it here.
-	// If the Topology Manager is running with the "best-effort" or "none" policies,
-	// it will still admit the pod even if GetPodTopologyHints returns an empty hint list.
-	// This ensures we explicitly reject the pod during allocation to prevent Kubelet
-	// from attempting to create invalid cgroups (e.g., an empty cpuset.mems) for shared containers.
-	if err := p.validatePodScopeResources(logger, pod); err != nil {
-		return admission.NewEmptyPodSharedPoolError(err)
-	}
-
-	// 3. Handle hints and NUMA alignment.
-	machineState := s.GetMachineState()
-	bestHint := p.affinity.GetAffinity(podUID, append(pod.Spec.InitContainers, pod.Spec.Containers...)[0].Name)
-	if bestHint.NUMANodeAffinity == nil {
-		defaultHint, err := p.getDefaultHint(machineState, pod, podTotalMemory)
-		if err != nil {
-			return err
-		}
-		if !defaultHint.Preferred && bestHint.Preferred {
-			return fmt.Errorf("[memorymanager] failed to find the default preferred hint")
-		}
-		bestHint = *defaultHint
-	}
-
-	if !isAffinitySatisfyRequest(machineState, bestHint.NUMANodeAffinity, podTotalMemory) {
-		extendedHint, err := p.extendTopologyManagerHint(machineState, pod, podTotalMemory, bestHint.NUMANodeAffinity)
-		if err != nil {
-			return err
-		}
-		if !extendedHint.Preferred && bestHint.Preferred {
-			return fmt.Errorf("[memorymanager] failed to find the extended preferred hint")
-		}
-		bestHint = *extendedHint
-	}
-
-	if isAffinityViolatingNUMAAllocations(machineState, bestHint.NUMANodeAffinity) {
-		return fmt.Errorf("[memorymanager] preferred hint violates NUMA node allocation")
-	}
-
-	maskBits := bestHint.NUMANodeAffinity.GetBits()
-
-	// 4. Partition the pod's memory allocation, handling init container reuse correctly.
-	exclusiveMemory := make(map[string][]state.Block)
-	sidecarMemory := make(map[v1.ResourceName]uint64)
-
-	// First, iterate through all init containers and allocate their memory.
-	for _, c := range pod.Spec.InitContainers {
-		reqs, err := getContainerRequestedResources(logger, pod, &c)
-		if err != nil {
-			return err
-		}
-
-		metrics.MemoryManagerPinningRequestTotal.Inc()
-
-		// The pool available for this init container is the entire pod allocation
-		// minus what's already taken by sidecars.
-		runnablePool := make(map[v1.ResourceName]uint64)
-		for resourceName, total := range podTotalMemory {
-			runnablePool[resourceName] = total - sidecarMemory[resourceName]
-		}
-
-		if len(reqs) == 0 {
-			// Restartable init containers will access the main pod shared pool.
-			if podutil.IsRestartableInitContainer(&c) {
-				continue
-			}
-
-			// Non restartable init containers will have access to the whole pod pool
-			// amount minus the sidecar exclusive memory up to that point.
-			blocks := []state.Block{}
-			for resourceName, req := range runnablePool {
-				if req > 0 {
-					blocks = append(blocks, state.Block{
-						NUMAAffinity: maskBits,
-						Size:         req,
-						Type:         resourceName,
-					})
-				}
-			}
-			exclusiveMemory[c.Name] = blocks
-			metrics.ResourceManagerContainerAssignments.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerSharedPod).Inc()
-			continue
-		}
-
-		// Allocate blocks
-		blocks := []state.Block{}
-		for resourceName, req := range reqs {
-			if req > 0 {
-				blocks = append(blocks, state.Block{
-					NUMAAffinity: maskBits,
-					Size:         req,
-					Type:         resourceName,
-				})
-			}
-		}
-		exclusiveMemory[c.Name] = blocks
-		metrics.ResourceManagerContainerAssignments.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerExclusivePod).Inc()
-
-		// If it's a restartable sidecar, its memory is permanently consumed from the pod's budget.
-		if podutil.IsRestartableInitContainer(&c) {
-			for resourceName, req := range reqs {
-				sidecarMemory[resourceName] += req
-			}
-		}
-	}
-
-	// Recalculate the pool available for app containers.
-	// This is the total pod budget minus what all sidecars are using.
-	appContainerPool := make(map[v1.ResourceName]uint64)
-	for resourceName, total := range podTotalMemory {
-		appContainerPool[resourceName] = total - sidecarMemory[resourceName]
-	}
-
-	// Second, iterate through regular containers, allocating from the remaining pool.
-	for _, c := range pod.Spec.Containers {
-		reqs, err := getContainerRequestedResources(logger, pod, &c)
-		if err != nil {
-			// This should not happen, as we have already validated the pod's resources.
-			return err
-		}
-
-		// A container with no memory requests will be part of the shared pool.
-		if len(reqs) == 0 {
-			continue
-		}
-		metrics.MemoryManagerPinningRequestTotal.Inc()
-
-		// Allocate blocks and consume from the pool
-		blocks := []state.Block{}
-		for resourceName, req := range reqs {
-			if req > 0 {
-				blocks = append(blocks, state.Block{
-					NUMAAffinity: maskBits,
-					Size:         req,
-					Type:         resourceName,
-				})
-				appContainerPool[resourceName] -= req
-			}
-		}
-		exclusiveMemory[c.Name] = blocks
-		metrics.ResourceManagerContainerAssignments.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerExclusivePod).Inc()
-	}
-
-	// The final shared pool is what remains after all exclusive allocations.
-	podSharedPoolBlocks := []state.Block{}
-	for resourceName, val := range appContainerPool {
-		if val > 0 {
-			podSharedPoolBlocks = append(podSharedPoolBlocks, state.Block{
-				NUMAAffinity: maskBits,
-				Size:         val,
-				Type:         resourceName,
-			})
-		}
-	}
-
-	podAllocation := []state.Block{}
-	for resourceName, requestedSize := range podTotalMemory {
-		podAllocation = append(podAllocation, state.Block{
-			NUMAAffinity: maskBits,
-			Size:         requestedSize,
-			Type:         resourceName,
-		})
-	}
-	s.SetPodMemoryBlocks(podUID, podAllocation)
-
-	// 5. Now that partitioning is successful, update the global machine state.
-	for resourceName, requestedSize := range podTotalMemory {
-		p.updateMachineState(machineState, maskBits, resourceName, requestedSize)
-	}
-	logger.V(4).Info("Partitioned pod-level memory allocation", "exclusiveMemory", podMemoryAllocationToString(exclusiveMemory), "podSharedPool", memoryBlocksToString(podSharedPoolBlocks))
-
-	// 6. Save all container assignments to the state.
-	for _, c := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
-		if blocks, isExclusive := exclusiveMemory[c.Name]; isExclusive {
-			s.SetMemoryBlocks(podUID, c.Name, blocks)
-		} else {
-			s.SetMemoryBlocks(podUID, c.Name, podSharedPoolBlocks)
-			metrics.ResourceManagerContainerAssignments.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerSharedPod).Inc()
-		}
-
-		metrics.ResourceManagerAllocationsTotal.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerPod).Inc()
-	}
-
-	s.SetMachineState(machineState)
-	return nil
-}
-
-func podMemoryAllocationToString(alloc map[string][]state.Block) string {
-	if len(alloc) == 0 {
-		return ""
-	}
-	var sb strings.Builder
-	for name, blocks := range alloc {
-		fmt.Fprintf(&sb, ",%s=%s", name, memoryBlocksToString(blocks))
-	}
-	// if we have gone so far, it means we have at least 1 alloc, so the cut is safe
-	repr := sb.String()[1:]
-	return "<" + repr + ">"
-}
-
-func memoryBlocksToString(blocks []state.Block) string {
-	if len(blocks) == 0 {
-		return "[]"
-	}
-	var sb strings.Builder
-	for _, block := range blocks {
-		// Format: {Type:SizeMi @ [NUMA_Nodes]}
-		fmt.Fprintf(&sb, ",{%s:%dMi @ %v}", block.Type, block.Size/(1024*1024), block.NUMAAffinity)
-	}
-	// Cut the leading comma
-	repr := sb.String()[1:]
-	return "[" + repr + "]"
 }
 
 // Allocate call is idempotent
-func (p *staticPolicy) Allocate(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container) (rerr error) {
+func (p *staticPolicy) Allocate(s state.State, pod *v1.Pod, container *v1.Container) error {
 	// allocate the memory only for guaranteed pods
-	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod), "containerName", container.Name)
+	if v1qos.GetPodQOS(pod) != v1.PodQOSGuaranteed {
+		return nil
+	}
 
 	podUID := string(pod.UID)
-	// Allocate the memory only for guaranteed pods
-	qos := v1qos.GetPodQOS(pod)
-	if qos != v1.PodQOSGuaranteed {
-		logger.V(5).Info("Exclusive memory allocation skipped, pod QoS is not guaranteed", "qos", qos)
-		return nil
-	}
-
-	if (!utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) || !utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources)) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		logger.V(2).Info("Allocation skipped, pod is using pod-level resources which are not supported by the static Memory manager policy", "podUID", podUID)
-		return nil
-	}
-
-	logger.Info("Allocate")
-	// Container belongs in an exclusively allocated pool
-	metrics.MemoryManagerPinningRequestTotal.Inc()
-	defer func() {
-		if rerr != nil {
-			metrics.MemoryManagerPinningErrorsTotal.Inc()
-			metrics.ResourceManagerAllocationErrorsTotal.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerNode).Inc()
-		}
-	}()
+	klog.InfoS("Allocate", "pod", klog.KObj(pod), "containerName", container.Name)
 	if blocks := s.GetMemoryBlocks(podUID, container.Name); blocks != nil {
 		p.updatePodReusableMemory(pod, container, blocks)
 
-		logger.Info("Container already present in state, skipping")
+		klog.InfoS("Container already present in state, skipping", "pod", klog.KObj(pod), "containerName", container.Name)
 		return nil
 	}
 
 	// Call Topology Manager to get the aligned affinity across all hint providers.
 	hint := p.affinity.GetAffinity(podUID, container.Name)
-	logger.Info("Got topology affinity", "hint", hint)
+	klog.InfoS("Got topology affinity", "pod", klog.KObj(pod), "podUID", pod.UID, "containerName", container.Name, "hint", hint)
 
-	requestedResources, err := getContainerRequestedResources(logger, pod, container)
+	requestedResources, err := getRequestedResources(container)
 	if err != nil {
 		return err
 	}
@@ -493,13 +142,6 @@ func (p *staticPolicy) Allocate(logger klog.Logger, s state.State, pod *v1.Pod, 
 		bestHint = extendedHint
 	}
 
-	// the best hint might violate the NUMA allocation rule on which
-	// NUMA node cannot have both single and cross NUMA node allocations
-	// https://kubernetes.io/blog/2021/08/11/kubernetes-1-22-feature-memory-manager-moves-to-beta/#single-vs-cross-numa-node-allocation
-	if isAffinityViolatingNUMAAllocations(machineState, bestHint.NUMANodeAffinity) {
-		return fmt.Errorf("[memorymanager] preferred hint violates NUMA node allocation")
-	}
-
 	var containerBlocks []state.Block
 	maskBits := bestHint.NUMANodeAffinity.GetBits()
 	for resourceName, requestedSize := range requestedResources {
@@ -519,7 +161,6 @@ func (p *staticPolicy) Allocate(logger klog.Logger, s state.State, pod *v1.Pod, 
 
 		// Update nodes memory state
 		p.updateMachineState(machineState, maskBits, resourceName, requestedSize)
-		metrics.ResourceManagerAllocationsTotal.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerNode).Inc()
 	}
 
 	p.updatePodReusableMemory(pod, container, containerBlocks)
@@ -533,10 +174,8 @@ func (p *staticPolicy) Allocate(logger klog.Logger, s state.State, pod *v1.Pod, 
 	// we only do this so that the sum(memory_for_all_containers) == total amount of allocated memory to the pod, even
 	// though the final state here doesn't accurately reflect what was (in reality) allocated to each container
 	// TODO: we should refactor our state structs to reflect the amount of the re-used memory
-	p.updateInitContainersMemoryBlocks(logger, s, pod, container, containerBlocks)
-	metrics.ResourceManagerContainerAssignments.WithLabelValues(metrics.ResourceManagerMemory, metrics.ResourceManagerExclusiveNode).Inc()
+	p.updateInitContainersMemoryBlocks(s, pod, container, containerBlocks)
 
-	logger.V(4).Info("Allocated exclusive memory")
 	return nil
 }
 
@@ -586,37 +225,15 @@ func (p *staticPolicy) getPodReusableMemory(pod *v1.Pod, numaAffinity bitmask.Bi
 }
 
 // RemoveContainer call is idempotent
-func (p *staticPolicy) RemoveContainer(logger klog.Logger, s state.State, podUID string, containerName string) {
-	logger = klog.LoggerWithValues(logger, "podUID", podUID, "containerName", containerName)
-	logger.Info("RemoveContainer", "podUID", podUID, "containerName", containerName)
-
-	// Check if this pod is managed with pod-level memory.
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) {
-		if podMemory := s.GetPodMemoryBlocks(podUID); podMemory != nil {
-			s.Delete(podUID, containerName)
-			// If this was the last container for the pod, then release the entire pod-level memory.
-			if len(s.GetMemoryAssignments()[podUID]) == 0 {
-				p.releaseMemory(s, podMemory)
-				s.DeletePod(podUID) // Clean up all state for the pod.
-				logger.Info("Released pod-level memory")
-			}
-			// If other containers still exist, do not release any memory yet.
-			// The pod-level memory will be released when the last container is removed.
-			return
-		}
-	}
-
+func (p *staticPolicy) RemoveContainer(s state.State, podUID string, containerName string) {
 	blocks := s.GetMemoryBlocks(podUID, containerName)
 	if blocks == nil {
 		return
 	}
+
+	klog.InfoS("RemoveContainer", "podUID", podUID, "containerName", containerName)
 	s.Delete(podUID, containerName)
 
-	p.releaseMemory(s, blocks)
-	logger.Info("Released container-level memory")
-}
-
-func (p *staticPolicy) releaseMemory(s state.State, blocks []state.Block) {
 	// Mutate machine memory state to update free and reserved memory
 	machineState := s.GetMachineState()
 	for _, b := range blocks {
@@ -660,35 +277,35 @@ func (p *staticPolicy) releaseMemory(s state.State, blocks []state.Block) {
 	s.SetMachineState(machineState)
 }
 
-func regenerateHints(logger klog.Logger, pod *v1.Pod, ctn *v1.Container, ctnBlocks []state.Block, reqRsrc map[v1.ResourceName]uint64) map[string][]topologymanager.TopologyHint {
+func regenerateHints(pod *v1.Pod, ctn *v1.Container, ctnBlocks []state.Block, reqRsrc map[v1.ResourceName]uint64) map[string][]topologymanager.TopologyHint {
 	hints := map[string][]topologymanager.TopologyHint{}
 	for resourceName := range reqRsrc {
 		hints[string(resourceName)] = []topologymanager.TopologyHint{}
 	}
 
 	if len(ctnBlocks) != len(reqRsrc) {
-		logger.Info("The number of requested resources by the container differs from the number of memory blocks", "containerName", ctn.Name)
+		klog.ErrorS(nil, "The number of requested resources by the container differs from the number of memory blocks", "containerName", ctn.Name)
 		return nil
 	}
 
 	for _, b := range ctnBlocks {
 		if _, ok := reqRsrc[b.Type]; !ok {
-			logger.Info("Container requested resources but none available of this type", "containerName", ctn.Name, "type", b.Type)
+			klog.ErrorS(nil, "Container requested resources do not have resource of this type", "containerName", ctn.Name, "type", b.Type)
 			return nil
 		}
 
 		if b.Size != reqRsrc[b.Type] {
-			logger.Info("Memory already allocated with different numbers than requested", "containerName", ctn.Name, "type", b.Type, "requestedResource", reqRsrc[b.Type], "allocatedSize", b.Size)
+			klog.ErrorS(nil, "Memory already allocated with different numbers than requested", "podUID", pod.UID, "type", b.Type, "containerName", ctn.Name, "requestedResource", reqRsrc[b.Type], "allocatedSize", b.Size)
 			return nil
 		}
 
 		containerNUMAAffinity, err := bitmask.NewBitMask(b.NUMAAffinity...)
 		if err != nil {
-			logger.Error(err, "Failed to generate NUMA bitmask", "containerName", ctn.Name, "type", b.Type)
+			klog.ErrorS(err, "Failed to generate NUMA bitmask")
 			return nil
 		}
 
-		logger.Info("Regenerating TopologyHints, resource was already allocated to pod", "resourceName", b.Type, "podUID", pod.UID, "containerName", ctn.Name)
+		klog.InfoS("Regenerating TopologyHints, resource was already allocated to pod", "resourceName", b.Type, "pod", klog.KObj(pod), "podUID", pod.UID, "containerName", ctn.Name)
 		hints[string(b.Type)] = append(hints[string(b.Type)], topologymanager.TopologyHint{
 			NUMANodeAffinity: containerNUMAAffinity,
 			Preferred:        true,
@@ -697,32 +314,12 @@ func regenerateHints(logger klog.Logger, pod *v1.Pod, ctn *v1.Container, ctnBloc
 	return hints
 }
 
-func getPodRequestedResources(logger logr.Logger, pod *v1.Pod) (map[v1.ResourceName]uint64, error) {
-	// If pod-level resources are set, use them directly.
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		requestedResources := make(map[v1.ResourceName]uint64)
-		for resourceName, quantity := range pod.Spec.Resources.Requests {
-			if resourceName != v1.ResourceMemory && !corehelper.IsHugePageResourceName(resourceName) {
-				continue
-			}
-			requestedSize, succeed := quantity.AsInt64()
-			if !succeed {
-				return nil, fmt.Errorf("[memorymanager] failed to represent quantity as int64")
-			}
-			if requestedSize <= 0 {
-				continue
-			}
-			requestedResources[resourceName] = uint64(requestedSize)
-		}
-		return requestedResources, nil
-	}
-
-	// Maximun resources requested by init containers at any given time.
+func getPodRequestedResources(pod *v1.Pod) (map[v1.ResourceName]uint64, error) {
 	reqRsrcsByInitCtrs := make(map[v1.ResourceName]uint64)
-	// Total resources requested by restartable init containers.
-	reqRsrcsByRestartableInitCtrs := make(map[v1.ResourceName]uint64)
+	reqRsrcsByAppCtrs := make(map[v1.ResourceName]uint64)
+
 	for _, ctr := range pod.Spec.InitContainers {
-		reqRsrcs, err := getContainerRequestedResources(logger, pod, &ctr)
+		reqRsrcs, err := getRequestedResources(&ctr)
 
 		if err != nil {
 			return nil, err
@@ -732,19 +329,14 @@ func getPodRequestedResources(logger logr.Logger, pod *v1.Pod) (map[v1.ResourceN
 				reqRsrcsByInitCtrs[rsrcName] = uint64(0)
 			}
 
-			// See https://github.com/kubernetes/enhancements/tree/master/keps/sig-node/753-sidecar-containers#resources-calculation-for-scheduling-and-pod-admission
-			// for the detail.
-			if podutil.IsRestartableInitContainer(&ctr) {
-				reqRsrcsByRestartableInitCtrs[rsrcName] += qty
-			} else if reqRsrcsByRestartableInitCtrs[rsrcName]+qty > reqRsrcsByInitCtrs[rsrcName] {
-				reqRsrcsByInitCtrs[rsrcName] = reqRsrcsByRestartableInitCtrs[rsrcName] + qty
+			if reqRsrcs[rsrcName] > reqRsrcsByInitCtrs[rsrcName] {
+				reqRsrcsByInitCtrs[rsrcName] = qty
 			}
 		}
 	}
 
-	reqRsrcsByAppCtrs := make(map[v1.ResourceName]uint64)
 	for _, ctr := range pod.Spec.Containers {
-		reqRsrcs, err := getContainerRequestedResources(logger, pod, &ctr)
+		reqRsrcs, err := getRequestedResources(&ctr)
 
 		if err != nil {
 			return nil, err
@@ -758,57 +350,22 @@ func getPodRequestedResources(logger logr.Logger, pod *v1.Pod) (map[v1.ResourceN
 		}
 	}
 
-	reqRsrcs := make(map[v1.ResourceName]uint64)
 	for rsrcName := range reqRsrcsByAppCtrs {
-		// Total resources requested by long-running containers.
-		reqRsrcsByLongRunningCtrs := reqRsrcsByAppCtrs[rsrcName] + reqRsrcsByRestartableInitCtrs[rsrcName]
-		reqRsrcs[rsrcName] = reqRsrcsByLongRunningCtrs
-
-		if reqRsrcs[rsrcName] < reqRsrcsByInitCtrs[rsrcName] {
-			reqRsrcs[rsrcName] = reqRsrcsByInitCtrs[rsrcName]
+		if reqRsrcsByInitCtrs[rsrcName] > reqRsrcsByAppCtrs[rsrcName] {
+			reqRsrcsByAppCtrs[rsrcName] = reqRsrcsByInitCtrs[rsrcName]
 		}
 	}
-	return reqRsrcs, nil
+	return reqRsrcsByAppCtrs, nil
 }
 
-func (p *staticPolicy) GetPodTopologyHints(logger klog.Logger, s state.State, pod *v1.Pod) map[string][]topologymanager.TopologyHint {
-	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod))
-
+func (p *staticPolicy) GetPodTopologyHints(s state.State, pod *v1.Pod) map[string][]topologymanager.TopologyHint {
 	if v1qos.GetPodQOS(pod) != v1.PodQOSGuaranteed {
 		return nil
 	}
 
-	// Get a count of how much memory has been requested by Pod.
-	reqRsrcs, err := getPodRequestedResources(logger, pod)
+	reqRsrcs, err := getPodRequestedResources(pod)
 	if err != nil {
-		logger.Error(err, "Failed to get pod requested resources", "podUID", pod.UID)
-		return nil
-	}
-
-	// If the pod has pod-level resources but the feature gate is disabled,
-	// log it and return nil hints to admit the pod without alignment.
-	if (!utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) || !utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources)) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		logger.V(3).Info("Memory Manager pod hint generation skipped, pod is using pod-level resources but the PodLevelResourceManagers feature gate is not enabled", "podUID", pod.UID)
-		return nil
-	}
-
-	// Validate that if a pod has containers that will be placed in a shared pool,
-	// there are actually memory left over for that pool after accounting for all
-	// exclusive allocations. If the sum of exclusive memory requests consumes the
-	// entire pod-level memory budget, no hints will be generated, causing the pod
-	// to be rejected by the Topology Manager.
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		if err := p.validatePodScopeResources(logger, pod); err != nil {
-			logger.V(2).Info("Pod admission will fail", "error", err)
-			hints := make(map[string][]topologymanager.TopologyHint)
-			for resourceName := range reqRsrcs {
-				hints[string(resourceName)] = []topologymanager.TopologyHint{}
-			}
-			return hints
-		}
-	}
-
-	if len(reqRsrcs) == 0 {
+		klog.ErrorS(err, "Failed to get pod requested resources", "pod", klog.KObj(pod), "podUID", pod.UID)
 		return nil
 	}
 
@@ -818,7 +375,7 @@ func (p *staticPolicy) GetPodTopologyHints(logger klog.Logger, s state.State, po
 		// memory allocated for the container. This might happen after a
 		// kubelet restart, for example.
 		if containerBlocks != nil {
-			return regenerateHints(logger, pod, &ctn, containerBlocks, reqRsrcs)
+			return regenerateHints(pod, &ctn, containerBlocks, reqRsrcs)
 		}
 	}
 
@@ -829,23 +386,14 @@ func (p *staticPolicy) GetPodTopologyHints(logger klog.Logger, s state.State, po
 // GetTopologyHints implements the topologymanager.HintProvider Interface
 // and is consulted to achieve NUMA aware resource alignment among this
 // and other resource controllers.
-func (p *staticPolicy) GetTopologyHints(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container) map[string][]topologymanager.TopologyHint {
-	logger = klog.LoggerWithValues(logger, "pod", klog.KObj(pod))
-
+func (p *staticPolicy) GetTopologyHints(s state.State, pod *v1.Pod, container *v1.Container) map[string][]topologymanager.TopologyHint {
 	if v1qos.GetPodQOS(pod) != v1.PodQOSGuaranteed {
 		return nil
 	}
 
-	requestedResources, err := getContainerRequestedResources(logger, pod, container)
+	requestedResources, err := getRequestedResources(container)
 	if err != nil {
-		logger.Error(err, "Failed to get container requested resources", "podUID", pod.UID, "containerName", container.Name)
-		return nil
-	}
-
-	// If the pod has pod-level resources but the feature gate is disabled,
-	// log it and return nil hints to admit the pod without alignment.
-	if (!utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) || !utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources)) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		logger.V(3).Info("Memory Manager pod hint generation skipped, pod is using pod-level resources but the PodLevelResourceManagers feature gate is not enabled", "podUID", pod.UID)
+		klog.ErrorS(err, "Failed to get container requested resources", "pod", klog.KObj(pod), "podUID", pod.UID, "containerName", container.Name)
 		return nil
 	}
 
@@ -854,27 +402,18 @@ func (p *staticPolicy) GetTopologyHints(logger klog.Logger, s state.State, pod *
 	// memory allocated for the container. This might happen after a
 	// kubelet restart, for example.
 	if containerBlocks != nil {
-		return regenerateHints(logger, pod, container, containerBlocks, requestedResources)
+		return regenerateHints(pod, container, containerBlocks, requestedResources)
 	}
 
 	return p.calculateHints(s.GetMachineState(), pod, requestedResources)
 }
 
-func getContainerRequestedResources(logger logr.Logger, pod *v1.Pod, container *v1.Container) (map[v1.ResourceName]uint64, error) {
+func getRequestedResources(container *v1.Container) (map[v1.ResourceName]uint64, error) {
 	requestedResources := map[v1.ResourceName]uint64{}
-	// For pod-level resource management, a container is only considered for exclusive
-	// memory if its request equals its limit for both the CPU and Memory. This
-	// aligns with the Guaranteed QoS requirement for container-level resources.
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) && !cmqos.IsContainerEquivalentQOSGuaranteed(container) {
-		logger.V(5).Info("Exclusive Memory allocation skipped, container is not eligible, request and limit are not equal", "pod", klog.KObj(pod), "containerName", container.Name)
-		return requestedResources, nil
-	}
-
 	for resourceName, quantity := range container.Resources.Requests {
 		if resourceName != v1.ResourceMemory && !corehelper.IsHugePageResourceName(resourceName) {
 			continue
 		}
-
 		requestedSize, succeed := quantity.AsInt64()
 		if !succeed {
 			return nil, fmt.Errorf("[memorymanager] failed to represent quantity as int64")
@@ -999,7 +538,7 @@ func areGroupsEqual(group1, group2 []int) bool {
 	return true
 }
 
-func (p *staticPolicy) validateState(logger klog.Logger, s state.State) error {
+func (p *staticPolicy) validateState(s state.State) error {
 	machineState := s.GetMachineState()
 	memoryAssignments := s.GetMemoryAssignments()
 
@@ -1018,18 +557,45 @@ func (p *staticPolicy) validateState(logger klog.Logger, s state.State) error {
 	// calculate all memory assigned to containers
 	expectedMachineState := p.getDefaultMachineState()
 	for pod, container := range memoryAssignments {
-		if utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResourceManagers) {
-			if podBlocks := s.GetPodMemoryBlocks(pod); len(podBlocks) > 0 {
-				if err := p.updateExpectedMachineState(expectedMachineState, podBlocks, pod, ""); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-
 		for containerName, blocks := range container {
-			if err := p.updateExpectedMachineState(expectedMachineState, blocks, pod, containerName); err != nil {
-				return err
+			for _, b := range blocks {
+				requestedSize := b.Size
+				for _, nodeID := range b.NUMAAffinity {
+					nodeState, ok := expectedMachineState[nodeID]
+					if !ok {
+						return fmt.Errorf("[memorymanager] (pod: %s, container: %s) the memory assignment uses the NUMA that does not exist", pod, containerName)
+					}
+
+					nodeState.NumberOfAssignments++
+					nodeState.Cells = b.NUMAAffinity
+
+					memoryState, ok := nodeState.MemoryMap[b.Type]
+					if !ok {
+						return fmt.Errorf("[memorymanager] (pod: %s, container: %s) the memory assignment uses memory resource that does not exist", pod, containerName)
+					}
+
+					if requestedSize == 0 {
+						continue
+					}
+
+					// this node does not have enough memory continue to the next one
+					if memoryState.Free <= 0 {
+						continue
+					}
+
+					// the node has enough memory to satisfy the request
+					if memoryState.Free >= requestedSize {
+						memoryState.Reserved += requestedSize
+						memoryState.Free -= requestedSize
+						requestedSize = 0
+						continue
+					}
+
+					// the node does not have enough memory, use the node remaining memory and move to the next node
+					requestedSize -= memoryState.Free
+					memoryState.Reserved += memoryState.Free
+					memoryState.Free = 0
+				}
 			}
 		}
 	}
@@ -1038,132 +604,53 @@ func (p *staticPolicy) validateState(logger klog.Logger, s state.State) error {
 	// Validate that total size, system reserved and reserved memory not changed, it can happen, when:
 	// - adding or removing physical memory bank from the node
 	// - change of kubelet system-reserved, kube-reserved or pre-reserved-memory-zone parameters
-	if !areMachineStatesEqual(logger, machineState, expectedMachineState) {
+	if !areMachineStatesEqual(machineState, expectedMachineState) {
 		return fmt.Errorf("[memorymanager] the expected machine state is different from the real one")
 	}
 
 	return nil
 }
 
-func (p *staticPolicy) updateExpectedMachineState(expectedMachineState state.NUMANodeMap, blocks []state.Block, podUID, containerName string) error {
-	for _, b := range blocks {
-		requestedSize := b.Size
-		for _, nodeID := range b.NUMAAffinity {
-			nodeState, ok := expectedMachineState[nodeID]
-			if !ok {
-				return fmt.Errorf("[memorymanager] (pod: %s, container: %s) the memory assignment uses the NUMA that does not exist", podUID, containerName)
-			}
-
-			nodeState.NumberOfAssignments++
-			nodeState.Cells = b.NUMAAffinity
-
-			memoryState, ok := nodeState.MemoryMap[b.Type]
-			if !ok {
-				return fmt.Errorf("[memorymanager] (pod: %s, container: %s) the memory assignment uses memory resource that does not exist", podUID, containerName)
-			}
-
-			if requestedSize == 0 {
-				continue
-			}
-
-			// this node does not have enough memory continue to the next one
-			if memoryState.Free <= 0 {
-				continue
-			}
-
-			// the node has enough memory to satisfy the request
-			if memoryState.Free >= requestedSize {
-				memoryState.Reserved += requestedSize
-				memoryState.Free -= requestedSize
-				requestedSize = 0
-				continue
-			}
-
-			// the node does not have enough memory, use the node remaining memory and move to the next node
-			requestedSize -= memoryState.Free
-			memoryState.Reserved += memoryState.Free
-			memoryState.Free = 0
-		}
-	}
-	return nil
-}
-
-func areMachineStatesEqual(logger klog.Logger, ms1, ms2 state.NUMANodeMap) bool {
+func areMachineStatesEqual(ms1, ms2 state.NUMANodeMap) bool {
 	if len(ms1) != len(ms2) {
-		logger.Info("Node states were different", "lengthNode1", len(ms1), "lengthNode2", len(ms2))
+		klog.ErrorS(nil, "Node states are different", "lengthNode1", len(ms1), "lengthNode2", len(ms2))
 		return false
 	}
 
 	for nodeID, nodeState1 := range ms1 {
 		nodeState2, ok := ms2[nodeID]
 		if !ok {
-			logger.Info("Node state didn't have node ID", "nodeID", nodeID)
+			klog.ErrorS(nil, "Node state does not have node ID", "nodeID", nodeID)
 			return false
 		}
 
 		if nodeState1.NumberOfAssignments != nodeState2.NumberOfAssignments {
-			logger.Info("Node state had a different number of memory assignments.", "assignment1", nodeState1.NumberOfAssignments, "assignment2", nodeState2.NumberOfAssignments)
+			klog.ErrorS(nil, "Node states number of assignments are different", "assignment1", nodeState1.NumberOfAssignments, "assignment2", nodeState2.NumberOfAssignments)
 			return false
 		}
 
 		if !areGroupsEqual(nodeState1.Cells, nodeState2.Cells) {
-			logger.Info("Node states had different groups", "stateNode1", nodeState1.Cells, "stateNode2", nodeState2.Cells)
+			klog.ErrorS(nil, "Node states groups are different", "stateNode1", nodeState1.Cells, "stateNode2", nodeState2.Cells)
 			return false
 		}
 
 		if len(nodeState1.MemoryMap) != len(nodeState2.MemoryMap) {
-			logger.Info("Node state had memory maps of different lengths", "lengthNode1", len(nodeState1.MemoryMap), "lengthNode2", len(nodeState2.MemoryMap))
+			klog.ErrorS(nil, "Node states memory map have different lengths", "lengthNode1", len(nodeState1.MemoryMap), "lengthNode2", len(nodeState2.MemoryMap))
 			return false
 		}
 
 		for resourceName, memoryState1 := range nodeState1.MemoryMap {
 			memoryState2, ok := nodeState2.MemoryMap[resourceName]
 			if !ok {
-				logger.Info("Memory state didn't have resource", "resource", resourceName)
+				klog.ErrorS(nil, "Memory state does not have resource", "resource", resourceName)
 				return false
 			}
 
-			if !areMemoryStatesEqual(logger, memoryState1, memoryState2, nodeID, resourceName) {
-				return false
-			}
-
-			tmpState1 := state.MemoryTable{}
-			tmpState2 := state.MemoryTable{}
-			for _, nodeID := range nodeState1.Cells {
-				tmpState1.Free += ms1[nodeID].MemoryMap[resourceName].Free
-				tmpState1.Reserved += ms1[nodeID].MemoryMap[resourceName].Reserved
-				tmpState2.Free += ms2[nodeID].MemoryMap[resourceName].Free
-				tmpState2.Reserved += ms2[nodeID].MemoryMap[resourceName].Reserved
-			}
-
-			if tmpState1.Free != tmpState2.Free {
-				logger.Info("NUMA node and resource had different memory states", "node", nodeID, "resource", resourceName, "field", "free", "free1", tmpState1.Free, "free2", tmpState2.Free, "memoryState1", *memoryState1, "memoryState2", *memoryState2)
-				return false
-			}
-			if tmpState1.Reserved != tmpState2.Reserved {
-				logger.Info("NUMA node and resource had different memory states", "node", nodeID, "resource", resourceName, "field", "reserved", "reserved1", tmpState1.Reserved, "reserved2", tmpState2.Reserved, "memoryState1", *memoryState1, "memoryState2", *memoryState2)
+			if !reflect.DeepEqual(*memoryState1, *memoryState2) {
+				klog.ErrorS(nil, "Memory states for the NUMA node and resource are different", "node", nodeID, "resource", resourceName, "memoryState1", *memoryState1, "memoryState2", *memoryState2)
 				return false
 			}
 		}
-	}
-	return true
-}
-
-func areMemoryStatesEqual(logger klog.Logger, memoryState1, memoryState2 *state.MemoryTable, nodeID int, resourceName v1.ResourceName) bool {
-	loggerWithValues := klog.LoggerWithValues(logger, "node", nodeID, "resource", resourceName, "memoryState1", *memoryState1, "memoryState2", *memoryState2)
-	if memoryState1.TotalMemSize != memoryState2.TotalMemSize {
-		logger.Info("Memory states for the NUMA node and resource are different", "field", "TotalMemSize", "TotalMemSize1", memoryState1.TotalMemSize, "TotalMemSize2", memoryState2.TotalMemSize)
-		return false
-	}
-
-	if memoryState1.SystemReserved != memoryState2.SystemReserved {
-		loggerWithValues.Info("Memory states for the NUMA node and resource are different", "field", "SystemReserved", "SystemReserved1", memoryState1.SystemReserved, "SystemReserved2", memoryState2.SystemReserved)
-		return false
-	}
-
-	if memoryState1.Allocatable != memoryState2.Allocatable {
-		loggerWithValues.Info("Memory states for the NUMA node and resource are different", "field", "Allocatable", "Allocatable1", memoryState1.Allocatable, "Allocatable2", memoryState2.Allocatable)
-		return false
 	}
 	return true
 }
@@ -1356,7 +843,7 @@ func (p *staticPolicy) updatePodReusableMemory(pod *v1.Pod, container *v1.Contai
 		}
 	}
 
-	if isRegularInitContainer(pod, container) {
+	if isInitContainer(pod, container) {
 		if _, ok := p.initContainersReusableMemory[podUID]; !ok {
 			p.initContainersReusableMemory[podUID] = map[string]map[v1.ResourceName]uint64{}
 		}
@@ -1390,7 +877,7 @@ func (p *staticPolicy) updatePodReusableMemory(pod *v1.Pod, container *v1.Contai
 	}
 }
 
-func (p *staticPolicy) updateInitContainersMemoryBlocks(logger klog.Logger, s state.State, pod *v1.Pod, container *v1.Container, containerMemoryBlocks []state.Block) {
+func (p *staticPolicy) updateInitContainersMemoryBlocks(s state.State, pod *v1.Pod, container *v1.Container, containerMemoryBlocks []state.Block) {
 	podUID := string(pod.UID)
 
 	for _, containerBlock := range containerMemoryBlocks {
@@ -1403,12 +890,6 @@ func (p *staticPolicy) updateInitContainersMemoryBlocks(logger klog.Logger, s st
 
 			if blockSize == 0 {
 				break
-			}
-
-			if podutil.IsRestartableInitContainer(&initContainer) {
-				// we should not reuse the resource from any restartable init
-				// container
-				continue
 			}
 
 			initContainerBlocks := s.GetMemoryBlocks(podUID, initContainer.Name)
@@ -1426,7 +907,7 @@ func (p *staticPolicy) updateInitContainersMemoryBlocks(logger klog.Logger, s st
 					continue
 				}
 
-				if !isNUMAAffinitiesEqual(logger, initContainerBlock.NUMAAffinity, containerBlock.NUMAAffinity) {
+				if !isNUMAAffinitiesEqual(initContainerBlock.NUMAAffinity, containerBlock.NUMAAffinity) {
 					continue
 				}
 
@@ -1444,51 +925,28 @@ func (p *staticPolicy) updateInitContainersMemoryBlocks(logger klog.Logger, s st
 	}
 }
 
-func isRegularInitContainer(pod *v1.Pod, container *v1.Container) bool {
+func isInitContainer(pod *v1.Pod, container *v1.Container) bool {
 	for _, initContainer := range pod.Spec.InitContainers {
 		if initContainer.Name == container.Name {
-			return !podutil.IsRestartableInitContainer(&initContainer)
+			return true
 		}
 	}
 
 	return false
 }
 
-func isNUMAAffinitiesEqual(logger klog.Logger, numaAffinity1, numaAffinity2 []int) bool {
+func isNUMAAffinitiesEqual(numaAffinity1, numaAffinity2 []int) bool {
 	bitMask1, err := bitmask.NewBitMask(numaAffinity1...)
 	if err != nil {
-		logger.Error(err, "failed to create bit mask", "numaAffinity1", numaAffinity1)
+		klog.ErrorS(err, "failed to create bit mask", "numaAffinity1", numaAffinity1)
 		return false
 	}
 
 	bitMask2, err := bitmask.NewBitMask(numaAffinity2...)
 	if err != nil {
-		logger.Error(err, "failed to create bit mask", "numaAffinity2", numaAffinity2)
+		klog.ErrorS(err, "failed to create bit mask", "numaAffinity2", numaAffinity2)
 		return false
 	}
 
 	return bitMask1.IsEqual(bitMask2)
-}
-
-func isAffinityViolatingNUMAAllocations(machineState state.NUMANodeMap, mask bitmask.BitMask) bool {
-	maskBits := mask.GetBits()
-	singleNUMAHint := len(maskBits) == 1
-	for _, nodeID := range mask.GetBits() {
-		// the node was never used for the memory allocation
-		if machineState[nodeID].NumberOfAssignments == 0 {
-			continue
-		}
-		if singleNUMAHint {
-			continue
-		}
-		// the node used for the single NUMA memory allocation, it cannot be used for the multi NUMA node allocation
-		if len(machineState[nodeID].Cells) == 1 {
-			return true
-		}
-		// the node already used with a different group of nodes, it cannot be used within the current hint
-		if !areGroupsEqual(machineState[nodeID].Cells, maskBits) {
-			return true
-		}
-	}
-	return false
 }

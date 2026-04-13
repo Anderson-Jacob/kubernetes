@@ -27,31 +27,31 @@ type FixedItemIntervalRateLimiter struct {
 	interval time.Duration
 }
 
-var _ workqueue.TypedRateLimiter[string] = &FixedItemIntervalRateLimiter{}
+var _ workqueue.RateLimiter = &FixedItemIntervalRateLimiter{}
 
 // NewFixedItemIntervalRateLimiter creates a new instance of a RateLimiter using a fixed interval
-func NewFixedItemIntervalRateLimiter(interval time.Duration) workqueue.TypedRateLimiter[string] {
+func NewFixedItemIntervalRateLimiter(interval time.Duration) workqueue.RateLimiter {
 	return &FixedItemIntervalRateLimiter{
 		interval: interval,
 	}
 }
 
 // When returns the interval of the rate limiter
-func (r *FixedItemIntervalRateLimiter) When(item string) time.Duration {
+func (r *FixedItemIntervalRateLimiter) When(item interface{}) time.Duration {
 	return r.interval
 }
 
 // NumRequeues returns back how many failures the item has had
-func (r *FixedItemIntervalRateLimiter) NumRequeues(item string) int {
+func (r *FixedItemIntervalRateLimiter) NumRequeues(item interface{}) int {
 	return 1
 }
 
 // Forget indicates that an item is finished being retried.
-func (r *FixedItemIntervalRateLimiter) Forget(item string) {
+func (r *FixedItemIntervalRateLimiter) Forget(item interface{}) {
 }
 
 // NewDefaultHPARateLimiter creates a rate limiter which limits overall (as per the
 // default controller rate limiter), as well as per the resync interval
-func NewDefaultHPARateLimiter(interval time.Duration) workqueue.TypedRateLimiter[string] {
+func NewDefaultHPARateLimiter(interval time.Duration) workqueue.RateLimiter {
 	return NewFixedItemIntervalRateLimiter(interval)
 }

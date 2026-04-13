@@ -17,38 +17,46 @@ limitations under the License.
 package kuberuntime
 
 import (
-	"context"
-
+	v1 "k8s.io/api/core/v1"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
-	crededentialprovider "k8s.io/kubernetes/pkg/credentialprovider"
-	"k8s.io/kubernetes/pkg/features"
+	credentialprovidersecrets "k8s.io/kubernetes/pkg/credentialprovider/secrets"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/util/parsers"
 )
 
 // PullImage pulls an image from the network to local storage using the supplied
 // secrets if necessary.
-func (m *kubeGenericRuntimeManager) PullImage(ctx context.Context, image kubecontainer.ImageSpec, credentials []crededentialprovider.TrackedAuthConfig, podSandboxConfig *runtimeapi.PodSandboxConfig) (string, *crededentialprovider.TrackedAuthConfig, error) {
-	logger := klog.FromContext(ctx)
+func (m *kubeGenericRuntimeManager) PullImage(image kubecontainer.ImageSpec, pullSecrets []v1.Secret, podSandboxConfig *runtimeapi.PodSandboxConfig) (string, error) {
 	img := image.Image
-	imgSpec := ToRuntimeAPIImageSpec(image)
+	repoToPull, _, _, err := parsers.ParseImageName(img)
+	if err != nil {
+		return "", err
+	}
 
-	if len(credentials) == 0 {
-		logger.V(3).Info("Pulling image without credentials", "image", img)
+	keyring, err := credentialprovidersecrets.MakeDockerKeyring(pullSecrets, m.keyring)
+	if err != nil {
+		return "", err
+	}
 
-		imageRef, err := m.imageService.PullImage(ctx, imgSpec, nil, podSandboxConfig)
+	imgSpec := toRuntimeAPIImageSpec(image)
+
+	creds, withCredentials := keyring.Lookup(repoToPull)
+	if !withCredentials {
+		klog.V(3).InfoS("Pulling image without credentials", "image", img)
+
+		imageRef, err := m.imageService.PullImage(imgSpec, nil, podSandboxConfig)
 		if err != nil {
-			logger.Error(err, "Failed to pull image", "image", img)
-			return "", nil, err
+			klog.ErrorS(err, "Failed to pull image", "image", img)
+			return "", err
 		}
 
-		return imageRef, nil, nil
+		return imageRef, nil
 	}
 
 	var pullErrs []error
-	for _, currentCreds := range credentials {
+	for _, currentCreds := range creds {
 		auth := &runtimeapi.AuthConfig{
 			Username:      currentCreds.Username,
 			Password:      currentCreds.Password,
@@ -58,25 +66,24 @@ func (m *kubeGenericRuntimeManager) PullImage(ctx context.Context, image kubecon
 			RegistryToken: currentCreds.RegistryToken,
 		}
 
-		imageRef, err := m.imageService.PullImage(ctx, imgSpec, auth, podSandboxConfig)
+		imageRef, err := m.imageService.PullImage(imgSpec, auth, podSandboxConfig)
 		// If there was no error, return success
 		if err == nil {
-			return imageRef, &currentCreds, nil
+			return imageRef, nil
 		}
 
 		pullErrs = append(pullErrs, err)
 	}
 
-	return "", nil, utilerrors.NewAggregate(pullErrs)
+	return "", utilerrors.NewAggregate(pullErrs)
 }
 
 // GetImageRef gets the ID of the image which has already been in
 // the local storage. It returns ("", nil) if the image isn't in the local storage.
-func (m *kubeGenericRuntimeManager) GetImageRef(ctx context.Context, image kubecontainer.ImageSpec) (string, error) {
-	logger := klog.FromContext(ctx)
-	resp, err := m.imageService.ImageStatus(ctx, ToRuntimeAPIImageSpec(image), false)
+func (m *kubeGenericRuntimeManager) GetImageRef(image kubecontainer.ImageSpec) (string, error) {
+	resp, err := m.imageService.ImageStatus(toRuntimeAPIImageSpec(image), false)
 	if err != nil {
-		logger.Error(err, "Failed to get image status", "image", image.Image)
+		klog.ErrorS(err, "Failed to get image status", "image", image.Image)
 		return "", err
 	}
 	if resp.Image == nil {
@@ -85,49 +92,23 @@ func (m *kubeGenericRuntimeManager) GetImageRef(ctx context.Context, image kubec
 	return resp.Image.Id, nil
 }
 
-func (m *kubeGenericRuntimeManager) GetImageSize(ctx context.Context, image kubecontainer.ImageSpec) (uint64, error) {
-	logger := klog.FromContext(ctx)
-	resp, err := m.imageService.ImageStatus(ctx, ToRuntimeAPIImageSpec(image), false)
-	if err != nil {
-		logger.Error(err, "Failed to get image status", "image", image.Image)
-		return 0, err
-	}
-	if resp.Image == nil {
-		return 0, nil
-	}
-	return resp.Image.Size, nil
-}
-
 // ListImages gets all images currently on the machine.
-func (m *kubeGenericRuntimeManager) ListImages(ctx context.Context) ([]kubecontainer.Image, error) {
-	logger := klog.FromContext(ctx)
+func (m *kubeGenericRuntimeManager) ListImages() ([]kubecontainer.Image, error) {
 	var images []kubecontainer.Image
 
-	allImages, err := m.imageService.ListImages(ctx, nil)
+	allImages, err := m.imageService.ListImages(nil)
 	if err != nil {
-		logger.Error(err, "Failed to list images")
+		klog.ErrorS(err, "Failed to list images")
 		return nil, err
 	}
 
 	for _, img := range allImages {
-		// Container runtimes may choose not to implement changes needed for KEP 4216. If
-		// the changes are not implemented by a container runtime, the exisiting behavior
-		// of not populating the runtimeHandler CRI field in ImageSpec struct is preserved.
-		// Therefore, when RuntimeClassInImageCriAPI feature gate is set, check to see if this
-		// field is empty and log a warning message.
-		if utilfeature.DefaultFeatureGate.Enabled(features.RuntimeClassInImageCriAPI) {
-			if img.Spec == nil || (img.Spec != nil && img.Spec.RuntimeHandler == "") {
-				logger.V(2).Info("WARNING: RuntimeHandler is empty", "ImageID", img.Id)
-			}
-		}
-
 		images = append(images, kubecontainer.Image{
 			ID:          img.Id,
-			Size:        int64(img.Size),
+			Size:        int64(img.Size_),
 			RepoTags:    img.RepoTags,
 			RepoDigests: img.RepoDigests,
-			Spec:        ToKubeContainerImageSpec(img),
-			Pinned:      img.Pinned,
+			Spec:        toKubeContainerImageSpec(img),
 		})
 	}
 
@@ -135,11 +116,10 @@ func (m *kubeGenericRuntimeManager) ListImages(ctx context.Context) ([]kubeconta
 }
 
 // RemoveImage removes the specified image.
-func (m *kubeGenericRuntimeManager) RemoveImage(ctx context.Context, image kubecontainer.ImageSpec) error {
-	logger := klog.FromContext(ctx)
-	err := m.imageService.RemoveImage(ctx, &runtimeapi.ImageSpec{Image: image.Image})
+func (m *kubeGenericRuntimeManager) RemoveImage(image kubecontainer.ImageSpec) error {
+	err := m.imageService.RemoveImage(&runtimeapi.ImageSpec{Image: image.Image})
 	if err != nil {
-		logger.Error(err, "Failed to remove image", "image", image.Image)
+		klog.ErrorS(err, "Failed to remove image", "image", image.Image)
 		return err
 	}
 
@@ -150,26 +130,15 @@ func (m *kubeGenericRuntimeManager) RemoveImage(ctx context.Context, image kubec
 // Notice that current logic doesn't really work for images which share layers (e.g. docker image),
 // this is a known issue, and we'll address this by getting imagefs stats directly from CRI.
 // TODO: Get imagefs stats directly from CRI.
-func (m *kubeGenericRuntimeManager) ImageStats(ctx context.Context) (*kubecontainer.ImageStats, error) {
-	logger := klog.FromContext(ctx)
-	allImages, err := m.imageService.ListImages(ctx, nil)
+func (m *kubeGenericRuntimeManager) ImageStats() (*kubecontainer.ImageStats, error) {
+	allImages, err := m.imageService.ListImages(nil)
 	if err != nil {
-		logger.Error(err, "Failed to list images")
+		klog.ErrorS(err, "Failed to list images")
 		return nil, err
 	}
 	stats := &kubecontainer.ImageStats{}
 	for _, img := range allImages {
-		stats.TotalStorageBytes += img.Size
+		stats.TotalStorageBytes += img.Size_
 	}
 	return stats, nil
-}
-
-func (m *kubeGenericRuntimeManager) ImageFsInfo(ctx context.Context) (*runtimeapi.ImageFsInfoResponse, error) {
-	logger := klog.FromContext(ctx)
-	allImages, err := m.imageService.ImageFsInfo(ctx)
-	if err != nil {
-		logger.Error(err, "Failed to get image filesystem")
-		return nil, err
-	}
-	return allImages, nil
 }

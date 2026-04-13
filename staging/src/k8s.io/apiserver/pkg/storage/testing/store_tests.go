@@ -18,22 +18,16 @@ package testing
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"math"
 	"reflect"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"go.etcd.io/etcd/client/v3/kubernetes"
-
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -45,58 +39,44 @@ import (
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/apiserver/pkg/storage/value"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/utils/ptr"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 type KeyValidation func(ctx context.Context, t *testing.T, key string)
 
 func RunTestCreate(ctx context.Context, t *testing.T, store storage.Interface, validation KeyValidation) {
-	tests := []struct {
-		name          string
-		inputObj      *example.Pod
-		expectedError error
-	}{{
-		name:     "successful create",
-		inputObj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}},
-	}, {
-		name:          "create with ResourceVersion set",
-		inputObj:      &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar", Namespace: "test-ns", ResourceVersion: "1"}},
-		expectedError: storage.ErrResourceVersionSetOnCreate,
-	}}
+	key := "/testkey"
+	out := &example.Pod{}
+	obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", SelfLink: "testlink"}}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			out := &example.Pod{} // reset
-			// verify that kv pair is empty before set
-			key := computePodKey(tt.inputObj)
-			if err := store.Get(ctx, key, storage.GetOptions{}, out); !storage.IsNotFound(err) {
-				t.Fatalf("expecting empty result on key %s, got %v", key, err)
-			}
-
-			err := store.Create(ctx, key, tt.inputObj, out, 0)
-			if !errors.Is(err, tt.expectedError) {
-				t.Errorf("expecting error %v, but get: %v", tt.expectedError, err)
-			}
-			if err != nil {
-				return
-			}
-			// basic tests of the output
-			if tt.inputObj.ObjectMeta.Name != out.ObjectMeta.Name {
-				t.Errorf("pod name want=%s, get=%s", tt.inputObj.ObjectMeta.Name, out.ObjectMeta.Name)
-			}
-			if out.ResourceVersion == "" {
-				t.Errorf("output should have non-empty resource version")
-			}
-			validation(ctx, t, key)
-		})
+	// verify that kv pair is empty before set
+	if err := store.Get(ctx, key, storage.GetOptions{}, out); !storage.IsNotFound(err) {
+		t.Fatalf("expecting empty result on key %s, got %v", key, err)
 	}
+
+	if err := store.Create(ctx, key, obj, out, 0); err != nil {
+		t.Fatalf("Set failed: %v", err)
+	}
+	// basic tests of the output
+	if obj.ObjectMeta.Name != out.ObjectMeta.Name {
+		t.Errorf("pod name want=%s, get=%s", obj.ObjectMeta.Name, out.ObjectMeta.Name)
+	}
+	if out.ResourceVersion == "" {
+		t.Errorf("output should have non-empty resource version")
+	}
+	if out.SelfLink != "" {
+		t.Errorf("output should have empty selfLink")
+	}
+
+	validation(ctx, t, key)
 }
 
 func RunTestCreateWithTTL(ctx context.Context, t *testing.T, store storage.Interface) {
-	input := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}}
-	out := &example.Pod{}
+	input := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}}
+	key := "/somekey"
 
-	key := computePodKey(input)
+	out := &example.Pod{}
 	if err := store.Create(ctx, key, input, out, 1); err != nil {
 		t.Fatalf("Create failed: %v", err)
 	}
@@ -105,14 +85,13 @@ func RunTestCreateWithTTL(ctx context.Context, t *testing.T, store storage.Inter
 	if err != nil {
 		t.Fatalf("Watch failed: %v", err)
 	}
-	testCheckEventType(t, w, watch.Deleted)
+	TestCheckEventType(t, watch.Deleted, w)
 }
 
 func RunTestCreateWithKeyExist(ctx context.Context, t *testing.T, store storage.Interface) {
-	obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}}
-	key, _ := testPropagateStore(ctx, t, store, obj)
+	obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}}
+	key, _ := TestPropagateStore(ctx, t, store, obj)
 	out := &example.Pod{}
-
 	err := store.Create(ctx, key, obj, out, 0)
 	if err == nil || !storage.IsExist(err) {
 		t.Errorf("expecting key exists error, but get: %s", err)
@@ -121,7 +100,7 @@ func RunTestCreateWithKeyExist(ctx context.Context, t *testing.T, store storage.
 
 func RunTestGet(ctx context.Context, t *testing.T, store storage.Interface) {
 	// create an object to test
-	key, createdObj := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}})
+	key, createdObj := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}})
 	// update the object once to allow get by exact resource version to be tested
 	updateObj := createdObj.DeepCopy()
 	updateObj.Annotations = map[string]string{"test-annotation": "1"}
@@ -135,9 +114,8 @@ func RunTestGet(ctx context.Context, t *testing.T, store storage.Interface) {
 		t.Fatalf("Update failed: %v", err)
 	}
 	// create an additional object to increment the resource version for pods above the resource version of the foo object
-	secondObj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar", Namespace: "test-ns"}}
 	lastUpdatedObj := &example.Pod{}
-	if err := store.Create(ctx, computePodKey(secondObj), secondObj, lastUpdatedObj, 0); err != nil {
+	if err := store.Create(ctx, "bar", &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}}, lastUpdatedObj, 0); err != nil {
 		t.Fatalf("Set failed: %v", err)
 	}
 
@@ -146,46 +124,45 @@ func RunTestGet(ctx context.Context, t *testing.T, store storage.Interface) {
 
 	// TODO(jpbetz): Add exact test cases
 	tests := []struct {
-		name                 string
-		key                  string
-		ignoreNotFound       bool
-		expectNotFoundErr    bool
-		expectRVTooLarge     bool
-		expectedOut          *example.Pod
-		expectedAlternatives []*example.Pod
-		rv                   string
+		name              string
+		key               string
+		ignoreNotFound    bool
+		expectNotFoundErr bool
+		expectRVTooLarge  bool
+		expectedOut       []*example.Pod
+		rv                string
 	}{{
 		name:              "get existing",
 		key:               key,
 		ignoreNotFound:    false,
 		expectNotFoundErr: false,
-		expectedOut:       storedObj,
+		expectedOut:       []*example.Pod{storedObj},
 	}, {
 		// For RV=0 arbitrarily old version is allowed, including from the moment
 		// when the object didn't yet exist.
 		// As a result, we allow it by setting ignoreNotFound and allowing an empty
 		// object in expectedOut.
-		name:                 "resource version 0",
-		key:                  key,
-		ignoreNotFound:       true,
-		expectedAlternatives: []*example.Pod{{}, createdObj, storedObj},
-		rv:                   "0",
+		name:           "resource version 0",
+		key:            key,
+		ignoreNotFound: true,
+		expectedOut:    []*example.Pod{{}, createdObj, storedObj},
+		rv:             "0",
 	}, {
 		// Given that Get with set ResourceVersion is effectively always
 		// NotOlderThan semantic, both versions of object are allowed.
-		name:                 "object created resource version",
-		key:                  key,
-		expectedAlternatives: []*example.Pod{createdObj, storedObj},
-		rv:                   createdObj.ResourceVersion,
+		name:        "object created resource version",
+		key:         key,
+		expectedOut: []*example.Pod{createdObj, storedObj},
+		rv:          createdObj.ResourceVersion,
 	}, {
 		name:        "current object resource version, match=NotOlderThan",
 		key:         key,
-		expectedOut: storedObj,
+		expectedOut: []*example.Pod{storedObj},
 		rv:          fmt.Sprintf("%d", currentRV),
 	}, {
 		name:        "latest resource version",
 		key:         key,
-		expectedOut: storedObj,
+		expectedOut: []*example.Pod{storedObj},
 		rv:          fmt.Sprintf("%d", lastUpdatedCurrentRV),
 	}, {
 		name:             "too high resource version",
@@ -194,28 +171,19 @@ func RunTestGet(ctx context.Context, t *testing.T, store storage.Interface) {
 		rv:               strconv.FormatInt(math.MaxInt64, 10),
 	}, {
 		name:              "get non-existing",
-		key:               "/pods/non-existing",
+		key:               "/non-existing",
 		ignoreNotFound:    false,
 		expectNotFoundErr: true,
 	}, {
 		name:              "get non-existing, ignore not found",
-		key:               "/pods/non-existing",
+		key:               "/non-existing",
 		ignoreNotFound:    true,
 		expectNotFoundErr: false,
-		expectedOut:       &example.Pod{},
+		expectedOut:       []*example.Pod{{}},
 	}}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// For some asynchronous implementations of storage interface (in particular watchcache),
-			// certain requests may impact result of further requests. As an example, if we first
-			// ensure that watchcache is synchronized up to ResourceVersion X (using Get/List requests
-			// with NotOlderThan semantic), the further requests (even specifying earlier resource
-			// version) will also return the result synchronized to at least ResourceVersion X.
-			// By parallelizing test cases we ensure that the order in which test cases are defined
-			// doesn't automatically preclude some scenarios from happening.
-			t.Parallel()
-
 			out := &example.Pod{}
 			err := store.Get(ctx, tt.key, storage.GetOptions{IgnoreNotFound: tt.ignoreNotFound, ResourceVersion: tt.rv}, out)
 			if tt.expectNotFoundErr {
@@ -234,17 +202,24 @@ func RunTestGet(ctx context.Context, t *testing.T, store storage.Interface) {
 				t.Fatalf("Get failed: %v", err)
 			}
 
-			if tt.expectedAlternatives == nil {
-				expectNoDiff(t, fmt.Sprintf("%s: incorrect pod", tt.name), tt.expectedOut, out)
+			if len(tt.expectedOut) == 1 {
+				ExpectNoDiff(t, fmt.Sprintf("%s: incorrect pod", tt.name), tt.expectedOut[0], out)
 			} else {
-				ExpectContains(t, fmt.Sprintf("%s: incorrect pod", tt.name), toInterfaceSlice(tt.expectedAlternatives), out)
+				toInterfaceSlice := func(pods []*example.Pod) []interface{} {
+					result := make([]interface{}, 0, len(pods))
+					for i := range pods {
+						result = append(result, pods[i])
+					}
+					return result
+				}
+				ExpectContains(t, fmt.Sprintf("%s: incorrect pod", tt.name), toInterfaceSlice(tt.expectedOut), out)
 			}
 		})
 	}
 }
 
 func RunTestUnconditionalDelete(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, storedObj := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}})
+	key, storedObj := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}})
 
 	tests := []struct {
 		name              string
@@ -258,7 +233,7 @@ func RunTestUnconditionalDelete(ctx context.Context, t *testing.T, store storage
 		expectNotFoundErr: false,
 	}, {
 		name:              "non-existing key",
-		key:               "/pods/non-existing",
+		key:               "/non-existing",
 		expectedObj:       nil,
 		expectNotFoundErr: true,
 	}}
@@ -266,7 +241,7 @@ func RunTestUnconditionalDelete(ctx context.Context, t *testing.T, store storage
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out := &example.Pod{} // reset
-			err := store.Delete(ctx, tt.key, out, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			err := store.Delete(ctx, tt.key, out, nil, storage.ValidateAllObjectFunc, nil)
 			if tt.expectNotFoundErr {
 				if err == nil || !storage.IsNotFound(err) {
 					t.Errorf("expecting not found error, but get: %s", err)
@@ -282,14 +257,13 @@ func RunTestUnconditionalDelete(ctx context.Context, t *testing.T, store storage
 				t.Errorf("expecting resource version to be updated, but get: %s", out.ResourceVersion)
 			}
 			out.ResourceVersion = storedObj.ResourceVersion
-			expectNoDiff(t, "incorrect pod:", tt.expectedObj, out)
+			ExpectNoDiff(t, "incorrect pod:", tt.expectedObj, out)
 		})
 	}
 }
 
 func RunTestConditionalDelete(ctx context.Context, t *testing.T, store storage.Interface) {
-	obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns", UID: "A"}}
-	key, storedObj := testPropagateStore(ctx, t, store, obj)
+	key, storedObj := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", UID: "A"}})
 
 	tests := []struct {
 		name                string
@@ -308,7 +282,7 @@ func RunTestConditionalDelete(ctx context.Context, t *testing.T, store storage.I
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			out := &example.Pod{}
-			err := store.Delete(ctx, key, out, tt.precondition, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+			err := store.Delete(ctx, key, out, tt.precondition, storage.ValidateAllObjectFunc, nil)
 			if tt.expectInvalidObjErr {
 				if err == nil || !storage.IsInvalidObj(err) {
 					t.Errorf("expecting invalid UID error, but get: %s", err)
@@ -324,9 +298,8 @@ func RunTestConditionalDelete(ctx context.Context, t *testing.T, store storage.I
 				t.Errorf("expecting resource version to be updated, but get: %s", out.ResourceVersion)
 			}
 			out.ResourceVersion = storedObj.ResourceVersion
-			expectNoDiff(t, "incorrect pod:", storedObj, out)
-			obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns", UID: "A"}}
-			key, storedObj = testPropagateStore(ctx, t, store, obj)
+			ExpectNoDiff(t, "incorrect pod:", storedObj, out)
+			key, storedObj = TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", UID: "A"}})
 		})
 	}
 }
@@ -357,10 +330,10 @@ func RunTestConditionalDelete(ctx context.Context, t *testing.T, store storage.I
 //   [DONE] Added TestPreconditionalDeleteWithSuggestion
 
 func RunTestDeleteWithSuggestion(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns"}})
+	key, originalPod := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name"}})
 
 	out := &example.Pod{}
-	if err := store.Delete(ctx, key, out, nil, storage.ValidateAllObjectFunc, originalPod, storage.DeleteOptions{}); err != nil {
+	if err := store.Delete(ctx, key, out, nil, storage.ValidateAllObjectFunc, originalPod); err != nil {
 		t.Errorf("Unexpected failure during deletion: %v", err)
 	}
 
@@ -370,7 +343,7 @@ func RunTestDeleteWithSuggestion(ctx context.Context, t *testing.T, store storag
 }
 
 func RunTestDeleteWithSuggestionAndConflict(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns"}})
+	key, originalPod := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name"}})
 
 	// First update, so originalPod is outdated.
 	updatedPod := &example.Pod{}
@@ -384,80 +357,33 @@ func RunTestDeleteWithSuggestionAndConflict(ctx context.Context, t *testing.T, s
 	}
 
 	out := &example.Pod{}
-	if err := store.Delete(ctx, key, out, nil, storage.ValidateAllObjectFunc, originalPod, storage.DeleteOptions{}); err != nil {
+	if err := store.Delete(ctx, key, out, nil, storage.ValidateAllObjectFunc, originalPod); err != nil {
 		t.Errorf("Unexpected failure during deletion: %v", err)
 	}
 
 	if err := store.Get(ctx, key, storage.GetOptions{}, &example.Pod{}); !storage.IsNotFound(err) {
 		t.Errorf("Unexpected error on reading object: %v", err)
 	}
-	updatedPod.ObjectMeta.ResourceVersion = out.ObjectMeta.ResourceVersion
-	expectNoDiff(t, "incorrect pod:", updatedPod, out)
-}
-
-// RunTestDeleteWithConflict tests the case when another conflicting update happened before the delete completed.
-func RunTestDeleteWithConflict(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, _ := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns"}})
-
-	// First update, so originalPod is outdated.
-	updatedPod := &example.Pod{}
-	validateCount := 0
-	updateCount := 0
-	// Simulate a conflicting update in the middle of delete.
-	validateAllWithUpdate := func(_ context.Context, _ runtime.Object) error {
-		validateCount++
-		if validateCount > 1 {
-			return nil
-		}
-		if err := store.GuaranteedUpdate(ctx, key, updatedPod, false, nil,
-			storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
-				pod := obj.(*example.Pod)
-				pod.ObjectMeta.Labels = map[string]string{"foo": "bar"}
-				return pod, nil
-			}), nil); err != nil {
-			t.Errorf("Unexpected failure during updated: %v", err)
-		}
-		updateCount++
-		return nil
-	}
-
-	out := &example.Pod{}
-	if err := store.Delete(ctx, key, out, nil, validateAllWithUpdate, nil, storage.DeleteOptions{}); err != nil {
-		t.Errorf("Unexpected failure during deletion: %v", err)
-	}
-
-	if validateCount != 2 {
-		t.Errorf("Expect validateCount = %d, but got %d", 2, validateCount)
-	}
-	if updateCount != 1 {
-		t.Errorf("Expect updateCount = %d, but got %d", 1, updateCount)
-	}
-
-	if err := store.Get(ctx, key, storage.GetOptions{}, &example.Pod{}); !storage.IsNotFound(err) {
-		t.Errorf("Unexpected error on reading object: %v", err)
-	}
-	updatedPod.ObjectMeta.ResourceVersion = out.ObjectMeta.ResourceVersion
-	expectNoDiff(t, "incorrect pod:", updatedPod, out)
 }
 
 func RunTestDeleteWithSuggestionOfDeletedObject(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns"}})
+	key, originalPod := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name"}})
 
 	// First delete, so originalPod is outdated.
 	deletedPod := &example.Pod{}
-	if err := store.Delete(ctx, key, deletedPod, nil, storage.ValidateAllObjectFunc, originalPod, storage.DeleteOptions{}); err != nil {
+	if err := store.Delete(ctx, key, deletedPod, nil, storage.ValidateAllObjectFunc, originalPod); err != nil {
 		t.Errorf("Unexpected failure during deletion: %v", err)
 	}
 
 	// Now try deleting with stale object.
 	out := &example.Pod{}
-	if err := store.Delete(ctx, key, out, nil, storage.ValidateAllObjectFunc, originalPod, storage.DeleteOptions{}); !storage.IsNotFound(err) {
+	if err := store.Delete(ctx, key, out, nil, storage.ValidateAllObjectFunc, originalPod); !storage.IsNotFound(err) {
 		t.Errorf("Unexpected error during deletion: %v, expected not-found", err)
 	}
 }
 
 func RunTestValidateDeletionWithSuggestion(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns"}})
+	key, originalPod := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name"}})
 
 	// Check that validaing fresh object fails is called once and fails.
 	validationCalls := 0
@@ -467,8 +393,7 @@ func RunTestValidateDeletionWithSuggestion(ctx context.Context, t *testing.T, st
 		return validationError
 	}
 	out := &example.Pod{}
-	// nolint:errorlint // not changing the level of assertion
-	if err := store.Delete(ctx, key, out, nil, validateNothing, originalPod, storage.DeleteOptions{}); err != validationError {
+	if err := store.Delete(ctx, key, out, nil, validateNothing, originalPod); err != validationError {
 		t.Errorf("Unexpected failure during deletion: %v", err)
 	}
 	if validationCalls != 1 {
@@ -496,14 +421,12 @@ func RunTestValidateDeletionWithSuggestion(ctx context.Context, t *testing.T, st
 		return nil
 	}
 
-	if err := store.Delete(ctx, key, out, nil, validateFresh, originalPod, storage.DeleteOptions{}); err != nil {
+	if err := store.Delete(ctx, key, out, nil, validateFresh, originalPod); err != nil {
 		t.Errorf("Unexpected failure during deletion: %v", err)
 	}
 
-	// Implementations of the storage interface are allowed to ignore the suggestion,
-	// in which case just one validation call is possible.
-	if calls > 2 {
-		t.Errorf("validate function should have been called at most twice, called %d", calls)
+	if calls != 2 {
+		t.Errorf("validate function should have been called twice, called %d", calls)
 	}
 
 	if err := store.Get(ctx, key, storage.GetOptions{}, &example.Pod{}); !storage.IsNotFound(err) {
@@ -511,67 +434,8 @@ func RunTestValidateDeletionWithSuggestion(ctx context.Context, t *testing.T, st
 	}
 }
 
-// RunTestValidateDeletionWithOnlySuggestionValid tests the case of delete with validateDeletion function,
-// when the suggested cachedExistingObject passes the validate function while the current version does not pass the validate function.
-func RunTestValidateDeletionWithOnlySuggestionValid(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns", Labels: map[string]string{"foo": "bar"}}})
-
-	// Check that validaing fresh object fails is called once and fails.
-	validationCalls := 0
-	validationError := fmt.Errorf("validation error")
-	validateNothing := func(_ context.Context, _ runtime.Object) error {
-		validationCalls++
-		return validationError
-	}
-	out := &example.Pod{}
-	// nolint:errorlint // not changing the level of assertion
-	if err := store.Delete(ctx, key, out, nil, validateNothing, originalPod, storage.DeleteOptions{}); err != validationError {
-		t.Errorf("Unexpected failure during deletion: %v", err)
-	}
-	if validationCalls != 1 {
-		t.Errorf("validate function should have been called once, called %d", validationCalls)
-	}
-
-	// First update, so originalPod is outdated.
-	updatedPod := &example.Pod{}
-	if err := store.GuaranteedUpdate(ctx, key, updatedPod, false, nil,
-		storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
-			pod := obj.(*example.Pod)
-			pod.ObjectMeta.Labels = map[string]string{"foo": "barbar"}
-			return pod, nil
-		}), nil); err != nil {
-		t.Errorf("Unexpected failure during updated: %v", err)
-	}
-
-	calls := 0
-	validateFresh := func(_ context.Context, obj runtime.Object) error {
-		calls++
-		pod := obj.(*example.Pod)
-		if pod.ObjectMeta.Labels == nil || pod.ObjectMeta.Labels["foo"] != "bar" {
-			return fmt.Errorf("stale object")
-		}
-		return nil
-	}
-
-	err := store.Delete(ctx, key, out, nil, validateFresh, originalPod, storage.DeleteOptions{})
-	if err == nil || err.Error() != "stale object" {
-		t.Errorf("expecting stale object error, but get: %s", err)
-	}
-
-	// Implementations of the storage interface are allowed to ignore the suggestion,
-	// in which case just one validation call is possible.
-	if calls > 2 {
-		t.Errorf("validate function should have been called at most twice, called %d", calls)
-	}
-
-	if err = store.Get(ctx, key, storage.GetOptions{}, out); err != nil {
-		t.Errorf("Unexpected error on reading object: %v", err)
-	}
-	expectNoDiff(t, "incorrect pod:", updatedPod, out)
-}
-
 func RunTestPreconditionalDeleteWithSuggestion(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns"}})
+	key, originalPod := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name"}})
 
 	// First update, so originalPod is outdated.
 	updatedPod := &example.Pod{}
@@ -587,7 +451,7 @@ func RunTestPreconditionalDeleteWithSuggestion(ctx context.Context, t *testing.T
 	prec := storage.NewUIDPreconditions("myUID")
 
 	out := &example.Pod{}
-	if err := store.Delete(ctx, key, out, prec, storage.ValidateAllObjectFunc, originalPod, storage.DeleteOptions{}); err != nil {
+	if err := store.Delete(ctx, key, out, prec, storage.ValidateAllObjectFunc, originalPod); err != nil {
 		t.Errorf("Unexpected failure during deletion: %v", err)
 	}
 
@@ -596,66 +460,33 @@ func RunTestPreconditionalDeleteWithSuggestion(ctx context.Context, t *testing.T
 	}
 }
 
-// RunTestPreconditionalDeleteWithOnlySuggestionPass tests the case of delete with preconditions,
-// when the suggested cachedExistingObject passes the preconditions while the current version does not pass the preconditions.
-func RunTestPreconditionalDeleteWithOnlySuggestionPass(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "name", Namespace: "test-ns", UID: "myUID"}})
+func RunTestList(ctx context.Context, t *testing.T, store storage.Interface) {
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RemainingItemCount, true)()
 
-	// First update, so originalPod is outdated.
-	updatedPod := &example.Pod{}
-	if err := store.GuaranteedUpdate(ctx, key, updatedPod, false, nil,
-		storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
-			pod := obj.(*example.Pod)
-			pod.ObjectMeta.UID = "otherUID"
-			return pod, nil
-		}), nil); err != nil {
-		t.Errorf("Unexpected failure during updated: %v", err)
-	}
-
-	prec := storage.NewUIDPreconditions("myUID")
-	// Although originalPod passes the precondition, its delete would fail due to conflict.
-	// The 2nd try with updatedPod would fail the precondition.
-	out := &example.Pod{}
-	err := store.Delete(ctx, key, out, prec, storage.ValidateAllObjectFunc, originalPod, storage.DeleteOptions{})
-	if err == nil || !storage.IsInvalidObj(err) {
-		t.Errorf("expecting invalid UID error, but get: %s", err)
-	}
-
-	if err = store.Get(ctx, key, storage.GetOptions{}, out); err != nil {
-		t.Errorf("Unexpected error on reading object: %v", err)
-	}
-	expectNoDiff(t, "incorrect pod:", updatedPod, out)
-}
-
-func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, compact Compaction, watchCacheEnabled bool, recorder *KubernetesRecorder) {
-	initialRV, createdPods, updatedPod, err := seedMultiLevelData(ctx, store)
+	initialRV, preset, err := seedMultiLevelData(ctx, store)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	list := &example.PodList{}
 	storageOpts := storage.ListOptions{
-		// Ensure we're listing from "now".
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       storage.Everything,
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/second", storageOpts, list); err != nil {
+	if err := store.GetList(ctx, "/two-level", storageOpts, list); err != nil {
 		t.Errorf("Unexpected error: %v", err)
 	}
-	continueRV := mustParseResourceVersion(t, list.ResourceVersion)
-	secondContinuation, err := storage.EncodeContinue("/pods/second/foo", "/pods/second/", int64(continueRV))
+	continueRV, _ := strconv.Atoi(list.ResourceVersion)
+	secondContinuation, err := storage.EncodeContinue("/two-level/2", "/two-level/", int64(continueRV))
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	getAttrs := func(obj runtime.Object) (labels.Set, fields.Set, error) {
 		pod := obj.(*example.Pod)
-		return nil, fields.Set{"metadata.name": pod.Name, "spec.nodeName": pod.Spec.NodeName}, nil
+		return nil, fields.Set{"metadata.name": pod.Name}, nil
 	}
-	// Compact and increase RV to test consistent List.
-	compact(ctx, t, createdPods[0].ResourceVersion)
-	currentRV := fmt.Sprintf("%d", continueRV+1)
 
 	tests := []struct {
 		name                       string
@@ -663,30 +494,24 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 		rvMatch                    metav1.ResourceVersionMatch
 		prefix                     string
 		pred                       storage.SelectionPredicate
-		ignoreForWatchCache        bool
-		expectedOut                []example.Pod
-		expectedAlternatives       [][]example.Pod
+		expectedOut                []*example.Pod
 		expectContinue             bool
-		expectContinueExact        string
 		expectedRemainingItemCount *int64
 		expectError                bool
 		expectRVTooLarge           bool
-		expectRVTooOld             bool
-		expectContinueTooOld       bool
 		expectRV                   string
 		expectRVFunc               func(string) error
-		expectCacherRequestsToEtcd func() []RecordedList
 	}{
 		{
 			name:        "rejects invalid resource version",
-			prefix:      "/pods/",
+			prefix:      "/",
 			pred:        storage.Everything,
 			rv:          "abc",
 			expectError: true,
 		},
 		{
 			name:   "rejects resource version and continue token",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
 				Label:    labels.Everything(),
 				Field:    fields.Everything(),
@@ -698,140 +523,59 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 		},
 		{
 			name:             "rejects resource version set too high",
-			prefix:           "/pods/",
-			pred:             storage.Everything,
+			prefix:           "/",
 			rv:               strconv.FormatInt(math.MaxInt64, 10),
 			expectRVTooLarge: true,
 		},
 		{
 			name:        "test List on existing key",
-			prefix:      "/pods/first/",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key: "/registry/pods/first/",
-					},
-				}
-			},
+			expectedOut: []*example.Pod{preset[0]},
 		},
 		{
-			name:                 "test List on existing key with resource version set to 0",
-			prefix:               "/pods/first/",
-			pred:                 storage.Everything,
-			expectedAlternatives: [][]example.Pod{{}, {*updatedPod}},
-			rv:                   "0",
+			name:        "test List on existing key with resource version set to 0",
+			prefix:      "/one-level/",
+			pred:        storage.Everything,
+			expectedOut: []*example.Pod{preset[0]},
+			rv:          "0",
 		},
 		{
-			name:        "test List on existing key with resource version set before update, match=Exact",
-			prefix:      "/pods/first/",
+			name:        "test List on existing key with resource version set before first write, match=Exact",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0]},
-			rv:          createdPods[0].ResourceVersion,
+			expectedOut: []*example.Pod{},
+			rv:          initialRV,
 			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[0].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/first/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[0].ResourceVersion)},
-					},
-				}
-			},
+			expectRV:    initialRV,
 		},
 		{
-			name:        "test List on existing key with resource version set before creation, match=Exact",
-			prefix:      "/pods/second/",
+			name:        "test List on existing key with resource version set to 0, match=NotOlderThan",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{},
-			rv:          createdPods[0].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[0].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[0].ResourceVersion)},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List on existing key with resource version set after creation, match=Exact",
-			prefix:      "/pods/second/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[1]},
-			rv:          createdPods[1].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[1].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[1].ResourceVersion)},
-					},
-				}
-			},
-		},
-		{
-			name:           "test List on existing key with resource version set before first write, match=Exact",
-			prefix:         "/pods/first/",
-			pred:           storage.Everything,
-			rv:             initialRV,
-			rvMatch:        metav1.ResourceVersionMatchExact,
-			expectRVTooOld: true,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/first/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, initialRV)},
-					},
-				}
-			},
-		},
-		{
-			name:                 "test List on existing key with resource version set to 0, match=NotOlderThan",
-			prefix:               "/pods/first/",
-			pred:                 storage.Everything,
-			expectedAlternatives: [][]example.Pod{{}, {*updatedPod}},
-			rv:                   "0",
-			rvMatch:              metav1.ResourceVersionMatchNotOlderThan,
+			expectedOut: []*example.Pod{preset[0]},
+			rv:          "0",
+			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
 		},
 		{
 			name:        "test List on existing key with resource version set to 0, match=Invalid",
-			prefix:      "/pods/first/",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
 			rv:          "0",
 			rvMatch:     "Invalid",
 			expectError: true,
 		},
 		{
-			name:                 "test List on existing key with resource version set before first write, match=NotOlderThan",
-			prefix:               "/pods/first/",
-			pred:                 storage.Everything,
-			expectedAlternatives: [][]example.Pod{{}, {*updatedPod}},
-			rv:                   initialRV,
-			rvMatch:              metav1.ResourceVersionMatchNotOlderThan,
+			name:        "test List on existing key with resource version set before first write, match=NotOlderThan",
+			prefix:      "/one-level/",
+			pred:        storage.Everything,
+			expectedOut: []*example.Pod{preset[0]},
+			rv:          initialRV,
+			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
 		},
 		{
 			name:        "test List on existing key with resource version set before first write, match=Invalid",
-			prefix:      "/pods/first/",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
 			rv:          initialRV,
 			rvMatch:     "Invalid",
@@ -839,292 +583,141 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 		},
 		{
 			name:        "test List on existing key with resource version set to current resource version",
-			prefix:      "/pods/first/",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod},
+			expectedOut: []*example.Pod{preset[0]},
 			rv:          list.ResourceVersion,
 		},
 		{
 			name:        "test List on existing key with resource version set to current resource version, match=Exact",
-			prefix:      "/pods/first/",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod},
+			expectedOut: []*example.Pod{preset[0]},
 			rv:          list.ResourceVersion,
 			rvMatch:     metav1.ResourceVersionMatchExact,
 			expectRV:    list.ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/first/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV)},
-					},
-				}
-			},
 		},
 		{
 			name:        "test List on existing key with resource version set to current resource version, match=NotOlderThan",
-			prefix:      "/pods/first/",
+			prefix:      "/one-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod},
+			expectedOut: []*example.Pod{preset[0]},
 			rv:          list.ResourceVersion,
 			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
 		},
 		{
 			name:        "test List on non-existing key",
-			prefix:      "/pods/non-existing/",
+			prefix:      "/non-existing/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key: "/registry/pods/non-existing/",
-					},
-				}
-			},
+			expectedOut: nil,
 		},
 		{
 			name:   "test List with pod name matching",
-			prefix: "/pods/first/",
+			prefix: "/one-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
-				Field: fields.ParseSelectorOrDie("metadata.name!=bar"),
+				Field: fields.ParseSelectorOrDie("metadata.name!=foo"),
 			},
-			expectedOut: []example.Pod{},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key: "/registry/pods/first/",
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with pod name matching with resource version set to current resource version, match=NotOlderThan",
-			prefix: "/pods/first/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.ParseSelectorOrDie("metadata.name!=bar"),
-			},
-			expectedOut: []example.Pod{},
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
+			expectedOut: nil,
 		},
 		{
 			name:   "test List with limit",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
 				Field: fields.Everything(),
 				Limit: 1,
 			},
-			expectedOut:                []example.Pod{*createdPods[1]},
-			expectRV:                   currentRV,
+			expectedOut:                []*example.Pod{preset[1]},
 			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Name+"\x00", int64(mustAtoi(currentRV))),
-			expectedRemainingItemCount: ptr.To[int64](1),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: 0, Limit: 1},
-					},
-				}
-			},
+			expectedRemainingItemCount: utilpointer.Int64Ptr(1),
 		},
 		{
 			name:   "test List with limit at current resource version",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
 				Field: fields.Everything(),
 				Limit: 1,
 			},
-			expectedOut:                []example.Pod{*createdPods[1]},
+			expectedOut:                []*example.Pod{preset[1]},
 			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Name+"\x00", int64(mustAtoi(list.ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](1),
+			expectedRemainingItemCount: utilpointer.Int64Ptr(1),
 			rv:                         list.ResourceVersion,
 			expectRV:                   list.ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 1},
-					},
-				}
-			},
 		},
 		{
 			name:   "test List with limit at current resource version and match=Exact",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
 				Field: fields.Everything(),
 				Limit: 1,
 			},
-			expectedOut:                []example.Pod{*createdPods[1]},
+			expectedOut:                []*example.Pod{preset[1]},
 			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Name+"\x00", int64(mustAtoi(list.ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](1),
+			expectedRemainingItemCount: utilpointer.Int64Ptr(1),
 			rv:                         list.ResourceVersion,
 			rvMatch:                    metav1.ResourceVersionMatchExact,
 			expectRV:                   list.ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 1},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit at current resource version and match=NotOlderThan",
-			prefix: "/pods/second/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 1,
-			},
-			expectedOut:                []example.Pod{*createdPods[1]},
-			expectContinue:             true,
-			expectedRemainingItemCount: ptr.To[int64](1),
-			rv:                         list.ResourceVersion,
-			rvMatch:                    metav1.ResourceVersionMatchNotOlderThan,
-			expectRVFunc:               resourceVersionNotOlderThan(list.ResourceVersion),
 		},
 		{
 			name:   "test List with limit at resource version 0",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
 				Field: fields.Everything(),
 				Limit: 1,
 			},
-			// TODO(#108003): As of now, watchcache is deliberately ignoring
-			// limit if RV=0 is specified, returning whole list of objects.
-			// While this should eventually get fixed, for now we're explicitly
-			// ignoring this testcase for watchcache.
-			ignoreForWatchCache:        true,
-			expectedOut:                []example.Pod{*createdPods[1]},
+			expectedOut:                []*example.Pod{preset[1]},
 			expectContinue:             true,
-			expectedRemainingItemCount: ptr.To[int64](1),
+			expectedRemainingItemCount: utilpointer.Int64Ptr(1),
 			rv:                         "0",
-			expectRVFunc:               resourceVersionNotOlderThan(list.ResourceVersion),
+			expectRVFunc:               ResourceVersionNotOlderThan(list.ResourceVersion),
 		},
 		{
 			name:   "test List with limit at resource version 0 match=NotOlderThan",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
 				Field: fields.Everything(),
 				Limit: 1,
 			},
-			// TODO(#108003): As of now, watchcache is deliberately ignoring
-			// limit if RV=0 is specified, returning whole list of objects.
-			// While this should eventually get fixed, for now we're explicitly
-			// ignoring this testcase for watchcache.
-			ignoreForWatchCache:        true,
-			expectedOut:                []example.Pod{*createdPods[1]},
+			expectedOut:                []*example.Pod{preset[1]},
 			expectContinue:             true,
-			expectedRemainingItemCount: ptr.To[int64](1),
+			expectedRemainingItemCount: utilpointer.Int64Ptr(1),
 			rv:                         "0",
 			rvMatch:                    metav1.ResourceVersionMatchNotOlderThan,
-			expectRVFunc:               resourceVersionNotOlderThan(list.ResourceVersion),
+			expectRVFunc:               ResourceVersionNotOlderThan(list.ResourceVersion),
 		},
 		{
-			name:   "test List with limit at resource version before created and match=Exact",
-			prefix: "/pods/second/",
+			name:   "test List with limit at resource version before first write and match=Exact",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label: labels.Everything(),
 				Field: fields.Everything(),
 				Limit: 1,
 			},
-			expectedOut:    []example.Pod{},
+			expectedOut:    []*example.Pod{},
 			expectContinue: false,
-			rv:             createdPods[0].ResourceVersion,
+			rv:             initialRV,
 			rvMatch:        metav1.ResourceVersionMatchExact,
-			expectRV:       createdPods[0].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[0].ResourceVersion), Limit: 1},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit at resource version after created and match=Exact",
-			prefix: "/pods/second/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 1,
-			},
-			expectedOut:    []example.Pod{*createdPods[1]},
-			expectContinue: false,
-			rv:             createdPods[1].ResourceVersion,
-			rvMatch:        metav1.ResourceVersionMatchExact,
-			expectRV:       createdPods[1].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[1].ResourceVersion), Limit: 1},
-					},
-				}
-			},
+			expectRV:       initialRV,
 		},
 		{
 			name:   "test List with pregenerated continue token",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label:    labels.Everything(),
 				Field:    fields.Everything(),
 				Limit:    1,
 				Continue: secondContinuation,
 			},
-			expectedOut: []example.Pod{*createdPods[2]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 1, Continue: "/registry/pods/second/foo"},
-					},
-				}
-			},
+			expectedOut: []*example.Pod{preset[2]},
 		},
 		{
 			name:   "ignores resource version 0 for List with pregenerated continue token",
-			prefix: "/pods/second/",
+			prefix: "/two-level/",
 			pred: storage.SelectionPredicate{
 				Label:    labels.Everything(),
 				Field:    fields.Everything(),
@@ -1132,1150 +725,126 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 				Continue: secondContinuation,
 			},
 			rv:          "0",
-			expectedOut: []example.Pod{*createdPods[2]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/second/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 1, Continue: "/registry/pods/second/foo"},
-					},
-				}
-			},
+			expectedOut: []*example.Pod{preset[2]},
 		},
 		{
 			name:        "test List with multiple levels of directories and expect flattened result",
-			prefix:      "/pods/second/",
+			prefix:      "/two-level/",
 			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[1], *createdPods[2]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key: "/registry/pods/second/",
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with multiple levels of directories and expect flattened result with current resource version and match=NotOlderThan",
-			prefix:      "/pods/second/",
-			pred:        storage.Everything,
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{*createdPods[1], *createdPods[2]},
+			expectedOut: []*example.Pod{preset[1], preset[2]},
 		},
 		{
 			name:   "test List with filter returning only one item, ensure only a single page returned",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
+				Field: fields.OneTermEqualSelector("metadata.name", "fourth"),
 				Label: labels.Everything(),
 				Limit: 1,
 			},
-			expectedOut:    []example.Pod{*createdPods[3]},
-			expectContinue: true,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Limit: 1},
-					},
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1, Limit: 2, Continue: "/registry/pods/first/bar\x00"},
-					},
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1, Limit: 4, Continue: "/registry/pods/second/foo\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with filter returning only one item, ensure only a single page returned with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
-				Label: labels.Everything(),
-				Limit: 1,
-			},
-			rv:             list.ResourceVersion,
-			rvMatch:        metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut:    []example.Pod{*createdPods[3]},
-			expectRVFunc:   resourceVersionNotOlderThan(list.ResourceVersion),
+			expectedOut:    []*example.Pod{preset[3]},
 			expectContinue: true,
 		},
 		{
 			name:   "test List with filter returning only one item, covers the entire list",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
+				Field: fields.OneTermEqualSelector("metadata.name", "fourth"),
 				Label: labels.Everything(),
 				Limit: 2,
 			},
-			expectedOut:    []example.Pod{*createdPods[3]},
-			expectContinue: false,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 0, Limit: 2},
-					},
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1, Limit: 4, Continue: "/registry/pods/second/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with filter returning only one item, covers the entire list with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
-				Label: labels.Everything(),
-				Limit: 2,
-			},
-			rv:             list.ResourceVersion,
-			rvMatch:        metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut:    []example.Pod{*createdPods[3]},
-			expectRVFunc:   resourceVersionNotOlderThan(list.ResourceVersion),
+			expectedOut:    []*example.Pod{preset[3]},
 			expectContinue: false,
 		},
 		{
 			name:   "test List with filter returning only one item, covers the entire list, with resource version 0",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
+				Field: fields.OneTermEqualSelector("metadata.name", "fourth"),
 				Label: labels.Everything(),
 				Limit: 2,
 			},
-			rv:                   "0",
-			expectedAlternatives: [][]example.Pod{{}, {*createdPods[3]}},
-			expectContinue:       false,
+			rv:             "0",
+			expectedOut:    []*example.Pod{preset[3]},
+			expectContinue: false,
 		},
 		{
 			name:   "test List with filter returning two items, more pages possible",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "bar"),
+				Field: fields.OneTermEqualSelector("metadata.name", "foo"),
 				Label: labels.Everything(),
 				Limit: 2,
 			},
 			expectContinue: true,
-			expectedOut:    []example.Pod{*updatedPod, *createdPods[1]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 0, Limit: 2},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with filter returning two items, more pages possible with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "bar"),
-				Label: labels.Everything(),
-				Limit: 2,
-			},
-			rv:             list.ResourceVersion,
-			rvMatch:        metav1.ResourceVersionMatchNotOlderThan,
-			expectContinue: true,
-			expectedOut:    []example.Pod{*updatedPod, *createdPods[1]},
+			expectedOut:    []*example.Pod{preset[0], preset[1]},
 		},
 		{
 			name:   "filter returns two items split across multiple pages",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "foo"),
+				Field: fields.OneTermEqualSelector("metadata.name", "bar"),
 				Label: labels.Everything(),
 				Limit: 2,
 			},
-			expectedOut: []example.Pod{*createdPods[2], *createdPods[4]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 0, Limit: 2},
-					},
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1, Limit: 4, Continue: "/registry/pods/second/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "filter returns two items split across multiple pages with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "foo"),
-				Label: labels.Everything(),
-				Limit: 2,
-			},
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{*createdPods[2], *createdPods[4]},
+			expectedOut: []*example.Pod{preset[2], preset[4]},
 		},
 		{
 			name:   "filter returns one item for last page, ends on last item, not full",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field:    fields.OneTermEqualSelector("metadata.name", "foo"),
+				Field:    fields.OneTermEqualSelector("metadata.name", "bar"),
 				Label:    labels.Everything(),
 				Limit:    2,
-				Continue: encodeContinueOrDie("third/barfoo", int64(continueRV)),
+				Continue: EncodeContinueOrDie("z-level/3", int64(continueRV)),
 			},
-			expectedOut: []example.Pod{*createdPods[4]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 2, Continue: "/registry/pods/third/barfoo"},
-					},
-				}
-			},
+			expectedOut: []*example.Pod{preset[4]},
 		},
 		{
 			name:   "filter returns one item for last page, starts on last item, full",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field:    fields.OneTermEqualSelector("metadata.name", "foo"),
+				Field:    fields.OneTermEqualSelector("metadata.name", "bar"),
 				Label:    labels.Everything(),
 				Limit:    1,
-				Continue: encodeContinueOrDie("third/barfoo", int64(continueRV)),
+				Continue: EncodeContinueOrDie("z-level/3/test-2", int64(continueRV)),
 			},
-			expectedOut: []example.Pod{*createdPods[4]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 1, Continue: "/registry/pods/third/barfoo"},
-					},
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 2, Continue: "/registry/pods/third/barfoo\x00"},
-					},
-				}
-			},
+			expectedOut: []*example.Pod{preset[4]},
 		},
 		{
 			name:   "filter returns one item for last page, starts on last item, partial page",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field:    fields.OneTermEqualSelector("metadata.name", "foo"),
+				Field:    fields.OneTermEqualSelector("metadata.name", "bar"),
 				Label:    labels.Everything(),
 				Limit:    2,
-				Continue: encodeContinueOrDie("third/barfoo", int64(continueRV)),
+				Continue: EncodeContinueOrDie("z-level/3/test-2", int64(continueRV)),
 			},
-			expectedOut: []example.Pod{*createdPods[4]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 2, Continue: "/registry/pods/third/barfoo"},
-					},
-				}
-			},
+			expectedOut: []*example.Pod{preset[4]},
 		},
 		{
 			name:   "filter returns two items, page size equal to total list size",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "foo"),
+				Field: fields.OneTermEqualSelector("metadata.name", "bar"),
 				Label: labels.Everything(),
 				Limit: 5,
 			},
-			expectedOut: []example.Pod{*createdPods[2], *createdPods[4]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 0, Limit: 5},
-					},
-				}
-			},
-		},
-		{
-			name:   "filter returns two items, page size equal to total list size with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "foo"),
-				Label: labels.Everything(),
-				Limit: 5,
-			},
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{*createdPods[2], *createdPods[4]},
+			expectedOut: []*example.Pod{preset[2], preset[4]},
 		},
 		{
 			name:   "filter returns one item, page size equal to total list size",
-			prefix: "/pods/",
+			prefix: "/",
 			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
+				Field: fields.OneTermEqualSelector("metadata.name", "fourth"),
 				Label: labels.Everything(),
 				Limit: 5,
 			},
-			expectedOut: []example.Pod{*createdPods[3]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 0, Limit: 5},
-					},
-				}
-			},
-		},
-		{
-			name:   "filter returns one item, page size equal to total list size with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "barfoo"),
-				Label: labels.Everything(),
-				Limit: 5,
-			},
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{*createdPods[3]},
-		},
-		{
-			name:        "list all items",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod, *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key: "/registry/pods/",
-					},
-				}
-			},
-		},
-		{
-			name:        "list all items with current resource version and match=NotOlderThan",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{*updatedPod, *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-		},
-		{
-			name:   "verify list returns updated version of object; filter returns one item, page size equal to total list size with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("spec.nodeName", "fakeNode"),
-				Label: labels.Everything(),
-				Limit: 5,
-			},
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{*updatedPod},
-		},
-		{
-			name:   "verify list does not return deleted object; filter for deleted object, page size equal to total list size with current resource version and match=NotOlderThan",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Field: fields.OneTermEqualSelector("metadata.name", "baz"),
-				Label: labels.Everything(),
-				Limit: 5,
-			},
-			rv:          list.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
-			expectedOut: []example.Pod{},
-		},
-		{
-			name:        "test consistent List",
-			prefix:      "/pods/empty",
-			pred:        storage.Everything,
-			rv:          "",
-			expectRV:    currentRV,
-			expectedOut: []example.Pod{},
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key: "/registry/pods/empty/",
-					},
-				}
-			},
-		},
-		{
-			name:         "test non-consistent List",
-			prefix:       "/pods/empty",
-			pred:         storage.Everything,
-			rv:           "0",
-			expectRVFunc: resourceVersionNotOlderThan(initialRV),
-			expectedOut:  []example.Pod{},
-		},
-		// match=Exact
-		{
-			name:           "test List with resource version set before first write, match=Exact",
-			prefix:         "/pods/",
-			pred:           storage.Everything,
-			rv:             initialRV,
-			rvMatch:        metav1.ResourceVersionMatchExact,
-			expectRVTooOld: true,
-		},
-		{
-			name:        "test List with resource version of first write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0]},
-			rv:          createdPods[0].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[0].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 2},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of second write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0], *createdPods[1]},
-			rv:          createdPods[1].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[1].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 3},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of third write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0], *createdPods[1], *createdPods[2]},
-			rv:          createdPods[2].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[2].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 4},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of fourth write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0], *createdPods[1], *createdPods[2], *createdPods[3]},
-			rv:          createdPods[3].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[3].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 5},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of fifth write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0], *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-			rv:          createdPods[4].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[4].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 6},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of six write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*createdPods[0], *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4], *createdPods[5]},
-			rv:          createdPods[5].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    createdPods[5].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 7},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of seventh write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod, *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4], *createdPods[5]},
-			rv:          updatedPod.ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    updatedPod.ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: 8},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version of eight write, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod, *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-			rv:          fmt.Sprint(continueRV),
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    fmt.Sprint(continueRV),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV)},
-					},
-				}
-			},
-		},
-		{
-			name:        "test List with resource version after writes, match=Exact",
-			prefix:      "/pods/",
-			pred:        storage.Everything,
-			expectedOut: []example.Pod{*updatedPod, *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-			rv:          fmt.Sprint(continueRV + 1),
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    fmt.Sprint(continueRV + 1),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) && utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1},
-					},
-				}
-			},
-		},
-		{
-			name:             "test List with future resource version, match=Exact",
-			prefix:           "/pods/",
-			pred:             storage.Everything,
-			rv:               fmt.Sprint(continueRV + 2),
-			rvMatch:          metav1.ResourceVersionMatchExact,
-			expectRVTooLarge: true,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 2},
-					},
-				}
-			},
-		},
-		// limit, match=Exact
-		{
-			name:   "test List with limit, resource version of second write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 1,
-			},
-			expectedOut:                []example.Pod{*createdPods[0]},
-			rv:                         createdPods[1].ResourceVersion,
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", int64(mustAtoi(createdPods[1].ResourceVersion))),
-			rvMatch:                    metav1.ResourceVersionMatchExact,
-			expectRV:                   createdPods[1].ResourceVersion,
-			expectedRemainingItemCount: ptr.To[int64](1),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[1].ResourceVersion), Limit: 1},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version of third write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 2,
-			},
-			rv:                         createdPods[2].ResourceVersion,
-			rvMatch:                    metav1.ResourceVersionMatchExact,
-			expectedOut:                []example.Pod{*createdPods[0], *createdPods[1]},
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Namespace+"/"+createdPods[1].Name+"\x00", int64(mustAtoi(createdPods[2].ResourceVersion))),
-			expectRV:                   createdPods[2].ResourceVersion,
-			expectedRemainingItemCount: ptr.To[int64](1),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[2].ResourceVersion), Limit: 2},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version of fourth write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 4,
-			},
-			rv:          createdPods[3].ResourceVersion,
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectedOut: []example.Pod{*createdPods[0], *createdPods[1], *createdPods[2], *createdPods[3]},
-			expectRV:    createdPods[3].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[3].ResourceVersion), Limit: 4},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version of fifth write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 1,
-			},
-			rv:                         createdPods[4].ResourceVersion,
-			rvMatch:                    metav1.ResourceVersionMatchExact,
-			expectedOut:                []example.Pod{*createdPods[0]},
-			expectRV:                   createdPods[4].ResourceVersion,
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", int64(mustAtoi(createdPods[4].ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](4),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[4].ResourceVersion), Limit: 1},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version of six write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 2,
-			},
-			rv:                         createdPods[5].ResourceVersion,
-			rvMatch:                    metav1.ResourceVersionMatchExact,
-			expectedOut:                []example.Pod{*createdPods[0], *createdPods[1]},
-			expectRV:                   createdPods[5].ResourceVersion,
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Namespace+"/"+createdPods[1].Name+"\x00", int64(mustAtoi(createdPods[5].ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](4),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[5].ResourceVersion), Limit: 2},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version of seventh write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 4,
-			},
-			rv:                         updatedPod.ResourceVersion,
-			rvMatch:                    metav1.ResourceVersionMatchExact,
-			expectedOut:                []example.Pod{*updatedPod, *createdPods[1], *createdPods[5], *createdPods[2]},
-			expectRV:                   updatedPod.ResourceVersion,
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[2].Namespace+"/"+createdPods[2].Name+"\x00", int64(mustAtoi(updatedPod.ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](2),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, updatedPod.ResourceVersion), Limit: 4},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version of eight write, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 8,
-			},
-			expectedOut: []example.Pod{*updatedPod, *createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-			rv:          fmt.Sprint(continueRV),
-			rvMatch:     metav1.ResourceVersionMatchExact,
-			expectRV:    fmt.Sprint(continueRV),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV), Limit: 8},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with limit, resource version after writes, match=Exact",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-				Limit: 1,
-			},
-			rv:                         fmt.Sprint(continueRV + 1),
-			rvMatch:                    metav1.ResourceVersionMatchExact,
-			expectedOut:                []example.Pod{*updatedPod},
-			expectRV:                   fmt.Sprint(continueRV + 1),
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(updatedPod.Namespace+"/"+updatedPod.Name+"\x00", int64(continueRV+1)),
-			expectedRemainingItemCount: ptr.To[int64](4),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) && utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1, Limit: 1},
-					},
-				}
-			},
-		},
-		// Continue
-		{
-			name:   "test List with continue, resource version before first write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    1,
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", mustParseResourceVersion(t, initialRV)),
-			},
-			expectContinueTooOld: true,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, initialRV), Limit: 4},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version of first write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    1,
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", int64(mustAtoi(createdPods[0].ResourceVersion))),
-			},
-			expectedOut: []example.Pod{},
-			expectRV:    createdPods[0].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[0].ResourceVersion), Limit: 1, Continue: "/registry/pods/first/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version of second write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    1,
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", int64(mustAtoi(createdPods[1].ResourceVersion))),
-			},
-			expectedOut: []example.Pod{*createdPods[1]},
-			expectRV:    createdPods[1].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[1].ResourceVersion), Limit: 1, Continue: "/registry/pods/first/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version of third write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    2,
-				Continue: encodeContinueOrDie(createdPods[1].Namespace+"/"+createdPods[1].Name+"\x00", int64(mustAtoi(createdPods[2].ResourceVersion))),
-			},
-			expectedOut: []example.Pod{*createdPods[2]},
-			expectRV:    createdPods[2].ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[2].ResourceVersion), Limit: 2, Continue: "/registry/pods/second/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version of fifth write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    1,
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", int64(mustAtoi(createdPods[4].ResourceVersion))),
-			},
-			expectedOut:                []example.Pod{*createdPods[1]},
-			expectRV:                   createdPods[4].ResourceVersion,
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Namespace+"/"+createdPods[1].Name+"\x00", int64(mustAtoi(createdPods[4].ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](3),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[4].ResourceVersion), Limit: 1, Continue: "/registry/pods/first/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version of six write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    2,
-				Continue: encodeContinueOrDie(createdPods[1].Namespace+"/"+createdPods[1].Name+"\x00", int64(mustAtoi(createdPods[5].ResourceVersion))),
-			},
-			expectedOut:                []example.Pod{*createdPods[5], *createdPods[2]},
-			expectRV:                   createdPods[5].ResourceVersion,
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[2].Namespace+"/"+createdPods[2].Name+"\x00", int64(mustAtoi(createdPods[5].ResourceVersion))),
-			expectedRemainingItemCount: ptr.To[int64](2),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, createdPods[5].ResourceVersion), Limit: 2, Continue: "/registry/pods/second/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version of seventh write",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    4,
-				Continue: encodeContinueOrDie(createdPods[2].Namespace+"/"+createdPods[2].Name+"\x00", int64(mustAtoi(updatedPod.ResourceVersion))),
-			},
-			expectedOut: []example.Pod{*createdPods[3], *createdPods[4]},
-			expectRV:    updatedPod.ResourceVersion,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: mustParseResourceVersion(t, updatedPod.ResourceVersion), Limit: 4, Continue: "/registry/pods/second/foo\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue, resource version after writes",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    1,
-				Continue: encodeContinueOrDie(updatedPod.Namespace+"/"+updatedPod.Name+"\x00", int64(continueRV+1)),
-			},
-			expectedOut:                []example.Pod{*createdPods[1]},
-			expectRV:                   fmt.Sprint(continueRV + 1),
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[1].Namespace+"/"+createdPods[1].Name+"\x00", int64(continueRV+1)),
-			expectedRemainingItemCount: ptr.To[int64](3),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) && utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Revision: int64(continueRV) + 1, Limit: 1, Continue: "/registry/pods/first/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue from second pod, negative resource version gives consistent read",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", -1),
-			},
-			expectedOut: []example.Pod{*createdPods[1], *createdPods[2], *createdPods[3], *createdPods[4]},
-			expectRV:    currentRV,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) && utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Continue: "/registry/pods/first/bar\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue from second pod and limit, negative resource version gives consistent read",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Limit:    2,
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", -1),
-			},
-			expectedOut:                []example.Pod{*createdPods[1], *createdPods[2]},
-			expectContinue:             true,
-			expectContinueExact:        encodeContinueOrDie(createdPods[2].Namespace+"/"+createdPods[2].Name+"\x00", int64(continueRV+1)),
-			expectRV:                   currentRV,
-			expectedRemainingItemCount: ptr.To[int64](2),
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) && utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Continue: "/registry/pods/first/bar\x00", Limit: 2},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue from third pod, negative resource version gives consistent read",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Continue: encodeContinueOrDie(createdPods[2].Namespace+"/"+createdPods[2].Name+"\x00", -1),
-			},
-			expectedOut: []example.Pod{*createdPods[3], *createdPods[4]},
-			expectRV:    currentRV,
-			expectCacherRequestsToEtcd: func() []RecordedList {
-				if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentListFromCache) && utilfeature.DefaultFeatureGate.Enabled(features.ListFromCacheSnapshot) {
-					return nil
-				}
-				return []RecordedList{
-					{
-						Key:         "/registry/pods/",
-						ListOptions: kubernetes.ListOptions{Continue: "/registry/pods/second/foo\x00"},
-					},
-				}
-			},
-		},
-		{
-			name:   "test List with continue from empty fails",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Continue: encodeContinueOrDie("", int64(continueRV)),
-			},
-			expectError: true,
-		},
-		{
-			name:   "test List with continue from first pod, empty resource version fails",
-			prefix: "/pods/",
-			pred: storage.SelectionPredicate{
-				Label:    labels.Everything(),
-				Field:    fields.Everything(),
-				Continue: encodeContinueOrDie(createdPods[0].Namespace+"/"+createdPods[0].Name+"\x00", 0),
-			},
-			expectError: true,
-		},
-		{
-			name:   "test List with negative rv fails",
-			prefix: "/pods/",
-			rv:     "-1",
-			pred: storage.SelectionPredicate{
-				Label: labels.Everything(),
-				Field: fields.Everything(),
-			},
-			expectError: true,
+			expectedOut: []*example.Pod{preset[3]},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// For some asynchronous implementations of storage interface (in particular watchcache),
-			// certain requests may impact result of further requests. As an example, if we first
-			// ensure that watchcache is synchronized up to ResourceVersion X (using Get/List requests
-			// with NotOlderThan semantic), the further requests (even specifying earlier resource
-			// version) will also return the result synchronized to at least ResourceVersion X.
-			// By parallelizing test cases we ensure that the order in which test cases are defined
-			// doesn't automatically preclude some scenarios from happening.
-			t.Parallel()
-
-			if watchCacheEnabled && tt.ignoreForWatchCache {
-				t.Skip()
-			}
-
 			if tt.pred.GetAttrs == nil {
 				tt.pred.GetAttrs = getAttrs
 			}
@@ -2287,24 +856,10 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 				Predicate:            tt.pred,
 				Recursive:            true,
 			}
-			recorderKey := t.Name()
-			listCtx := context.WithValue(ctx, RecorderContextKey, recorderKey)
-			err := store.GetList(listCtx, tt.prefix, storageOpts, out)
+			err = store.GetList(ctx, tt.prefix, storageOpts, out)
 			if tt.expectRVTooLarge {
-				if !storage.IsTooLargeResourceVersion(err) {
-					t.Fatalf("expecting resource version too high error, but get: %v", err)
-				}
-				return
-			}
-			if tt.expectRVTooOld {
-				if err == nil || !strings.Contains(err.Error(), "The resourceVersion for the provided list is too old") {
-					t.Fatalf("expecting resource version too old error, but get: %v", err)
-				}
-				return
-			}
-			if tt.expectContinueTooOld {
-				if err == nil || !strings.Contains(err.Error(), "The provided continue parameter is too old to display a consistent list result") {
-					t.Fatalf("expecting continue too old error, but get: %v", err)
+				if err == nil || !storage.IsTooLargeResourceVersion(err) {
+					t.Fatalf("expecting resource version too high error, but get: %s", err)
 				}
 				return
 			}
@@ -2322,10 +877,6 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 				t.Errorf("unexpected continue token: %q", out.Continue)
 			}
 
-			if len(tt.expectContinueExact) > 0 {
-				ExpectContinueMatches(t, tt.expectContinueExact, out.Continue)
-			}
-
 			// If a client requests an exact resource version, it must be echoed back to them.
 			if tt.expectRV != "" {
 				if tt.expectRV != out.ResourceVersion {
@@ -2337,331 +888,247 @@ func RunTestList(ctx context.Context, t *testing.T, store storage.Interface, com
 					t.Errorf("resourceVersion in list response invalid: %v", err)
 				}
 			}
-
-			if tt.expectedAlternatives == nil {
-				sort.Sort(sortablePodList(tt.expectedOut))
-				expectNoDiff(t, "incorrect list pods", tt.expectedOut, out.Items)
-			} else {
-				ExpectContains(t, "incorrect list pods", toInterfaceSlice(tt.expectedAlternatives), out.Items)
+			if len(tt.expectedOut) != len(out.Items) {
+				t.Fatalf("length of list want=%d, got=%d", len(tt.expectedOut), len(out.Items))
 			}
-			if !cmp.Equal(tt.expectedRemainingItemCount, out.RemainingItemCount) {
-				t.Fatalf("unexpected remainingItemCount, diff: %s", cmp.Diff(tt.expectedRemainingItemCount, out.RemainingItemCount))
+			if diff := cmp.Diff(tt.expectedRemainingItemCount, out.ListMeta.GetRemainingItemCount()); diff != "" {
+				t.Errorf("incorrect remainingItemCount: %s", diff)
 			}
-			if watchCacheEnabled {
-				var expectedListRequests []RecordedList
-				if tt.expectCacherRequestsToEtcd != nil {
-					expectedListRequests = tt.expectCacherRequestsToEtcd()
-				}
-				gotListRequests := recorder.ListRequestForKey(recorderKey)
-				if !cmp.Equal(expectedListRequests, gotListRequests) {
-					t.Fatalf("unexpected etcd list requests, diff: %s", cmp.Diff(expectedListRequests, gotListRequests))
-				}
+			for j, wantPod := range tt.expectedOut {
+				getPod := &out.Items[j]
+				ExpectNoDiff(t, fmt.Sprintf("%s: incorrect pod", tt.name), wantPod, getPod)
 			}
 		})
 	}
 }
 
-func ExpectContinueMatches(t *testing.T, expect, got string) {
-	t.Helper()
-	if expect == got {
-		return
-	}
-	expectDecoded, err := base64.RawURLEncoding.DecodeString(expect)
+func RunTestListWithoutPaging(ctx context.Context, t *testing.T, store storage.Interface) {
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RemainingItemCount, true)()
+
+	_, preset, err := seedMultiLevelData(ctx, store)
 	if err != nil {
-		t.Errorf("expected continue token: %q, got: %q", expect, got)
-		return
+		t.Fatal(err)
 	}
-	gotDecoded, err := base64.RawURLEncoding.DecodeString(got)
-	if err != nil {
-		t.Errorf("expected continue token: %q, got: %q", expect, got)
-		return
+
+	getAttrs := func(obj runtime.Object) (labels.Set, fields.Set, error) {
+		pod := obj.(*example.Pod)
+		return nil, fields.Set{"metadata.name": pod.Name}, nil
 	}
-	t.Errorf("expected continue token: %s, got: %s", expectDecoded, gotDecoded)
-}
 
-func RunTestConsistentList(ctx context.Context, t *testing.T, store storage.Interface, increaseRV IncreaseRVFunc, cacheEnabled, consistentReadsSupported, listFromCacheSnapshot bool) {
-	outPod := &example.Pod{}
-	inPod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "foo"}}
-	err := store.Create(ctx, computePodKey(inPod), inPod, outPod, 0)
-	require.NoError(t, err)
-	lastResourceWriteRV, err := strconv.Atoi(outPod.ResourceVersion)
-	require.NoError(t, err)
-
-	increaseRV(ctx, t)
-	consistentRV := lastResourceWriteRV + 1
-	cacheSyncRV := 0
-
-	tcs := []struct {
-		name               string
-		requestRV          string
-		continueToken      string
-		validateResponseRV func(*testing.T, int)
+	tests := []struct {
+		name                       string
+		disablePaging              bool
+		rv                         string
+		rvMatch                    metav1.ResourceVersionMatch
+		prefix                     string
+		pred                       storage.SelectionPredicate
+		expectedOut                []*example.Pod
+		expectContinue             bool
+		expectedRemainingItemCount *int64
+		expectError                bool
 	}{
 		{
-			name:      "Non-consistent list before consistent read",
-			requestRV: "0",
-			validateResponseRV: func(t *testing.T, rv int) {
-				if cacheEnabled {
-					// Cache might not yet observed write
-					assert.LessOrEqual(t, rv, lastResourceWriteRV)
-				} else {
-					// Etcd should always be up to date with consistent RV
-					assert.Equal(t, consistentRV, rv)
-				}
+			name:          "test List with limit when paging disabled",
+			disablePaging: true,
+			prefix:        "/two-level/",
+			pred: storage.SelectionPredicate{
+				Label: labels.Everything(),
+				Field: fields.Everything(),
+				Limit: 1,
 			},
-		},
-		{
-			name:      "LIST without RV returns consistent RV",
-			requestRV: "",
-			validateResponseRV: func(t *testing.T, rv int) {
-				assert.Equal(t, consistentRV, rv)
-				cacheSyncRV = rv
-			},
-		},
-		{
-			name:          "List with negative continue RV returns consistent RV",
-			continueToken: encodeContinueOrDie("/pods/a", -1),
-			validateResponseRV: func(t *testing.T, rv int) {
-				assert.Equal(t, consistentRV, rv)
-				if listFromCacheSnapshot {
-					cacheSyncRV = rv
-				}
-			},
-		},
-		{
-			name:      "Non-consistent request after consistent read",
-			requestRV: "0",
-			validateResponseRV: func(t *testing.T, rv int) {
-				if cacheEnabled {
-					if consistentReadsSupported {
-						// Consistent read will sync cache
-						assert.Equal(t, cacheSyncRV, rv)
-					} else {
-						// Without consisten reads cache is not synced
-						assert.LessOrEqual(t, rv, lastResourceWriteRV)
-					}
-				} else {
-					// Etcd always points to newest RV
-					assert.Equal(t, consistentRV, rv)
-				}
-			},
+			expectedOut:    []*example.Pod{preset[1], preset[2]},
+			expectContinue: false,
 		},
 	}
-	for _, tc := range tcs {
-		t.Run(tc.name, func(t *testing.T) {
-			out := &example.PodList{}
-			opts := storage.ListOptions{
-				Recursive:       true,
-				ResourceVersion: tc.requestRV,
-				Predicate: storage.SelectionPredicate{
-					Label:    labels.Everything(),
-					Field:    fields.Everything(),
-					Continue: tc.continueToken,
-				},
-			}
-			err = store.GetList(ctx, "/pods/empty", opts, out)
-			require.NoError(t, err)
 
-			parsedOutRV, err := strconv.Atoi(out.ResourceVersion)
-			require.NoError(t, err)
-			tc.validateResponseRV(t, parsedOutRV)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.pred.GetAttrs == nil {
+				tt.pred.GetAttrs = getAttrs
+			}
+
+			out := &example.PodList{}
+			storageOpts := storage.ListOptions{
+				ResourceVersion:      tt.rv,
+				ResourceVersionMatch: tt.rvMatch,
+				Predicate:            tt.pred,
+				Recursive:            true,
+			}
+
+			if err := store.GetList(ctx, tt.prefix, storageOpts, out); err != nil {
+				t.Fatalf("GetList failed: %v", err)
+				return
+			}
+			if (len(out.Continue) > 0) != tt.expectContinue {
+				t.Errorf("unexpected continue token: %q", out.Continue)
+			}
+
+			if len(tt.expectedOut) != len(out.Items) {
+				t.Fatalf("length of list want=%d, got=%d", len(tt.expectedOut), len(out.Items))
+			}
+			if diff := cmp.Diff(tt.expectedRemainingItemCount, out.ListMeta.GetRemainingItemCount()); diff != "" {
+				t.Errorf("incorrect remainingItemCount: %s", diff)
+			}
+			for j, wantPod := range tt.expectedOut {
+				getPod := &out.Items[j]
+				ExpectNoDiff(t, fmt.Sprintf("%s: incorrect pod", tt.name), wantPod, getPod)
+			}
 		})
-		// Update RV on each read to test multiple reads for consistent RV.
-		increaseRV(ctx, t)
-		consistentRV++
 	}
 }
 
 // seedMultiLevelData creates a set of keys with a multi-level structure, returning a resourceVersion
 // from before any were created along with the full set of objects that were persisted
-func seedMultiLevelData(ctx context.Context, store storage.Interface) (initialRV string, created []*example.Pod, updated *example.Pod, err error) {
+func seedMultiLevelData(ctx context.Context, store storage.Interface) (string, []*example.Pod, error) {
 	// Setup storage with the following structure:
 	//  /
-	//   - first/
-	//  |         - bar
+	//   - one-level/
+	//  |            - test
 	//  |
-	//   - second/
-	//  |         - bar
-	//  |         - foo
-	//  |         - [deleted] baz
+	//   - two-level/
+	//  |            - 1/
+	//  |           |   - test
+	//  |           |
+	//  |            - 2/
+	//  |               - test
 	//  |
-	//   - third/
-	//  |         - barfoo
-	//  |         - foo
-	barFirst := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "first", Name: "bar"}}
-	barSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "bar"}}
-	fooSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "foo"}}
-	bazSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "baz"}}
-	barfooThird := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "third", Name: "barfoo"}}
-	fooThird := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "third", Name: "foo"}}
-
+	//   - z-level/
+	//               - 3/
+	//              |   - test
+	//              |
+	//               - 3/
+	//                  - test-2
 	preset := []struct {
 		key       string
 		obj       *example.Pod
 		storedObj *example.Pod
 	}{
 		{
-			key: computePodKey(barFirst),
-			obj: barFirst,
+			key: "/one-level/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(barSecond),
-			obj: barSecond,
+			key: "/two-level/1/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(fooSecond),
-			obj: fooSecond,
+			key: "/two-level/2/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}},
 		},
 		{
-			key: computePodKey(barfooThird),
-			obj: barfooThird,
+			key: "/z-level/3/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "fourth"}},
 		},
 		{
-			key: computePodKey(fooThird),
-			obj: fooThird,
-		},
-		{
-			key: computePodKey(bazSecond),
-			obj: bazSecond,
+			key: "/z-level/3/test-2",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}},
 		},
 	}
 
 	// we want to figure out the resourceVersion before we create anything
 	initialList := &example.PodList{}
-	if err := store.GetList(ctx, "/pods/", storage.ListOptions{Predicate: storage.Everything, Recursive: true}, initialList); err != nil {
-		return "", nil, nil, fmt.Errorf("failed to determine starting resourceVersion: %w", err)
+	if err := store.GetList(ctx, "/", storage.ListOptions{Predicate: storage.Everything, Recursive: true}, initialList); err != nil {
+		return "", nil, fmt.Errorf("failed to determine starting resourceVersion: %w", err)
 	}
-	initialRV = initialList.ResourceVersion
+	initialRV := initialList.ResourceVersion
 
 	for i, ps := range preset {
 		preset[i].storedObj = &example.Pod{}
 		err := store.Create(ctx, ps.key, ps.obj, preset[i].storedObj, 0)
 		if err != nil {
-			return "", nil, nil, fmt.Errorf("failed to create object: %w", err)
+			return "", nil, fmt.Errorf("failed to create object: %w", err)
 		}
 	}
 
-	// For barFirst, we first create it with key /pods/first/bar and then we update
-	// it by changing its spec.nodeName. The point of doing this is to be able to
-	// test that if a pod with key /pods/first/bar is in fact returned, the returned
-	// pod is the updated one (i.e. with spec.nodeName changed).
-	updated = &example.Pod{}
-	if err := store.GuaranteedUpdate(ctx, computePodKey(barFirst), updated, true, nil,
-		func(input runtime.Object, _ storage.ResponseMeta) (output runtime.Object, ttl *uint64, err error) {
-			pod := input.(*example.Pod).DeepCopy()
-			pod.Spec.NodeName = "fakeNode"
-			return pod, nil, nil
-		}, nil); err != nil {
-		return "", nil, nil, fmt.Errorf("failed to update object: %w", err)
-	}
-
-	// We now delete bazSecond provided it has been created first. We do this to enable
-	// testing cases that had an object exist initially and then was deleted and how this
-	// would be reflected in responses of different calls.
-	storedObj := &example.Pod{}
-	if err := store.Delete(ctx, computePodKey(bazSecond), storedObj, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}); err != nil {
-		return "", nil, nil, fmt.Errorf("failed to delete object: %w", err)
-	}
-
+	var created []*example.Pod
 	for _, item := range preset {
 		created = append(created, item.storedObj)
 	}
-	return initialRV, created, updated, nil
+	return initialRV, created, nil
 }
 
-func RunTestGetListNonRecursive(ctx context.Context, t *testing.T, increaseRV IncreaseRVFunc, store storage.Interface) {
-	key, prevStoredObj := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}})
-	prevRV, _ := strconv.Atoi(prevStoredObj.ResourceVersion)
+func RunTestGetListNonRecursive(ctx context.Context, t *testing.T, store storage.Interface) {
+	prevKey, prevStoredObj := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "prev"}})
 
-	storedObj := &example.Pod{}
-	if err := store.GuaranteedUpdate(ctx, key, storedObj, false, nil,
-		func(_ runtime.Object, _ storage.ResponseMeta) (runtime.Object, *uint64, error) {
-			newPod := prevStoredObj.DeepCopy()
-			newPod.Annotations = map[string]string{"version": "second"}
-			return newPod, nil, nil
-		}, nil); err != nil {
-		t.Fatalf("update failed: %v", err)
-	}
-	objRV, _ := strconv.Atoi(storedObj.ResourceVersion)
-	// Increase RV to test consistent List.
-	increaseRV(ctx, t)
+	prevRV, _ := strconv.Atoi(prevStoredObj.ResourceVersion)
+	key, storedObj := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}})
+	currentRV, _ := strconv.Atoi(storedObj.ResourceVersion)
 
 	tests := []struct {
-		name                 string
-		key                  string
-		pred                 storage.SelectionPredicate
-		expectedOut          []example.Pod
-		expectedAlternatives [][]example.Pod
-		rv                   string
-		rvMatch              metav1.ResourceVersionMatch
-		expectRVTooLarge     bool
+		name             string
+		key              string
+		pred             storage.SelectionPredicate
+		expectedOut      []*example.Pod
+		rv               string
+		rvMatch          metav1.ResourceVersionMatch
+		expectRVTooLarge bool
 	}{{
 		name:        "existing key",
 		key:         key,
 		pred:        storage.Everything,
-		expectedOut: []example.Pod{*storedObj},
+		expectedOut: []*example.Pod{storedObj},
 	}, {
-		name:                 "existing key, resourceVersion=0",
-		key:                  key,
-		pred:                 storage.Everything,
-		expectedAlternatives: [][]example.Pod{{}, {*prevStoredObj}, {*storedObj}},
-		rv:                   "0",
+		name:        "existing key, resourceVersion=0",
+		key:         key,
+		pred:        storage.Everything,
+		expectedOut: []*example.Pod{storedObj},
+		rv:          "0",
 	}, {
-		name:                 "existing key, resourceVersion=0, resourceVersionMatch=notOlderThan",
-		key:                  key,
-		pred:                 storage.Everything,
-		expectedAlternatives: [][]example.Pod{{}, {*prevStoredObj}, {*storedObj}},
-		rv:                   "0",
-		rvMatch:              metav1.ResourceVersionMatchNotOlderThan,
+		name:        "existing key, resourceVersion=0, resourceVersionMatch=notOlderThan",
+		key:         key,
+		pred:        storage.Everything,
+		expectedOut: []*example.Pod{storedObj},
+		rv:          "0",
+		rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
 	}, {
 		name:        "existing key, resourceVersion=current",
 		key:         key,
 		pred:        storage.Everything,
-		expectedOut: []example.Pod{*storedObj},
-		rv:          fmt.Sprintf("%d", objRV),
+		expectedOut: []*example.Pod{storedObj},
+		rv:          fmt.Sprintf("%d", currentRV),
 	}, {
 		name:        "existing key, resourceVersion=current, resourceVersionMatch=notOlderThan",
 		key:         key,
 		pred:        storage.Everything,
-		expectedOut: []example.Pod{*storedObj},
-		rv:          fmt.Sprintf("%d", objRV),
+		expectedOut: []*example.Pod{storedObj},
+		rv:          fmt.Sprintf("%d", currentRV),
 		rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
 	}, {
-		name:                 "existing key, resourceVersion=previous, resourceVersionMatch=notOlderThan",
-		key:                  key,
-		pred:                 storage.Everything,
-		expectedAlternatives: [][]example.Pod{{*prevStoredObj}, {*storedObj}},
-		rv:                   fmt.Sprintf("%d", prevRV),
-		rvMatch:              metav1.ResourceVersionMatchNotOlderThan,
+		name:        "existing key, resourceVersion=previous, resourceVersionMatch=notOlderThan",
+		key:         key,
+		pred:        storage.Everything,
+		expectedOut: []*example.Pod{storedObj},
+		rv:          fmt.Sprintf("%d", prevRV),
+		rvMatch:     metav1.ResourceVersionMatchNotOlderThan,
 	}, {
 		name:        "existing key, resourceVersion=current, resourceVersionMatch=exact",
 		key:         key,
 		pred:        storage.Everything,
-		expectedOut: []example.Pod{*storedObj},
-		rv:          fmt.Sprintf("%d", objRV),
+		expectedOut: []*example.Pod{storedObj},
+		rv:          fmt.Sprintf("%d", currentRV),
 		rvMatch:     metav1.ResourceVersionMatchExact,
 	}, {
-		name:        "existing key, resourceVersion=previous, resourceVersionMatch=exact",
-		key:         key,
+		name:        "existing key, resourceVersion=current, resourceVersionMatch=exact",
+		key:         prevKey,
 		pred:        storage.Everything,
-		expectedOut: []example.Pod{*prevStoredObj},
+		expectedOut: []*example.Pod{prevStoredObj},
 		rv:          fmt.Sprintf("%d", prevRV),
 		rvMatch:     metav1.ResourceVersionMatchExact,
 	}, {
 		name:             "existing key, resourceVersion=too high",
 		key:              key,
 		pred:             storage.Everything,
-		expectedOut:      []example.Pod{*storedObj},
+		expectedOut:      []*example.Pod{storedObj},
 		rv:               strconv.FormatInt(math.MaxInt64, 10),
 		expectRVTooLarge: true,
 	}, {
 		name:        "non-existing key",
-		key:         "/pods/non-existing",
+		key:         "/non-existing",
 		pred:        storage.Everything,
-		expectedOut: []example.Pod{},
+		expectedOut: nil,
 	}, {
 		name: "with matching pod name",
-		key:  "/pods/non-existing",
+		key:  "/non-existing",
 		pred: storage.SelectionPredicate{
 			Label: labels.Everything(),
 			Field: fields.ParseSelectorOrDie("metadata.name!=" + storedObj.Name),
@@ -2670,33 +1137,11 @@ func RunTestGetListNonRecursive(ctx context.Context, t *testing.T, increaseRV In
 				return nil, fields.Set{"metadata.name": pod.Name}, nil
 			},
 		},
-		expectedOut: []example.Pod{},
-	}, {
-		name: "existing key, resourceVersion=current, with not matching pod name",
-		key:  key,
-		pred: storage.SelectionPredicate{
-			Label: labels.Everything(),
-			Field: fields.ParseSelectorOrDie("metadata.name!=" + storedObj.Name),
-			GetAttrs: func(obj runtime.Object) (labels.Set, fields.Set, error) {
-				pod := obj.(*example.Pod)
-				return nil, fields.Set{"metadata.name": pod.Name}, nil
-			},
-		},
-		expectedOut: []example.Pod{},
-		rv:          fmt.Sprintf("%d", objRV),
+		expectedOut: nil,
 	}}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			// For some asynchronous implementations of storage interface (in particular watchcache),
-			// certain requests may impact result of further requests. As an example, if we first
-			// ensure that watchcache is synchronized up to ResourceVersion X (using Get/List requests
-			// with NotOlderThan semantic), the further requests (even specifying earlier resource
-			// version) will also return the result synchronized to at least ResourceVersion X.
-			// By parallelizing test cases we ensure that the order in which test cases are defined
-			// doesn't automatically preclude some scenarios from happening.
-			t.Parallel()
-
 			out := &example.PodList{}
 			storageOpts := storage.ListOptions{
 				ResourceVersion:      tt.rv,
@@ -2719,117 +1164,13 @@ func RunTestGetListNonRecursive(ctx context.Context, t *testing.T, increaseRV In
 			if len(out.ResourceVersion) == 0 {
 				t.Errorf("%s: unset resourceVersion", tt.name)
 			}
-
-			if tt.expectedAlternatives == nil {
-				expectNoDiff(t, "incorrect list pods", tt.expectedOut, out.Items)
-			} else {
-				ExpectContains(t, "incorrect list pods", toInterfaceSlice(tt.expectedAlternatives), out.Items)
+			if len(out.Items) != len(tt.expectedOut) {
+				t.Errorf("%s: length of list want=%d, get=%d", tt.name, len(tt.expectedOut), len(out.Items))
+				return
 			}
-		})
-	}
-}
-
-// RunTestGetListRecursivePrefix tests how recursive parameter works for object keys that are prefixes of each other.
-func RunTestGetListRecursivePrefix(ctx context.Context, t *testing.T, store storage.Interface) {
-	fooKey, fooObj := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}})
-	fooBarKey, fooBarObj := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foobar", Namespace: "test-ns"}})
-	_, otherNamespaceObj := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "baz", Namespace: "test-ns2"}})
-	lastRev := otherNamespaceObj.ResourceVersion
-
-	tests := []struct {
-		name        string
-		key         string
-		recursive   bool
-		expectedOut []example.Pod
-	}{
-		{
-			name:        "NonRecursive on resource prefix doesn't return any objects",
-			key:         "/pods/",
-			recursive:   false,
-			expectedOut: []example.Pod{},
-		},
-		{
-			name:        "Recursive on resource prefix returns all objects",
-			key:         "/pods/",
-			recursive:   true,
-			expectedOut: []example.Pod{*fooObj, *fooBarObj, *otherNamespaceObj},
-		},
-		{
-			name:        "NonRecursive on namespace prefix doesn't return any objects",
-			key:         "/pods/test-ns/",
-			recursive:   false,
-			expectedOut: []example.Pod{},
-		},
-		{
-			name:        "Recursive on resource prefix returns objects in the namespace",
-			key:         "/pods/test-ns/",
-			recursive:   true,
-			expectedOut: []example.Pod{*fooObj, *fooBarObj},
-		},
-		{
-			name:        "NonRecursive on object key (prefix) returns object and no other objects with the same prefix",
-			key:         fooKey,
-			recursive:   false,
-			expectedOut: []example.Pod{*fooObj},
-		},
-		{
-			name:        "Recursive on object key (prefix) doesn't return anything",
-			key:         fooKey,
-			recursive:   true,
-			expectedOut: []example.Pod{},
-		},
-		{
-			name:        "NonRecursive on object key (no-prefix) return object",
-			key:         fooBarKey,
-			recursive:   false,
-			expectedOut: []example.Pod{*fooBarObj},
-		},
-		{
-			name:        "Recursive on object key (no-prefix) doesn't return anything",
-			key:         fooBarKey,
-			recursive:   true,
-			expectedOut: []example.Pod{},
-		},
-	}
-
-	listTypes := []struct {
-		name            string
-		ResourceVersion string
-		Match           metav1.ResourceVersionMatch
-	}{
-		{
-			name:            "Exact",
-			ResourceVersion: lastRev,
-			Match:           metav1.ResourceVersionMatchExact,
-		},
-		{
-			name:            "Consistent",
-			ResourceVersion: "",
-		},
-		{
-			name:            "NotOlderThan",
-			ResourceVersion: "0",
-			Match:           metav1.ResourceVersionMatchNotOlderThan,
-		},
-	}
-
-	for _, listType := range listTypes {
-		t.Run(listType.name, func(t *testing.T) {
-			for _, tt := range tests {
-				t.Run(tt.name, func(t *testing.T) {
-					out := &example.PodList{}
-					storageOpts := storage.ListOptions{
-						ResourceVersion:      listType.ResourceVersion,
-						ResourceVersionMatch: listType.Match,
-						Recursive:            tt.recursive,
-						Predicate:            storage.Everything,
-					}
-					err := store.GetList(ctx, tt.key, storageOpts, out)
-					if err != nil {
-						t.Fatalf("GetList failed: %v", err)
-					}
-					expectNoDiff(t, "incorrect list pods", tt.expectedOut, out.Items)
-				})
+			for j, wantPod := range tt.expectedOut {
+				getPod := &out.Items[j]
+				ExpectNoDiff(t, fmt.Sprintf("%s: incorrect pod", tt.name), wantPod, getPod)
 			}
 		})
 	}
@@ -2840,42 +1181,41 @@ type CallsValidation func(t *testing.T, pageSize, estimatedProcessedObjects uint
 func RunTestListContinuation(ctx context.Context, t *testing.T, store storage.Interface, validation CallsValidation) {
 	// Setup storage with the following structure:
 	//  /
-	//   - first/
-	//  |         - bar
+	//   - one-level/
+	//  |            - test
 	//  |
-	//   - second/
-	//  |         - bar
-	//  |         - foo
-	barFirst := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "first", Name: "bar"}}
-	barSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "bar"}}
-	fooSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "foo"}}
+	//   - two-level/
+	//               - 1/
+	//              |   - test
+	//              |
+	//               - 2/
+	//                  - test
+	//
 	preset := []struct {
 		key       string
 		obj       *example.Pod
 		storedObj *example.Pod
 	}{
 		{
-			key: computePodKey(barFirst),
-			obj: barFirst,
+			key: "/one-level/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(barSecond),
-			obj: barSecond,
+			key: "/two-level/1/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(fooSecond),
-			obj: fooSecond,
+			key: "/two-level/2/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}},
 		},
 	}
 
-	var currentRV string
 	for i, ps := range preset {
 		preset[i].storedObj = &example.Pod{}
 		err := store.Create(ctx, ps.key, ps.obj, preset[i].storedObj, 0)
 		if err != nil {
 			t.Fatalf("Set failed: %v", err)
 		}
-		currentRV = preset[i].storedObj.ResourceVersion
 	}
 
 	// test continuations
@@ -2893,22 +1233,17 @@ func RunTestListContinuation(ctx context.Context, t *testing.T, store storage.In
 		}
 	}
 	options := storage.ListOptions{
-		// Limit is ignored when ResourceVersion is set to 0.
-		// Set it to consistent read.
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       pred(1, ""),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get initial list: %v", err)
 	}
 	if len(out.Continue) == 0 {
 		t.Fatalf("No continuation token set")
 	}
-	expectNoDiff(t, "incorrect first page", []example.Pod{*preset[0].storedObj}, out.Items)
-	if out.ResourceVersion != currentRV {
-		t.Errorf("Expect output.ResourceVersion = %s, but got %s", currentRV, out.ResourceVersion)
-	}
+	ExpectNoDiff(t, "incorrect first page", []example.Pod{*preset[0].storedObj}, out.Items)
 	if validation != nil {
 		validation(t, 1, 1)
 	}
@@ -2918,23 +1253,19 @@ func RunTestListContinuation(ctx context.Context, t *testing.T, store storage.In
 	// no limit, should get two items
 	out = &example.PodList{}
 	options = storage.ListOptions{
-		// ResourceVersion should be unset when setting continuation token.
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       pred(0, continueFromSecondItem),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get second page: %v", err)
 	}
 	if len(out.Continue) != 0 {
 		t.Fatalf("Unexpected continuation token set")
 	}
-	key, rv, err := storage.DecodeContinue(continueFromSecondItem, "/pods/")
+	key, rv, err := storage.DecodeContinue(continueFromSecondItem, "/")
 	t.Logf("continue token was %d %s %v", rv, key, err)
-	expectNoDiff(t, "incorrect second page", []example.Pod{*preset[1].storedObj, *preset[2].storedObj}, out.Items)
-	if out.ResourceVersion != currentRV {
-		t.Errorf("Expect output.ResourceVersion = %s, but got %s", currentRV, out.ResourceVersion)
-	}
+	ExpectNoDiff(t, "incorrect second page", []example.Pod{*preset[1].storedObj, *preset[2].storedObj}, out.Items)
 	if validation != nil {
 		validation(t, 0, 2)
 	}
@@ -2942,21 +1273,17 @@ func RunTestListContinuation(ctx context.Context, t *testing.T, store storage.In
 	// limit, should get two more pages
 	out = &example.PodList{}
 	options = storage.ListOptions{
-		// ResourceVersion should be unset when setting continuation token.
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       pred(1, continueFromSecondItem),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get second page: %v", err)
 	}
 	if len(out.Continue) == 0 {
 		t.Fatalf("No continuation token set")
 	}
-	expectNoDiff(t, "incorrect second page", []example.Pod{*preset[1].storedObj}, out.Items)
-	if out.ResourceVersion != currentRV {
-		t.Errorf("Expect output.ResourceVersion = %s, but got %s", currentRV, out.ResourceVersion)
-	}
+	ExpectNoDiff(t, "incorrect second page", []example.Pod{*preset[1].storedObj}, out.Items)
 	if validation != nil {
 		validation(t, 1, 1)
 	}
@@ -2965,21 +1292,17 @@ func RunTestListContinuation(ctx context.Context, t *testing.T, store storage.In
 
 	out = &example.PodList{}
 	options = storage.ListOptions{
-		// ResourceVersion should be unset when setting continuation token.
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       pred(1, continueFromThirdItem),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get second page: %v", err)
 	}
 	if len(out.Continue) != 0 {
 		t.Fatalf("Unexpected continuation token set")
 	}
-	expectNoDiff(t, "incorrect third page", []example.Pod{*preset[2].storedObj}, out.Items)
-	if out.ResourceVersion != currentRV {
-		t.Errorf("Expect output.ResourceVersion = %s, but got %s", currentRV, out.ResourceVersion)
-	}
+	ExpectNoDiff(t, "incorrect third page", []example.Pod{*preset[2].storedObj}, out.Items)
 	if validation != nil {
 		validation(t, 1, 1)
 	}
@@ -2989,8 +1312,8 @@ func RunTestListPaginationRareObject(ctx context.Context, t *testing.T, store st
 	podCount := 1000
 	var pods []*example.Pod
 	for i := 0; i < podCount; i++ {
+		key := fmt.Sprintf("/one-level/pod-%d", i)
 		obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("pod-%d", i)}}
-		key := computePodKey(obj)
 		storedObj := &example.Pod{}
 		err := store.Create(ctx, key, obj, storedObj, 0)
 		if err != nil {
@@ -3012,7 +1335,7 @@ func RunTestListPaginationRareObject(ctx context.Context, t *testing.T, store st
 		},
 		Recursive: true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get initial list: %v", err)
 	}
 	if len(out.Continue) != 0 {
@@ -3027,41 +1350,35 @@ func RunTestListPaginationRareObject(ctx context.Context, t *testing.T, store st
 }
 
 func RunTestListContinuationWithFilter(ctx context.Context, t *testing.T, store storage.Interface, validation CallsValidation) {
-	foo1 := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "1", Name: "foo"}}
-	bar2 := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "2", Name: "bar"}} // this should not match
-	foo3 := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "3", Name: "foo"}}
-	foo4 := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "4", Name: "foo"}}
 	preset := []struct {
 		key       string
 		obj       *example.Pod
 		storedObj *example.Pod
 	}{
 		{
-			key: computePodKey(foo1),
-			obj: foo1,
+			key: "/1",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(bar2),
-			obj: bar2,
+			key: "/2",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}}, // this should not match
 		},
 		{
-			key: computePodKey(foo3),
-			obj: foo3,
+			key: "/3",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(foo4),
-			obj: foo4,
+			key: "/4",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 	}
 
-	var currentRV string
 	for i, ps := range preset {
 		preset[i].storedObj = &example.Pod{}
 		err := store.Create(ctx, ps.key, ps.obj, preset[i].storedObj, 0)
 		if err != nil {
 			t.Fatalf("Set failed: %v", err)
 		}
-		currentRV = preset[i].storedObj.ResourceVersion
 	}
 
 	// the first list call should try to get 2 items from etcd (and only those items should be returned)
@@ -3082,22 +1399,17 @@ func RunTestListContinuationWithFilter(ctx context.Context, t *testing.T, store 
 		}
 	}
 	options := storage.ListOptions{
-		// Limit is ignored when ResourceVersion is set to 0.
-		// Set it to consistent read.
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       pred(2, ""),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Errorf("Unable to get initial list: %v", err)
 	}
 	if len(out.Continue) == 0 {
 		t.Errorf("No continuation token set")
 	}
-	expectNoDiff(t, "incorrect first page", []example.Pod{*preset[0].storedObj, *preset[2].storedObj}, out.Items)
-	if out.ResourceVersion != currentRV {
-		t.Errorf("Expect output.ResourceVersion = %s, but got %s", currentRV, out.ResourceVersion)
-	}
+	ExpectNoDiff(t, "incorrect first page", []example.Pod{*preset[0].storedObj, *preset[2].storedObj}, out.Items)
 	if validation != nil {
 		validation(t, 2, 3)
 	}
@@ -3114,59 +1426,60 @@ func RunTestListContinuationWithFilter(ctx context.Context, t *testing.T, store 
 	// both read counters should be incremented for the singular calls they make in this case
 	out = &example.PodList{}
 	options = storage.ListOptions{
-		// ResourceVersion should be unset when setting continuation token.
-		ResourceVersion: "",
+		ResourceVersion: "0",
 		Predicate:       pred(2, cont),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Errorf("Unable to get second page: %v", err)
 	}
 	if len(out.Continue) != 0 {
 		t.Errorf("Unexpected continuation token set")
 	}
-	expectNoDiff(t, "incorrect second page", []example.Pod{*preset[3].storedObj}, out.Items)
-	if out.ResourceVersion != currentRV {
-		t.Errorf("Expect output.ResourceVersion = %s, but got %s", currentRV, out.ResourceVersion)
-	}
+	ExpectNoDiff(t, "incorrect second page", []example.Pod{*preset[3].storedObj}, out.Items)
 	if validation != nil {
 		validation(t, 2, 1)
 	}
 }
 
 type Compaction func(ctx context.Context, t *testing.T, resourceVersion string)
-type IncreaseRVFunc func(ctx context.Context, t *testing.T) (revision int64)
 
 func RunTestListInconsistentContinuation(ctx context.Context, t *testing.T, store storage.Interface, compaction Compaction) {
+	if compaction == nil {
+		t.Skipf("compaction callback not provided")
+	}
+
 	// Setup storage with the following structure:
 	//  /
-	//   - first/
-	//  |         - bar
+	//   - one-level/
+	//  |            - test
 	//  |
-	//   - second/
-	//  |         - bar
-	//  |         - foo
-	barFirst := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "first", Name: "bar"}}
-	barSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "bar"}}
-	fooSecond := &example.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "foo"}}
+	//   - two-level/
+	//               - 1/
+	//              |   - test
+	//              |
+	//               - 2/
+	//                  - test
+	//
 	preset := []struct {
 		key       string
 		obj       *example.Pod
 		storedObj *example.Pod
 	}{
 		{
-			key: computePodKey(barFirst),
-			obj: barFirst,
+			key: "/one-level/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(barSecond),
-			obj: barSecond,
+			key: "/two-level/1/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}},
 		},
 		{
-			key: computePodKey(fooSecond),
-			obj: fooSecond,
+			key: "/two-level/2/test",
+			obj: &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}},
 		},
 	}
+
 	for i, ps := range preset {
 		preset[i].storedObj = &example.Pod{}
 		err := store.Create(ctx, ps.key, ps.obj, preset[i].storedObj, 0)
@@ -3194,17 +1507,17 @@ func RunTestListInconsistentContinuation(ctx context.Context, t *testing.T, stor
 		Predicate:       pred(1, ""),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get initial list: %v", err)
 	}
 	if len(out.Continue) == 0 {
 		t.Fatalf("No continuation token set")
 	}
-	expectNoDiff(t, "incorrect first page", []example.Pod{*preset[0].storedObj}, out.Items)
+	ExpectNoDiff(t, "incorrect first page", []example.Pod{*preset[0].storedObj}, out.Items)
 
 	continueFromSecondItem := out.Continue
 
-	// update /second/bar
+	// update /two-level/2/test/bar
 	oldName := preset[2].obj.Name
 	newPod := &example.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -3231,7 +1544,7 @@ func RunTestListInconsistentContinuation(ctx context.Context, t *testing.T, stor
 		Predicate:       pred(0, continueFromSecondItem),
 		Recursive:       true,
 	}
-	err := store.GetList(ctx, "/pods/", options, out)
+	err := store.GetList(ctx, "/", options, out)
 	if err == nil {
 		t.Fatalf("unexpected no error")
 	}
@@ -3253,14 +1566,14 @@ func RunTestListInconsistentContinuation(ctx context.Context, t *testing.T, stor
 		Predicate:       pred(1, inconsistentContinueFromSecondItem),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get second page: %v", err)
 	}
 	if len(out.Continue) == 0 {
 		t.Fatalf("No continuation token set")
 	}
-	validateResourceVersion := resourceVersionNotOlderThan(lastRVString)
-	expectNoDiff(t, "incorrect second page", []example.Pod{*preset[1].storedObj}, out.Items)
+	validateResourceVersion := ResourceVersionNotOlderThan(lastRVString)
+	ExpectNoDiff(t, "incorrect second page", []example.Pod{*preset[1].storedObj}, out.Items)
 	if err := validateResourceVersion(out.ResourceVersion); err != nil {
 		t.Fatal(err)
 	}
@@ -3272,13 +1585,13 @@ func RunTestListInconsistentContinuation(ctx context.Context, t *testing.T, stor
 		Predicate:       pred(1, continueFromThirdItem),
 		Recursive:       true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, out); err != nil {
+	if err := store.GetList(ctx, "/", options, out); err != nil {
 		t.Fatalf("Unable to get second page: %v", err)
 	}
 	if len(out.Continue) != 0 {
 		t.Fatalf("Unexpected continuation token set")
 	}
-	expectNoDiff(t, "incorrect third page", []example.Pod{*preset[2].storedObj}, out.Items)
+	ExpectNoDiff(t, "incorrect third page", []example.Pod{*preset[2].storedObj}, out.Items)
 	if out.ResourceVersion != resolvedResourceVersionFromThirdItem {
 		t.Fatalf("Expected list resource version to be %s, got %s", resolvedResourceVersionFromThirdItem, out.ResourceVersion)
 	}
@@ -3292,22 +1605,18 @@ type InterfaceWithPrefixTransformer interface {
 	UpdatePrefixTransformer(PrefixTransformerModifier) func()
 }
 
-type InterfaceWithCorruptTransformer interface {
-	storage.Interface
-	CorruptTransformer() func()
-}
-
-func RunTestListResourceVersionMatch(ctx context.Context, t *testing.T, store InterfaceWithPrefixTransformer) {
+func RunTestConsistentList(ctx context.Context, t *testing.T, store InterfaceWithPrefixTransformer) {
 	nextPod := func(index uint32) (string, *example.Pod) {
+		key := fmt.Sprintf("pod-%d", index)
 		obj := &example.Pod{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: fmt.Sprintf("pod-%d", index),
+				Name: key,
 				Labels: map[string]string{
 					"even": strconv.FormatBool(index%2 == 0),
 				},
 			},
 		}
-		return computePodKey(obj), obj
+		return key, obj
 	}
 
 	transformer := &reproducingTransformer{
@@ -3346,7 +1655,7 @@ func RunTestListResourceVersionMatch(ctx context.Context, t *testing.T, store In
 		Predicate: predicate,
 		Recursive: true,
 	}
-	if err := store.GetList(ctx, "/pods/", options, &result1); err != nil {
+	if err := store.GetList(ctx, "/", options, &result1); err != nil {
 		t.Fatalf("failed to list objects: %v", err)
 	}
 
@@ -3359,17 +1668,17 @@ func RunTestListResourceVersionMatch(ctx context.Context, t *testing.T, store In
 	}
 
 	result2 := example.PodList{}
-	if err := store.GetList(ctx, "/pods/", options, &result2); err != nil {
+	if err := store.GetList(ctx, "/", options, &result2); err != nil {
 		t.Fatalf("failed to list objects: %v", err)
 	}
 
-	expectNoDiff(t, "incorrect lists", result1, result2)
+	ExpectNoDiff(t, "incorrect lists", result1, result2)
 
 	// Now also verify the  ResourceVersionMatchNotOlderThan.
 	options.ResourceVersionMatch = metav1.ResourceVersionMatchNotOlderThan
 
 	result3 := example.PodList{}
-	if err := store.GetList(ctx, "/pods/", options, &result3); err != nil {
+	if err := store.GetList(ctx, "/", options, &result3); err != nil {
 		t.Fatalf("failed to list objects: %v", err)
 	}
 
@@ -3377,16 +1686,15 @@ func RunTestListResourceVersionMatch(ctx context.Context, t *testing.T, store In
 	options.ResourceVersionMatch = metav1.ResourceVersionMatchExact
 
 	result4 := example.PodList{}
-	if err := store.GetList(ctx, "/pods/", options, &result4); err != nil {
+	if err := store.GetList(ctx, "/", options, &result4); err != nil {
 		t.Fatalf("failed to list objects: %v", err)
 	}
 
-	expectNoDiff(t, "incorrect lists", result3, result4)
+	ExpectNoDiff(t, "incorrect lists", result3, result4)
 }
 
 func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceWithPrefixTransformer, validation KeyValidation) {
-	inputObj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns", UID: "A"}}
-	key := computePodKey(inputObj)
+	key := "/foo"
 
 	tests := []struct {
 		name                string
@@ -3400,7 +1708,7 @@ func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceW
 		hasSelfLink         bool
 	}{{
 		name:                "non-existing key, ignoreNotFound=false",
-		key:                 "/pods/non-existing",
+		key:                 "/non-existing",
 		ignoreNotFound:      false,
 		precondition:        nil,
 		expectNotFoundErr:   true,
@@ -3408,7 +1716,7 @@ func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceW
 		expectNoUpdate:      false,
 	}, {
 		name:                "non-existing key, ignoreNotFound=true",
-		key:                 "/pods/non-existing",
+		key:                 "/non-existing",
 		ignoreNotFound:      true,
 		precondition:        nil,
 		expectNotFoundErr:   false,
@@ -3468,12 +1776,12 @@ func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceW
 
 	for i, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			key, storeObj := testPropagateStore(ctx, t, store, inputObj)
+			key, storeObj := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", UID: "A"}})
 
 			out := &example.Pod{}
-			annotations := map[string]string{"version": fmt.Sprintf("%d", i)}
+			name := fmt.Sprintf("foo-%d", i)
 			if tt.expectNoUpdate {
-				annotations = nil
+				name = storeObj.Name
 			}
 
 			if tt.transformStale {
@@ -3497,7 +1805,7 @@ func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceW
 					if tt.hasSelfLink {
 						pod.SelfLink = "testlink"
 					}
-					pod.Annotations = annotations
+					pod.Name = name
 					return &pod, nil
 				}), nil)
 
@@ -3516,8 +1824,8 @@ func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceW
 			if err != nil {
 				t.Fatalf("%s: GuaranteedUpdate failed: %v", tt.name, err)
 			}
-			if !reflect.DeepEqual(out.ObjectMeta.Annotations, annotations) {
-				t.Errorf("%s: pod annotations want=%s, get=%s", tt.name, annotations, out.ObjectMeta.Annotations)
+			if out.ObjectMeta.Name != name {
+				t.Errorf("%s: pod name want=%s, get=%s", tt.name, name, out.ObjectMeta.Name)
 			}
 			if out.SelfLink != "" {
 				t.Errorf("%s: selfLink should not be set", tt.name)
@@ -3541,8 +1849,8 @@ func RunTestGuaranteedUpdate(ctx context.Context, t *testing.T, store InterfaceW
 }
 
 func RunTestGuaranteedUpdateWithTTL(ctx context.Context, t *testing.T, store storage.Interface) {
-	input := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}}
-	key := computePodKey(input)
+	input := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}}
+	key := "/somekey"
 
 	out := &example.Pod{}
 	err := store.GuaranteedUpdate(ctx, key, out, true, nil,
@@ -3558,12 +1866,12 @@ func RunTestGuaranteedUpdateWithTTL(ctx context.Context, t *testing.T, store sto
 	if err != nil {
 		t.Fatalf("Watch failed: %v", err)
 	}
-	testCheckEventType(t, w, watch.Deleted)
+	TestCheckEventType(t, watch.Deleted, w)
 }
 
 func RunTestGuaranteedUpdateChecksStoredData(ctx context.Context, t *testing.T, store InterfaceWithPrefixTransformer) {
-	input := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}}
-	key := computePodKey(input)
+	input := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}}
+	key := "/somekey"
 
 	// serialize input into etcd with data that would be normalized by a write -
 	// in this case, leading whitespace
@@ -3572,7 +1880,7 @@ func RunTestGuaranteedUpdateChecksStoredData(ctx context.Context, t *testing.T, 
 			transformer.prefix = []byte(string(transformer.prefix) + " ")
 			return transformer
 		})
-	_, initial := testPropagateStore(ctx, t, store, input)
+	_, initial := TestPropagateStore(ctx, t, store, input)
 	revertTransformer()
 
 	// this update should write the canonical value to etcd because the new serialization differs
@@ -3627,7 +1935,7 @@ func RunTestGuaranteedUpdateChecksStoredData(ctx context.Context, t *testing.T, 
 }
 
 func RunTestGuaranteedUpdateWithConflict(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, _ := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}})
+	key, _ := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}})
 
 	errChan := make(chan error, 1)
 	var firstToFinish sync.WaitGroup
@@ -3672,14 +1980,14 @@ func RunTestGuaranteedUpdateWithConflict(ctx context.Context, t *testing.T, stor
 }
 
 func RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx context.Context, t *testing.T, store storage.Interface) {
-	key, originalPod := testPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "test-ns"}})
+	key, originalPod := TestPropagateStore(ctx, t, store, &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}})
 
 	// First, update without a suggestion so originalPod is outdated
 	updatedPod := &example.Pod{}
 	err := store.GuaranteedUpdate(ctx, key, updatedPod, false, nil,
 		storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
 			pod := obj.(*example.Pod)
-			pod.Generation = 2
+			pod.Name = "foo-2"
 			return pod, nil
 		}),
 		nil,
@@ -3696,7 +2004,7 @@ func RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx context.Context, t *te
 	err = store.GuaranteedUpdate(ctx, key, updatedPod2, false, nil,
 		storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
 			pod := obj.(*example.Pod)
-			if pod.Generation != 2 {
+			if pod.Name != "foo-2" {
 				if sawConflict {
 					t.Fatalf("unexpected second conflict")
 				}
@@ -3704,7 +2012,7 @@ func RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx context.Context, t *te
 				// simulated stale object - return a conflict
 				return nil, apierrors.NewConflict(example.SchemeGroupVersion.WithResource("pods").GroupResource(), "name", errors.New("foo"))
 			}
-			pod.Generation = 3
+			pod.Name = "foo-3"
 			return pod, nil
 		}),
 		originalPod,
@@ -3712,8 +2020,8 @@ func RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx context.Context, t *te
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if updatedPod2.Generation != 3 {
-		t.Errorf("unexpected pod generation: %d", updatedPod2.Generation)
+	if updatedPod2.Name != "foo-3" {
+		t.Errorf("unexpected pod name: %q", updatedPod2.Name)
 	}
 
 	// Third, update using a current version as the suggestion.
@@ -3724,8 +2032,14 @@ func RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx context.Context, t *te
 	err = store.GuaranteedUpdate(ctx, key, updatedPod3, false, nil,
 		storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
 			pod := obj.(*example.Pod)
-			if pod.Generation != updatedPod2.Generation || pod.ResourceVersion != updatedPod2.ResourceVersion {
-				t.Logf("stale object (rv=%s), expected rv=%s", pod.ResourceVersion, updatedPod2.ResourceVersion)
+			if pod.Name != updatedPod2.Name || pod.ResourceVersion != updatedPod2.ResourceVersion {
+				t.Errorf(
+					"unexpected live object (name=%s, rv=%s), expected name=%s, rv=%s",
+					pod.Name,
+					pod.ResourceVersion,
+					updatedPod2.Name,
+					updatedPod2.ResourceVersion,
+				)
 			}
 			attempts++
 			return nil, fmt.Errorf("validation or admission error")
@@ -3735,33 +2049,28 @@ func RunTestGuaranteedUpdateWithSuggestionAndConflict(ctx context.Context, t *te
 	if err == nil {
 		t.Fatalf("expected error, got none")
 	}
-	// Implementations of the storage interface are allowed to ignore the suggestion,
-	// in which case two attempts are possible.
-	if attempts > 2 {
-		t.Errorf("update function should have been called at most twice, called %d", attempts)
+	if attempts != 1 {
+		t.Errorf("expected 1 attempt, got %d", attempts)
 	}
 }
 
 func RunTestTransformationFailure(ctx context.Context, t *testing.T, store InterfaceWithPrefixTransformer) {
-	barFirst := &example.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "first", Name: "bar"},
-		Spec:       DeepEqualSafePodSpec(),
-	}
-	bazSecond := &example.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "second", Name: "baz"},
-		Spec:       DeepEqualSafePodSpec(),
-	}
-
 	preset := []struct {
 		key       string
 		obj       *example.Pod
 		storedObj *example.Pod
 	}{{
-		key: computePodKey(barFirst),
-		obj: barFirst,
+		key: "/one-level/test",
+		obj: &example.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "bar"},
+			Spec:       DeepEqualSafePodSpec(),
+		},
 	}, {
-		key: computePodKey(bazSecond),
-		obj: bazSecond,
+		key: "/two-level/1/test",
+		obj: &example.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "baz"},
+			Spec:       DeepEqualSafePodSpec(),
+		},
 	}}
 	for i, ps := range preset[:1] {
 		preset[i].storedObj = &example.Pod{}
@@ -3791,7 +2100,7 @@ func RunTestTransformationFailure(ctx context.Context, t *testing.T, store Inter
 		Predicate: storage.Everything,
 		Recursive: true,
 	}
-	if err := store.GetList(ctx, "/pods/", storageOpts, &got); !storage.IsInternalError(err) {
+	if err := store.GetList(ctx, "/", storageOpts, &got); !storage.IsInternalError(err) {
 		t.Errorf("Unexpected error %v", err)
 	}
 
@@ -3813,7 +2122,7 @@ func RunTestTransformationFailure(ctx context.Context, t *testing.T, store Inter
 	}
 
 	// Delete fails with internal error.
-	if err := store.Delete(ctx, preset[1].key, &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}); !storage.IsInternalError(err) {
+	if err := store.Delete(ctx, preset[1].key, &example.Pod{}, nil, storage.ValidateAllObjectFunc, nil); !storage.IsInternalError(err) {
 		t.Errorf("Unexpected error: %v", err)
 	}
 	if err := store.Get(ctx, preset[1].key, storage.GetOptions{}, &example.Pod{}); !storage.IsInternalError(err) {
@@ -3821,694 +2130,37 @@ func RunTestTransformationFailure(ctx context.Context, t *testing.T, store Inter
 	}
 }
 
-func RunTestStats(ctx context.Context, t *testing.T, store storage.Interface, codec runtime.Codec, transformer value.Transformer, sizeEnabled bool) {
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 0, EstimatedAverageObjectSizeBytes: 0})
+func RunTestCount(ctx context.Context, t *testing.T, store storage.Interface) {
+	resourceA := "/foo.bar.io/abc"
 
-	foo := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "foo"}}
-	fooKey := computePodKey(foo)
-	if err := store.Create(ctx, fooKey, foo, nil, 0); err != nil {
-		t.Fatalf("Create failed: %v", err)
+	// resourceA is intentionally a prefix of resourceB to ensure that the count
+	// for resourceA does not include any objects from resourceB.
+	resourceB := fmt.Sprintf("%sdef", resourceA)
+
+	resourceACountExpected := 5
+	for i := 1; i <= resourceACountExpected; i++ {
+		obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("foo-%d", i)}}
+
+		key := fmt.Sprintf("%s/%d", resourceA, i)
+		TestPropagateStoreWithKey(ctx, t, store, key, obj)
 	}
-	fooSize := objectSize(t, codec, foo, transformer)
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 1, EstimatedAverageObjectSizeBytes: fooSize})
 
-	bar := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bar"}}
-	barKey := computePodKey(bar)
-	if err := store.Create(ctx, barKey, bar, nil, 0); err != nil {
-		t.Fatalf("Create failed: %v", err)
+	resourceBCount := 4
+	for i := 1; i <= resourceBCount; i++ {
+		obj := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("foo-%d", i)}}
+
+		key := fmt.Sprintf("%s/%d", resourceB, i)
+		TestPropagateStoreWithKey(ctx, t, store, key, obj)
 	}
-	barSize := objectSize(t, codec, bar, transformer)
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 2, EstimatedAverageObjectSizeBytes: (fooSize + barSize) / 2})
 
-	if err := store.GuaranteedUpdate(ctx, barKey, bar, false, nil,
-		storage.SimpleUpdate(func(obj runtime.Object) (runtime.Object, error) {
-			pod := obj.(*example.Pod)
-			pod.Labels = map[string]string{"foo": "bar"}
-			return pod, nil
-		}), nil); err != nil {
-		t.Errorf("Update failed: %v", err)
-	}
-	// ResourceVerson is not stored.
-	bar.ResourceVersion = ""
-	barSize = objectSize(t, codec, bar, transformer)
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 2, EstimatedAverageObjectSizeBytes: (fooSize + barSize) / 2})
-
-	if err := store.Delete(ctx, fooKey, foo, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}); err != nil {
-		t.Errorf("Delete failed: %v", err)
-	}
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 1, EstimatedAverageObjectSizeBytes: barSize})
-
-	if err := store.Delete(ctx, fooKey, foo, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}); err == nil {
-		t.Errorf("Delete expected to fail")
-	}
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 1, EstimatedAverageObjectSizeBytes: barSize})
-
-	if err := store.Delete(ctx, barKey, bar, nil, storage.ValidateAllObjectFunc, nil, storage.DeleteOptions{}); err != nil {
-		t.Errorf("Delete failed: %v", err)
-	}
-	assertStats(t, store, sizeEnabled, storage.Stats{ObjectCount: 0, EstimatedAverageObjectSizeBytes: 0})
-}
-
-func assertStats(t *testing.T, store storage.Interface, sizeEnabled bool, expectStats storage.Stats) {
-	t.Helper()
-	// Execute consistent LIST to refresh state of cache.
-	err := store.GetList(t.Context(), "/pods/", storage.ListOptions{Recursive: true, Predicate: storage.Everything}, &example.PodList{})
+	resourceACountGot, err := store.Count(resourceA)
 	if err != nil {
-		t.Fatalf("GetList failed: %v", err)
-	}
-	stats, err := store.Stats(t.Context())
-	if err != nil {
-		t.Fatalf("store.Stats failed: %v", err)
+		t.Fatalf("store.Count failed: %v", err)
 	}
 
-	if !sizeEnabled {
-		expectStats.EstimatedAverageObjectSizeBytes = 0
+	// count for resourceA should not include the objects for resourceB
+	// even though resourceA is a prefix of resourceB.
+	if int64(resourceACountExpected) != resourceACountGot {
+		t.Fatalf("store.Count for resource %s: expected %d but got %d", resourceA, resourceACountExpected, resourceACountGot)
 	}
-	if expectStats != stats {
-		t.Errorf("store.Stats: expected %+v but got %+v", expectStats, stats)
-	}
-}
-
-func objectSize(t *testing.T, codec runtime.Codec, obj runtime.Object, transformer value.Transformer) int64 {
-	data, err := runtime.Encode(codec, obj)
-	if err != nil {
-		t.Fatalf("Encode failed: %v", err)
-	}
-	data, err = transformer.TransformToStorage(t.Context(), data, value.DefaultContext{})
-	if err != nil {
-		t.Fatalf("Transform failed: %v", err)
-	}
-	return int64(len(data))
-}
-
-func RunTestListPaging(ctx context.Context, t *testing.T, store storage.Interface) {
-	out := &example.Pod{}
-	for i := 0; i < 4; i++ {
-		name := fmt.Sprintf("test-%d", i)
-		pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "paging"}}
-		key := computePodKey(pod)
-		if err := store.Create(ctx, key, pod, out, 0); err != nil {
-			t.Fatal(err)
-		}
-	}
-
-	var names []string
-	opts := storage.ListOptions{
-		Recursive: true,
-		Predicate: storage.SelectionPredicate{
-			Label: labels.Everything(),
-			Field: fields.Everything(),
-			Limit: 1,
-		},
-	}
-	calls := 0
-	for {
-		calls++
-		listOut := &example.PodList{}
-		err := store.GetList(ctx, "/pods/", opts, listOut)
-		if err != nil {
-			t.Fatalf("Unexpected error %s", err)
-		}
-		for _, item := range listOut.Items {
-			names = append(names, item.Name)
-		}
-		if listOut.Continue == "" {
-			break
-		}
-		if calls == 2 {
-			name := "test-5"
-			pod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "paging"}}
-			key := computePodKey(pod)
-			if err := store.Create(ctx, key, pod, out, 0); err != nil {
-				t.Fatal(err)
-			}
-		}
-		opts.Predicate.Continue = listOut.Continue
-	}
-	if calls != 4 {
-		t.Errorf("unexpected list invocations: %d", calls)
-	}
-	if !reflect.DeepEqual(names, []string{"test-0", "test-1", "test-2", "test-3"}) {
-		t.Errorf("unexpected items: %#v", names)
-	}
-}
-
-func RunTestNamespaceScopedList(ctx context.Context, t *testing.T, store storage.Interface) {
-	tests := []struct {
-		name               string
-		requestedNamespace string
-		recursive          bool
-		indexFields        []string
-		fieldSelector      func(namespace string) fields.Selector
-		inputPods          func(namespace string) []example.Pod
-		expectPods         func(namespace string) []example.Pod
-	}{
-		{
-			name:          "request without namespace, without field selector",
-			recursive:     true,
-			fieldSelector: func(namespace string) fields.Selector { return fields.Everything() },
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", "ns1"),
-					*baseNamespacedPod("foo2", "ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", "ns1"),
-					*baseNamespacedPod("foo2", "ns2"),
-				}
-			},
-		},
-		{
-			name:      "request without namespace, field selector with metadata.namespace",
-			recursive: true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{"metadata.namespace": namespace + "ns1"})
-			},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-				}
-			},
-		},
-		{
-			name:      "request without namespace, field selector with spec.nodename",
-			recursive: true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.ParseSelectorOrDie("spec.nodeName=bar1")
-			},
-			indexFields: []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns1", "bar1"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns1", "bar1"),
-				}
-			},
-		},
-		{
-			name:          "request without namespace, field selector with spec.nodename to filter out",
-			recursive:     true,
-			fieldSelector: func(namespace string) fields.Selector { return fields.ParseSelectorOrDie("spec.nodeName!=bar1") },
-			indexFields:   []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns1", "bar1"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar2"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, without field selector",
-			requestedNamespace: "ns1",
-			recursive:          true,
-			fieldSelector:      func(namespace string) fields.Selector { return fields.Everything() },
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, field selector with matched metadata.namespace",
-			requestedNamespace: "ns1",
-			recursive:          true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{"metadata.namespace": namespace + "ns1"})
-			},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, field selector with non-matched metadata.namespace",
-			requestedNamespace: "ns1",
-			recursive:          true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{"metadata.namespace": namespace + "ns2"})
-			},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPodUpdated("foo2", namespace+"ns1"),
-					*baseNamespacedPodUpdated("foo2", namespace+"ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod { return []example.Pod{} },
-		},
-		{
-			name:               "request with namespace, field selector with spec.nodename",
-			requestedNamespace: "ns1",
-			recursive:          true,
-			fieldSelector:      func(namespace string) fields.Selector { return fields.ParseSelectorOrDie("spec.nodeName=bar2") },
-			indexFields:        []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns1", "bar1"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns2", "bar2"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns1", "bar2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo2", namespace+"ns1", "bar2"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, field selector with spec.nodename to filter out",
-			requestedNamespace: "ns2",
-			recursive:          true,
-			fieldSelector:      func(namespace string) fields.Selector { return fields.ParseSelectorOrDie("spec.nodeName!=bar1") },
-			indexFields:        []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPodAssigned("foo3", namespace+"ns2", "bar1"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar2"),
-				}
-			},
-		},
-		{
-			name:          "request without namespace, field selector with metadata.name",
-			recursive:     true,
-			fieldSelector: func(namespace string) fields.Selector { return fields.ParseSelectorOrDie("metadata.name=foo1") },
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-				}
-			},
-		},
-		{
-			name:      "request without namespace, field selector with metadata.name and metadata.namespace",
-			recursive: true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{
-					"metadata.name":      "foo1",
-					"metadata.namespace": namespace + "ns1",
-				})
-			},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-				}
-			},
-		},
-		{
-			name:      "request without namespace, field selector with metadata.name and spec.nodeName",
-			recursive: true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{
-					"metadata.name": "foo1",
-					"spec.nodeName": "bar1",
-				})
-			},
-			indexFields: []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns1", "bar1"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns1", "bar1"),
-				}
-			},
-		},
-		{
-			name:      "request without namespace, field selector with metadata.name, and with spec.nodeName to filter out watch",
-			recursive: true,
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.AndSelectors(
-					fields.ParseSelectorOrDie("spec.nodeName!=bar1"),
-					fields.SelectorFromSet(fields.Set{"metadata.name": "foo1"}),
-				)
-			},
-			indexFields: []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns2", "bar1"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar1"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns3", "bar2"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns3", "bar2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns3", "bar2"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, with field selector metadata.name",
-			requestedNamespace: "ns1",
-			fieldSelector:      func(namespace string) fields.Selector { return fields.ParseSelectorOrDie("metadata.name=foo1") },
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPod("foo2", namespace+"ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, with field selector metadata.name and metadata.namespace",
-			requestedNamespace: "ns1",
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{
-					"metadata.name":      "foo1",
-					"metadata.namespace": namespace + "ns1",
-				})
-			},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPod("foo2", namespace+"ns2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, with field selector metadata.name, metadata.namespace and spec.nodename",
-			requestedNamespace: "ns2",
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.SelectorFromSet(fields.Set{
-					"metadata.name":      "foo2",
-					"metadata.namespace": namespace + "ns2",
-					"spec.nodeName":      "bar1",
-				})
-			},
-			indexFields: []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-					*baseNamespacedPod("foo1", namespace+"ns2"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar1"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns3", "bar1"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns3", "bar1"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar1"),
-				}
-			},
-		},
-		{
-			name:               "request with namespace, with field selector metadata.name, metadata.namespace, and with spec.nodename to filter out",
-			requestedNamespace: "ns2",
-			fieldSelector: func(namespace string) fields.Selector {
-				return fields.AndSelectors(
-					fields.ParseSelectorOrDie("spec.nodeName!=bar2"),
-					fields.SelectorFromSet(fields.Set{"metadata.name": "foo1", "metadata.namespace": namespace + "ns2"}),
-				)
-			},
-			indexFields: []string{"spec.nodeName"},
-			inputPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPod("foo1", namespace+"ns1"),
-					*baseNamespacedPod("foo2", namespace+"ns1"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns2", "bar1"),
-					*baseNamespacedPodAssigned("foo2", namespace+"ns2", "bar2"),
-					*baseNamespacedPodAssigned("foo1", namespace+"ns3", "bar2"),
-				}
-			},
-			expectPods: func(namespace string) []example.Pod {
-				return []example.Pod{
-					*baseNamespacedPodAssigned("foo1", namespace+"ns2", "bar1"),
-				}
-			},
-		},
-	}
-	for i, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			podNames := map[string]struct{}{}
-			namespace := fmt.Sprintf("t%d-", i)
-			for _, pod := range tt.inputPods(namespace) {
-				out := &example.Pod{}
-				key := computePodKey(&pod)
-				podNames[key] = struct{}{}
-				err := store.Create(ctx, key, &pod, out, 0)
-				if err != nil {
-					t.Fatalf("GuaranteedUpdate failed: %v", err)
-				}
-			}
-			opts := storage.ListOptions{
-				ResourceVersion: "",
-				Predicate:       CreatePodPredicate(tt.fieldSelector(namespace), true, tt.indexFields),
-				Recursive:       true,
-			}
-			listOut := &example.PodList{}
-			path := "/pods/"
-			if tt.requestedNamespace != "" {
-				path += namespace + tt.requestedNamespace
-			}
-			if err := store.GetList(ctx, path, opts, listOut); err != nil {
-				t.Errorf("Unexpected error: %v", err)
-			}
-			i := 0
-			for _, pod := range listOut.Items {
-				if _, found := podNames[computePodKey(&pod)]; !found {
-					continue
-				}
-				pod.ResourceVersion = ""
-				listOut.Items[i] = pod
-				i++
-			}
-			listOut.Items = listOut.Items[:i]
-
-			expectNoDiff(t, "incorrect list pods", tt.expectPods(namespace), listOut.Items)
-		})
-	}
-}
-
-func RunTestCompactRevision(ctx context.Context, t *testing.T, store storage.Interface, increaseRV IncreaseRVFunc, compact Compaction) {
-	listOut := &example.PodList{}
-	if err := store.GetList(ctx, "/pods/", storage.ListOptions{
-		Predicate: storage.Everything,
-		Recursive: true,
-	}, listOut); err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	currentRV, err := store.Versioner().ParseResourceVersion(listOut.ResourceVersion)
-	if err != nil {
-		t.Fatalf("Unexpected error: %v", err)
-	}
-	compactedRV := store.CompactRevision()
-	if compactedRV >= int64(currentRV) {
-		t.Fatalf("Expected current RV not be compacted, current: %d, compacted: %d", currentRV, compactedRV)
-	}
-	if err := store.GetList(ctx, "/pods/", storage.ListOptions{
-		Predicate:            storage.Everything,
-		Recursive:            true,
-		ResourceVersion:      listOut.ResourceVersion,
-		ResourceVersionMatch: metav1.ResourceVersionMatchExact,
-	}, listOut); err != nil {
-		t.Errorf("Unexpected error: %v", err)
-	}
-	increaseRV(ctx, t)
-	expectCompactedRV := currentRV + 1
-	compact(ctx, t, fmt.Sprintf("%d", expectCompactedRV))
-	if err := store.GetList(ctx, "/pods/", storage.ListOptions{
-		Predicate:            storage.Everything,
-		Recursive:            true,
-		ResourceVersion:      listOut.ResourceVersion,
-		ResourceVersionMatch: metav1.ResourceVersionMatchExact,
-	}, listOut); err == nil || !strings.Contains(err.Error(), "The resourceVersion for the provided list is too old") {
-		t.Errorf(`Expected "The resourceVersion for the provided list is too old", but got error: %v`, err)
-	}
-	compactedRV = store.CompactRevision()
-	if compactedRV != int64(expectCompactedRV) {
-		t.Errorf("CompactRevision()=%d, expected: %d", store.CompactRevision(), expectCompactedRV)
-	}
-}
-
-func RunTestKeySchema(ctx context.Context, t *testing.T, store storage.Interface) {
-	createObj := &example.Pod{}
-	createOut := &example.Pod{}
-	require.ErrorContains(t, store.Create(ctx, "", createObj, createOut, 0), "empty key")
-	require.ErrorContains(t, store.Create(ctx, "/", createObj, createOut, 0), "empty key")
-	require.ErrorContains(t, store.Create(ctx, ".", createObj, createOut, 0), "invalid key")
-	require.ErrorContains(t, store.Create(ctx, "..", createObj, createOut, 0), "invalid key")
-	require.ErrorContains(t, store.Create(ctx, "pods", createObj, createOut, 0), "lacks resource prefix")
-	require.ErrorContains(t, store.Create(ctx, "/pods", createObj, createOut, 0), "lacks resource prefix")
-	require.ErrorContains(t, store.Create(ctx, "/pods.apps", createObj, createOut, 0), "lacks resource prefix")
-	require.ErrorContains(t, store.Create(ctx, "/foo/", createObj, createOut, 0), "lacks resource prefix")
-	require.NoError(t, store.Create(ctx, "/pods/", createObj, createOut, 0))
-	require.NoError(t, store.Create(ctx, "/pods/name", createObj, createOut, 0))
-	require.NoError(t, store.Create(ctx, "/pods/namespace", createObj, createOut, 0))
-	require.NoError(t, store.Create(ctx, "/pods/namespace/name", createObj, createOut, 0))
-
-	listOut := &example.PodList{}
-	recursiveListOpts := storage.ListOptions{Predicate: storage.Everything, Recursive: true}
-	nonRecursiveListOpts := storage.ListOptions{Predicate: storage.Everything, Recursive: false}
-	require.ErrorContains(t, store.GetList(ctx, "", recursiveListOpts, listOut), "empty key")
-	require.ErrorContains(t, store.GetList(ctx, "/", recursiveListOpts, listOut), "empty key")
-	require.ErrorContains(t, store.GetList(ctx, ".", recursiveListOpts, listOut), "invalid key")
-	require.ErrorContains(t, store.GetList(ctx, "..", recursiveListOpts, listOut), "invalid key")
-	require.ErrorContains(t, store.GetList(ctx, "pods", recursiveListOpts, listOut), "lacks resource prefix")
-	require.ErrorContains(t, store.GetList(ctx, "/pods.apps", recursiveListOpts, listOut), "lacks resource prefix")
-	require.ErrorContains(t, store.GetList(ctx, "/foo/", recursiveListOpts, listOut), "lacks resource prefix")
-	require.ErrorContains(t, store.GetList(ctx, "/pods", nonRecursiveListOpts, listOut), "lacks resource prefix")
-	require.NoError(t, store.GetList(ctx, "/pods", recursiveListOpts, listOut))
-	require.NoError(t, store.GetList(ctx, "/pods/", recursiveListOpts, listOut))
-	require.NoError(t, store.GetList(ctx, "/pods/namespace", recursiveListOpts, listOut))
-	require.NoError(t, store.GetList(ctx, "/pods/namespace/name", recursiveListOpts, listOut))
-
-	getOut := &example.Pod{}
-	getOpts := storage.GetOptions{}
-	require.ErrorContains(t, store.Get(ctx, "", getOpts, getOut), "empty key")
-	require.ErrorContains(t, store.Get(ctx, "/", getOpts, getOut), "empty key")
-	require.ErrorContains(t, store.Get(ctx, ".", getOpts, getOut), "invalid key")
-	require.ErrorContains(t, store.Get(ctx, "..", getOpts, getOut), "invalid key")
-	require.ErrorContains(t, store.Get(ctx, "pods", getOpts, getOut), "lacks resource prefix")
-	require.ErrorContains(t, store.Get(ctx, "/pods", getOpts, getOut), "lacks resource prefix")
-	require.ErrorContains(t, store.Get(ctx, "/pods.apps", getOpts, getOut), "lacks resource prefix")
-	require.ErrorContains(t, store.Get(ctx, "/foo/", getOpts, getOut), "lacks resource prefix")
-	require.NoError(t, store.Get(ctx, "/pods/", getOpts, getOut))
-	require.NoError(t, store.Get(ctx, "/pods/namespace", getOpts, getOut))
-	require.NoError(t, store.Get(ctx, "/pods/namespace/name", getOpts, getOut))
-
-	_, err := store.Watch(ctx, "", recursiveListOpts)
-	require.ErrorContains(t, err, "empty key")
-	_, err = store.Watch(ctx, "/", recursiveListOpts)
-	require.ErrorContains(t, err, "empty key")
-	_, err = store.Watch(ctx, ".", recursiveListOpts)
-	require.ErrorContains(t, err, "invalid key")
-	_, err = store.Watch(ctx, "..", recursiveListOpts)
-	require.ErrorContains(t, err, "invalid key")
-	_, err = store.Watch(ctx, "pods", recursiveListOpts)
-	require.ErrorContains(t, err, "lacks resource prefix")
-	_, err = store.Watch(ctx, "/pods.apps", recursiveListOpts)
-	require.ErrorContains(t, err, "lacks resource prefix")
-	_, err = store.Watch(ctx, "/foo/", recursiveListOpts)
-	require.ErrorContains(t, err, "lacks resource prefix")
-	_, err = store.Watch(ctx, "/pods", nonRecursiveListOpts)
-	require.ErrorContains(t, err, "lacks resource prefix")
-	w, err := store.Watch(ctx, "/pods", recursiveListOpts)
-	require.NoError(t, err)
-	w.Stop()
-	require.NoError(t, err)
-	w.Stop()
-	w, err = store.Watch(ctx, "/pods/namespace", recursiveListOpts)
-	require.NoError(t, err)
-	w.Stop()
-	w, err = store.Watch(ctx, "/pods/namespace/name", recursiveListOpts)
-	require.NoError(t, err)
-	w.Stop()
-
-	updateIn := &example.Pod{}
-	updateOut := &example.Pod{}
-	updateFunc := func(input runtime.Object, res storage.ResponseMeta) (output runtime.Object, ttl *uint64, err error) {
-		return updateIn, nil, nil
-	}
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "", updateOut, false, nil, updateFunc, nil), "empty key")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "/", updateOut, false, nil, updateFunc, nil), "empty key")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, ".", updateOut, false, nil, updateFunc, nil), "invalid key")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "..", updateOut, false, nil, updateFunc, nil), "invalid key")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "pods", updateOut, false, nil, updateFunc, nil), "lacks resource prefix")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "/pods", updateOut, false, nil, updateFunc, nil), "lacks resource prefix")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "/pods.apps", updateOut, false, nil, updateFunc, nil), "lacks resource prefix")
-	require.ErrorContains(t, store.GuaranteedUpdate(ctx, "/foo/", updateOut, false, nil, updateFunc, nil), "lacks resource prefix")
-	require.NoError(t, store.GuaranteedUpdate(ctx, "/pods/", updateOut, false, nil, updateFunc, nil))
-	require.NoError(t, store.GuaranteedUpdate(ctx, "/pods/namespace", updateOut, false, nil, updateFunc, nil))
-	require.NoError(t, store.GuaranteedUpdate(ctx, "/pods/namespace/name", updateOut, false, nil, updateFunc, nil))
-
-	deleteOut := &example.Pod{}
-	deleteFunc := func(ctx context.Context, obj runtime.Object) error {
-		return nil
-	}
-	deleteOpts := storage.DeleteOptions{}
-	require.ErrorContains(t, store.Delete(ctx, "", deleteOut, nil, deleteFunc, nil, deleteOpts), "empty key")
-	require.ErrorContains(t, store.Delete(ctx, "/", deleteOut, nil, deleteFunc, nil, deleteOpts), "empty key")
-	require.ErrorContains(t, store.Delete(ctx, ".", deleteOut, nil, deleteFunc, nil, deleteOpts), "invalid key")
-	require.ErrorContains(t, store.Delete(ctx, "..", deleteOut, nil, deleteFunc, nil, deleteOpts), "invalid key")
-	require.ErrorContains(t, store.Delete(ctx, "pods", deleteOut, nil, deleteFunc, nil, deleteOpts), "lacks resource prefix")
-	require.ErrorContains(t, store.Delete(ctx, "/pods", deleteOut, nil, deleteFunc, nil, deleteOpts), "lacks resource prefix")
-	require.ErrorContains(t, store.Delete(ctx, "/pods.apps", deleteOut, nil, deleteFunc, nil, deleteOpts), "lacks resource prefix")
-	require.ErrorContains(t, store.Delete(ctx, "/foo", deleteOut, nil, deleteFunc, nil, deleteOpts), "lacks resource prefix")
-	require.NoError(t, store.Delete(ctx, "/pods/", deleteOut, nil, deleteFunc, nil, deleteOpts))
-	require.NoError(t, store.Delete(ctx, "/pods/namespace", deleteOut, nil, deleteFunc, nil, deleteOpts))
-	require.NoError(t, store.Delete(ctx, "/pods/namespace/name", deleteOut, nil, deleteFunc, nil, deleteOpts))
-}
-
-func mustParseResourceVersion(t *testing.T, resourceVersion string) int64 {
-	t.Helper()
-	versioner := storage.APIObjectVersioner{}
-	rv, err := versioner.ParseResourceVersion(resourceVersion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return int64(rv)
 }

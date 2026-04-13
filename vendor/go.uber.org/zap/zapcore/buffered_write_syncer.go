@@ -43,37 +43,6 @@ const (
 //
 // BufferedWriteSyncer is safe for concurrent use. You don't need to use
 // zapcore.Lock for WriteSyncers with BufferedWriteSyncer.
-//
-// To set up a BufferedWriteSyncer, construct a WriteSyncer for your log
-// destination (*os.File is a valid WriteSyncer), wrap it with
-// BufferedWriteSyncer, and defer a Stop() call for when you no longer need the
-// object.
-//
-//	 func main() {
-//	   ws := ... // your log destination
-//	   bws := &zapcore.BufferedWriteSyncer{WS: ws}
-//	   defer bws.Stop()
-//
-//	   // ...
-//	   core := zapcore.NewCore(enc, bws, lvl)
-//	   logger := zap.New(core)
-//
-//	   // ...
-//	}
-//
-// By default, a BufferedWriteSyncer will buffer up to 256 kilobytes of logs,
-// waiting at most 30 seconds between flushes.
-// You can customize these parameters by setting the Size or FlushInterval
-// fields.
-// For example, the following buffers up to 512 kB of logs before flushing them
-// to Stderr, with a maximum of one minute between each flush.
-//
-//	ws := &BufferedWriteSyncer{
-//	  WS:            os.Stderr,
-//	  Size:          512 * 1024, // 512 kB
-//	  FlushInterval: time.Minute,
-//	}
-//	defer ws.Stop()
 type BufferedWriteSyncer struct {
 	// WS is the WriteSyncer around which BufferedWriteSyncer will buffer
 	// writes.
@@ -188,33 +157,32 @@ func (s *BufferedWriteSyncer) flushLoop() {
 // Stop closes the buffer, cleans up background goroutines, and flushes
 // remaining unwritten data.
 func (s *BufferedWriteSyncer) Stop() (err error) {
+	var stopped bool
+
 	// Critical section.
-	stopped := func() bool {
+	func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 
 		if !s.initialized {
-			return false
+			return
 		}
 
-		if s.stopped {
-			return false
+		stopped = s.stopped
+		if stopped {
+			return
 		}
 		s.stopped = true
 
 		s.ticker.Stop()
 		close(s.stop) // tell flushLoop to stop
-		return true
+		<-s.done      // and wait until it has
 	}()
 
-	// Not initialized, or already stopped, no need for any cleanup.
+	// Don't call Sync on consecutive Stops.
 	if !stopped {
-		return
+		err = s.Sync()
 	}
 
-	// Wait for flushLoop to end outside of the lock, as it may need the lock to complete.
-	// See https://github.com/uber-go/zap/issues/1428 for details.
-	<-s.done
-
-	return s.Sync()
+	return err
 }

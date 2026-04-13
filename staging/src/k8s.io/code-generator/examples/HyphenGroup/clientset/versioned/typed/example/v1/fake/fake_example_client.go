@@ -29,11 +29,11 @@ type FakeExampleGroupV1 struct {
 }
 
 func (c *FakeExampleGroupV1) ClusterTestTypes() v1.ClusterTestTypeInterface {
-	return newFakeClusterTestTypes(c)
+	return &FakeClusterTestTypes{c}
 }
 
 func (c *FakeExampleGroupV1) TestTypes(namespace string) v1.TestTypeInterface {
-	return newFakeTestTypes(c, namespace)
+	return &FakeTestTypes{c, namespace}
 }
 
 // RESTClient returns a RESTClient that is used to communicate

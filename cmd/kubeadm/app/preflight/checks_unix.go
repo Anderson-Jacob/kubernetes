@@ -1,4 +1,5 @@
 //go:build !windows
+// +build !windows
 
 /*
 Copyright 2017 The Kubernetes Authors.
@@ -21,7 +22,7 @@ package preflight
 import (
 	"os"
 
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	"github.com/pkg/errors"
 )
 
 // Check validates if an user has elevated (root) privileges.

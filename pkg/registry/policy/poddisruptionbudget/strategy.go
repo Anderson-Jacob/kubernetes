@@ -20,7 +20,6 @@ import (
 	"context"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	metav1validation "k8s.io/apimachinery/pkg/apis/meta/v1/validation"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -29,7 +28,7 @@ import (
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	"k8s.io/kubernetes/pkg/apis/policy"
 	"k8s.io/kubernetes/pkg/apis/policy/validation"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v4/fieldpath"
 )
 
 // podDisruptionBudgetStrategy implements verification logic for PodDisruptionBudgets.
@@ -88,10 +87,7 @@ func (podDisruptionBudgetStrategy) PrepareForUpdate(ctx context.Context, obj, ol
 // Validate validates a new PodDisruptionBudget.
 func (podDisruptionBudgetStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
 	podDisruptionBudget := obj.(*policy.PodDisruptionBudget)
-	opts := validation.PodDisruptionBudgetValidationOptions{
-		AllowInvalidLabelValueInSelector: false,
-	}
-	return validation.ValidatePodDisruptionBudget(podDisruptionBudget, opts)
+	return validation.ValidatePodDisruptionBudget(podDisruptionBudget)
 }
 
 // WarningsOnCreate returns warnings for the creation of the given object.
@@ -110,10 +106,7 @@ func (podDisruptionBudgetStrategy) AllowCreateOnUpdate() bool {
 
 // ValidateUpdate is the default update validation for an end user.
 func (podDisruptionBudgetStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
-	opts := validation.PodDisruptionBudgetValidationOptions{
-		AllowInvalidLabelValueInSelector: hasInvalidLabelValueInLabelSelector(old.(*policy.PodDisruptionBudget)),
-	}
-	return validation.ValidatePodDisruptionBudget(obj.(*policy.PodDisruptionBudget), opts)
+	return validation.ValidatePodDisruptionBudget(obj.(*policy.PodDisruptionBudget))
 }
 
 // WarningsOnUpdate returns warnings for the given update.
@@ -173,12 +166,4 @@ func (podDisruptionBudgetStatusStrategy) ValidateUpdate(ctx context.Context, obj
 // WarningsOnUpdate returns warnings for the given update.
 func (podDisruptionBudgetStatusStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
 	return nil
-}
-
-func hasInvalidLabelValueInLabelSelector(pdb *policy.PodDisruptionBudget) bool {
-	if pdb.Spec.Selector != nil {
-		labelSelectorValidationOptions := metav1validation.LabelSelectorValidationOptions{AllowInvalidLabelValueInSelector: false}
-		return len(metav1validation.ValidateLabelSelector(pdb.Spec.Selector, labelSelectorValidationOptions, nil)) > 0
-	}
-	return false
 }

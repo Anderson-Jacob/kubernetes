@@ -17,6 +17,7 @@ package interpreter
 import (
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/google/cel-go/common/types/ref"
 )
@@ -27,7 +28,7 @@ import (
 type Activation interface {
 	// ResolveName returns a value from the activation by qualified name, or false if the name
 	// could not be found.
-	ResolveName(name string) (any, bool)
+	ResolveName(name string) (interface{}, bool)
 
 	// Parent returns the parent of the current activation, may be nil.
 	// If non-nil, the parent will be searched during resolve calls.
@@ -42,23 +43,23 @@ func EmptyActivation() Activation {
 // emptyActivation is a variable-free activation.
 type emptyActivation struct{}
 
-func (emptyActivation) ResolveName(string) (any, bool) { return nil, false }
-func (emptyActivation) Parent() Activation             { return nil }
+func (emptyActivation) ResolveName(string) (interface{}, bool) { return nil, false }
+func (emptyActivation) Parent() Activation                     { return nil }
 
 // NewActivation returns an activation based on a map-based binding where the map keys are
 // expected to be qualified names used with ResolveName calls.
 //
-// The input `bindings` may either be of type `Activation` or `map[string]any`.
+// The input `bindings` may either be of type `Activation` or `map[string]interface{}`.
 //
 // Lazy bindings may be supplied within the map-based input in either of the following forms:
-// - func() any
+// - func() interface{}
 // - func() ref.Val
 //
 // The output of the lazy binding will overwrite the variable reference in the internal map.
 //
 // Values which are not represented as ref.Val types on input may be adapted to a ref.Val using
-// the types.Adapter configured in the environment.
-func NewActivation(bindings any) (Activation, error) {
+// the ref.TypeAdapter configured in the environment.
+func NewActivation(bindings interface{}) (Activation, error) {
 	if bindings == nil {
 		return nil, errors.New("bindings must be non-nil")
 	}
@@ -66,7 +67,7 @@ func NewActivation(bindings any) (Activation, error) {
 	if isActivation {
 		return a, nil
 	}
-	m, isMap := bindings.(map[string]any)
+	m, isMap := bindings.(map[string]interface{})
 	if !isMap {
 		return nil, fmt.Errorf(
 			"activation input must be an activation or map[string]interface: got %T",
@@ -80,7 +81,7 @@ func NewActivation(bindings any) (Activation, error) {
 // Named bindings may lazily supply values by providing a function which accepts no arguments and
 // produces an interface value.
 type mapActivation struct {
-	bindings map[string]any
+	bindings map[string]interface{}
 }
 
 // Parent implements the Activation interface method.
@@ -89,7 +90,7 @@ func (a *mapActivation) Parent() Activation {
 }
 
 // ResolveName implements the Activation interface method.
-func (a *mapActivation) ResolveName(name string) (any, bool) {
+func (a *mapActivation) ResolveName(name string) (interface{}, bool) {
 	obj, found := a.bindings[name]
 	if !found {
 		return nil, false
@@ -99,7 +100,7 @@ func (a *mapActivation) ResolveName(name string) (any, bool) {
 		obj = fn()
 		a.bindings[name] = obj
 	}
-	fnRaw, isLazy := obj.(func() any)
+	fnRaw, isLazy := obj.(func() interface{})
 	if isLazy {
 		obj = fnRaw()
 		a.bindings[name] = obj
@@ -120,7 +121,7 @@ func (a *hierarchicalActivation) Parent() Activation {
 }
 
 // ResolveName implements the Activation interface method.
-func (a *hierarchicalActivation) ResolveName(name string) (any, bool) {
+func (a *hierarchicalActivation) ResolveName(name string) (interface{}, bool) {
 	if object, found := a.child.ResolveName(name); found {
 		return object, found
 	}
@@ -137,8 +138,8 @@ func NewHierarchicalActivation(parent Activation, child Activation) Activation {
 // representing field and index operations that should result in a 'types.Unknown' result.
 //
 // The `bindings` value may be any value type supported by the interpreter.NewActivation call,
-// but is typically either an existing Activation or map[string]any.
-func NewPartialActivation(bindings any,
+// but is typically either an existing Activation or map[string]interface{}.
+func NewPartialActivation(bindings interface{},
 	unknowns ...*AttributePattern) (PartialActivation, error) {
 	a, err := NewActivation(bindings)
 	if err != nil {
@@ -156,12 +157,6 @@ type PartialActivation interface {
 	UnknownAttributePatterns() []*AttributePattern
 }
 
-// partialActivationConverter indicates whether an Activation implementation supports conversion to a PartialActivation
-type partialActivationConverter interface {
-	// AsPartialActivation converts the current activation to a PartialActivation
-	AsPartialActivation() (PartialActivation, bool)
-}
-
 // partActivation is the default implementations of the PartialActivation interface.
 type partActivation struct {
 	Activation
@@ -173,20 +168,34 @@ func (a *partActivation) UnknownAttributePatterns() []*AttributePattern {
 	return a.unknowns
 }
 
-// AsPartialActivation returns the partActivation as a PartialActivation interface.
-func (a *partActivation) AsPartialActivation() (PartialActivation, bool) {
-	return a, true
+// varActivation represents a single mutable variable binding.
+//
+// This activation type should only be used within folds as the fold loop controls the object
+// life-cycle.
+type varActivation struct {
+	parent Activation
+	name   string
+	val    ref.Val
 }
 
-// AsPartialActivation walks the activation hierarchy and returns the first PartialActivation, if found.
-func AsPartialActivation(vars Activation) (PartialActivation, bool) {
-	// Only internal activation instances may implement this interface
-	if pv, ok := vars.(partialActivationConverter); ok {
-		return pv.AsPartialActivation()
-	}
-	// Since Activations may be hierarchical, test whether a parent converts to a PartialActivation
-	if vars.Parent() != nil {
-		return AsPartialActivation(vars.Parent())
-	}
-	return nil, false
+// Parent implements the Activation interface method.
+func (v *varActivation) Parent() Activation {
+	return v.parent
 }
+
+// ResolveName implements the Activation interface method.
+func (v *varActivation) ResolveName(name string) (interface{}, bool) {
+	if name == v.name {
+		return v.val, true
+	}
+	return v.parent.ResolveName(name)
+}
+
+var (
+	// pool of var activations to reduce allocations during folds.
+	varActivationPool = &sync.Pool{
+		New: func() interface{} {
+			return &varActivation{}
+		},
+	}
+)

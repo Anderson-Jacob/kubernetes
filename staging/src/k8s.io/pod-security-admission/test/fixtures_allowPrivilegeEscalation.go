@@ -19,7 +19,7 @@ package test
 import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/pod-security-admission/api"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 /*
@@ -33,7 +33,7 @@ containerFields: []string{
 
 func init() {
 	fixtureData_1_8 := fixtureGenerator{
-		generatePass: func(p *corev1.Pod, _ api.Level) []*corev1.Pod {
+		generatePass: func(p *corev1.Pod) []*corev1.Pod {
 			// minimal valid pod already captures all valid combinations
 			return nil
 		},
@@ -44,11 +44,11 @@ func init() {
 			return []*corev1.Pod{
 				// explicit true
 				tweak(p, func(p *corev1.Pod) {
-					p.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = ptr.To(true)
+					p.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = pointer.BoolPtr(true)
 				}),
 				// ensure initContainers are checked
 				tweak(p, func(p *corev1.Pod) {
-					p.Spec.InitContainers[0].SecurityContext.AllowPrivilegeEscalation = ptr.To(true)
+					p.Spec.InitContainers[0].SecurityContext.AllowPrivilegeEscalation = pointer.BoolPtr(true)
 				}),
 				// nil AllowPrivilegeEscalation
 				tweak(p, func(p *corev1.Pod) { p.Spec.Containers[0].SecurityContext.AllowPrivilegeEscalation = nil }),

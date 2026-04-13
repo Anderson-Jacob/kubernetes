@@ -1,4 +1,5 @@
 //go:build windows
+// +build windows
 
 /*
 Copyright 2017 The Kubernetes Authors.
@@ -28,11 +29,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/Microsoft/hnslib"
-	"github.com/Microsoft/hnslib/hcn"
-
+	"github.com/Microsoft/hcsshim"
+	"github.com/Microsoft/hcsshim/hcn"
 	v1 "k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	apiutil "k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -40,28 +41,49 @@ import (
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/proxy"
 	"k8s.io/kubernetes/pkg/proxy/apis/config"
+	proxyconfig "k8s.io/kubernetes/pkg/proxy/config"
 	"k8s.io/kubernetes/pkg/proxy/healthcheck"
 	"k8s.io/kubernetes/pkg/proxy/metaproxier"
 	"k8s.io/kubernetes/pkg/proxy/metrics"
-	"k8s.io/kubernetes/pkg/proxy/runner"
-	proxyutil "k8s.io/kubernetes/pkg/proxy/util"
+	"k8s.io/kubernetes/pkg/util/async"
 	netutils "k8s.io/utils/net"
 )
 
-type HostMacProvider interface {
-	GetHostMac(nodeIP net.IP) string
+// KernelCompatTester tests whether the required kernel capabilities are
+// present to run the windows kernel proxier.
+type KernelCompatTester interface {
+	IsCompatible() error
+}
+
+// CanUseWinKernelProxier returns true if we should use the Kernel Proxier
+// instead of the "classic" userspace Proxier.  This is determined by checking
+// the windows kernel version and for the existence of kernel features.
+func CanUseWinKernelProxier(kcompat KernelCompatTester) (bool, error) {
+	// Check that the kernel supports what we need.
+	if err := kcompat.IsCompatible(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+type WindowsKernelCompatTester struct{}
+
+// IsCompatible returns true if winkernel can support this mode of proxy
+func (lkct WindowsKernelCompatTester) IsCompatible() error {
+	_, err := hcsshim.HNSListPolicyListRequest()
+	if err != nil {
+		return fmt.Errorf("Windows kernel is not compatible for Kernel mode")
+	}
+	return nil
 }
 
 type externalIPInfo struct {
 	ip    string
 	hnsID string
-}
-
-func (info externalIPInfo) String() string {
-	return fmt.Sprintf("HnsID:%s, IP:%s", info.hnsID, info.ip)
 }
 
 type loadBalancerIngressInfo struct {
@@ -70,19 +92,8 @@ type loadBalancerIngressInfo struct {
 	healthCheckHnsID string
 }
 
-func (info loadBalancerIngressInfo) String() string {
-	if len(info.healthCheckHnsID) > 0 {
-		return fmt.Sprintf("HealthCheckHnsID:%s, IP:%s", info.healthCheckHnsID, info.ip)
-	}
-	return fmt.Sprintf("HnsID:%s, IP:%s", info.hnsID, info.ip)
-}
-
 type loadBalancerInfo struct {
 	hnsID string
-}
-
-func (info loadBalancerInfo) String() string {
-	return fmt.Sprintf("HnsID:%s", info.hnsID)
 }
 
 type loadBalancerIdentifier struct {
@@ -91,17 +102,11 @@ type loadBalancerIdentifier struct {
 	externalPort  uint16
 	vip           string
 	endpointsHash [20]byte
-	isIPv6        bool // isIPv6 flag makes the identifier unique per IP family. In a dualstack etp:local service, nodeport lb will be configured with empty vip, same port and protocol. Since ids of only localendpoints (both ipv4 and v6 ips present in same object) are considered for ep hash, endpointsHash will also be same.
-}
-
-func (info loadBalancerIdentifier) String() string {
-	return fmt.Sprintf("VIP:%s, Protocol:%d, InternalPort:%d, ExternalPort:%d", info.vip, info.protocol, info.internalPort, info.externalPort)
 }
 
 type loadBalancerFlags struct {
 	isILB           bool
 	isDSR           bool
-	isVipExternalIP bool
 	localRoutedVIP  bool
 	useMUX          bool
 	preserveDIP     bool
@@ -118,26 +123,10 @@ type serviceInfo struct {
 	hnsID                  string
 	nodePorthnsID          string
 	policyApplied          bool
-	remoteEndpoint         *endpointInfo
+	remoteEndpoint         *endpointsInfo
 	hns                    HostNetworkService
 	preserveDIP            bool
 	localTrafficDSR        bool
-	internalTrafficLocal   bool
-	winProxyOptimization   bool
-}
-
-func (info serviceInfo) String() string {
-	svcInfoStr := fmt.Sprintf("HnsID:%s, TargetPort:%d", info.hnsID, info.targetPort)
-	if info.nodePorthnsID != "" {
-		svcInfoStr = fmt.Sprintf("%s, NodePortHnsID:%s", svcInfoStr, info.nodePorthnsID)
-	}
-	if len(info.externalIPs) > 0 {
-		svcInfoStr = fmt.Sprintf("%s, ExternalIPs:%v", svcInfoStr, info.externalIPs)
-	}
-	if len(info.loadBalancerIngressIPs) > 0 {
-		svcInfoStr = fmt.Sprintf("%s, IngressIPs:%v", svcInfoStr, info.loadBalancerIngressIPs)
-	}
-	return svcInfoStr
 }
 
 type hnsNetworkInfo struct {
@@ -154,63 +143,17 @@ type remoteSubnetInfo struct {
 	drMacAddress      string
 }
 
-const (
-	NETWORK_TYPE_OVERLAY = "overlay"
-	// MAX_COUNT_STALE_LOADBALANCERS is the maximum number of stale loadbalancers which cleanedup in single syncproxyrules.
-	// If there are more stale loadbalancers to clean, it will go to next iteration of syncproxyrules.
-	MAX_COUNT_STALE_LOADBALANCERS = 20
-)
+const NETWORK_TYPE_OVERLAY = "overlay"
 
-func newHostNetworkService(hcnImpl HcnService) (HostNetworkService, hcn.SupportedFeatures) {
+func newHostNetworkService() (HostNetworkService, hcn.SupportedFeatures) {
 	var h HostNetworkService
-	supportedFeatures := hcnImpl.GetSupportedFeatures()
-	klog.V(3).InfoS("HNS Supported features", "hnsSupportedFeatures", supportedFeatures)
+	supportedFeatures := hcn.GetSupportedFeatures()
 	if supportedFeatures.Api.V2 {
-		h = hns{
-			hcn: hcnImpl,
-		}
+		h = hns{}
 	} else {
 		panic("Windows HNS Api V2 required. This version of windows does not support API V2")
 	}
 	return h, supportedFeatures
-}
-
-// logFormattedEndpoints will log all endpoints and its states which are taking part in endpointmap change.
-// This mostly for debugging purpose and verbosity is set to 5.
-func logFormattedEndpoints(logMsg string, logLevel klog.Level, svcPortName proxy.ServicePortName, eps []proxy.Endpoint) {
-	if klog.V(logLevel).Enabled() {
-		var epInfo string
-		for _, v := range eps {
-			epInfo = epInfo + fmt.Sprintf("\n  %s={Ready:%v,Serving:%v,Terminating:%v,IsRemote:%v}", v.String(), v.IsReady(), v.IsServing(), v.IsTerminating(), !v.IsLocal())
-		}
-		klog.V(logLevel).InfoS(logMsg, "svcPortName", svcPortName, "endpoints", epInfo)
-	}
-}
-
-// This will cleanup stale load balancers which are pending delete
-// in last iteration. This function will act like a self healing of stale
-// loadbalancer entries.
-func (proxier *Proxier) cleanupStaleLoadbalancers() {
-	i := 0
-	countStaleLB := len(proxier.mapStaleLoadbalancers)
-	if countStaleLB == 0 {
-		return
-	}
-	klog.V(3).InfoS("Cleanup of stale loadbalancers triggered", "LB Count", countStaleLB)
-	for lbID := range proxier.mapStaleLoadbalancers {
-		i++
-		if err := proxier.hns.deleteLoadBalancer(lbID); err == nil {
-			delete(proxier.mapStaleLoadbalancers, lbID)
-		}
-		if i == MAX_COUNT_STALE_LOADBALANCERS {
-			// The remaining stale loadbalancers will be cleaned up in next iteration
-			break
-		}
-	}
-	countStaleLB = len(proxier.mapStaleLoadbalancers)
-	if countStaleLB > 0 {
-		klog.V(3).InfoS("Stale loadbalancers still remaining", "LB Count", countStaleLB, "stale_lb_ids", proxier.mapStaleLoadbalancers)
-	}
 }
 
 func getNetworkName(hnsNetworkName string) (string, error) {
@@ -238,8 +181,51 @@ func isOverlay(hnsNetworkInfo *hnsNetworkInfo) bool {
 	return strings.EqualFold(hnsNetworkInfo.networkType, NETWORK_TYPE_OVERLAY)
 }
 
+// StackCompatTester tests whether the required kernel and network are dualstack capable
+type StackCompatTester interface {
+	DualStackCompatible(networkName string) bool
+}
+
+type DualStackCompatTester struct{}
+
+func (t DualStackCompatTester) DualStackCompatible(networkName string) bool {
+	// First tag of hcsshim that has a proper check for dual stack support is v0.8.22 due to a bug.
+	if err := hcn.IPv6DualStackSupported(); err != nil {
+		// Hcn *can* fail the query to grab the version of hcn itself (which this call will do internally before parsing
+		// to see if dual stack is supported), but the only time this can happen, at least that can be discerned, is if the host
+		// is pre-1803 and hcn didn't exist. hcsshim should truthfully return a known error if this happened that we can
+		// check against, and the case where 'err != this known error' would be the 'this feature isn't supported' case, as is being
+		// used here. For now, seeming as how nothing before ws2019 (1809) is listed as supported for k8s we can pretty much assume
+		// any error here isn't because the query failed, it's just that dualstack simply isn't supported on the host. With all
+		// that in mind, just log as info and not error to let the user know we're falling back.
+		klog.InfoS("This version of Windows does not support dual-stack, falling back to single-stack", "err", err.Error())
+		return false
+	}
+
+	// check if network is using overlay
+	hns, _ := newHostNetworkService()
+	networkName, err := getNetworkName(networkName)
+	if err != nil {
+		klog.ErrorS(err, "Unable to determine dual-stack status, falling back to single-stack")
+		return false
+	}
+	networkInfo, err := getNetworkInfo(hns, networkName)
+	if err != nil {
+		klog.ErrorS(err, "Unable to determine dual-stack status, falling back to single-stack")
+		return false
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.WinOverlay) && isOverlay(networkInfo) {
+		// Overlay (VXLAN) networks on Windows do not support dual-stack networking today
+		klog.InfoS("Winoverlay does not support dual-stack, falling back to single-stack")
+		return false
+	}
+
+	return true
+}
+
 // internal struct for endpoints information
-type endpointInfo struct {
+type endpointsInfo struct {
 	ip              string
 	port            uint16
 	isLocal         bool
@@ -256,48 +242,58 @@ type endpointInfo struct {
 }
 
 // String is part of proxy.Endpoint interface.
-func (info endpointInfo) String() string {
-	return fmt.Sprintf("HnsID:%s, Address:%s", info.hnsID, net.JoinHostPort(info.ip, strconv.Itoa(int(info.port))))
+func (info *endpointsInfo) String() string {
+	return net.JoinHostPort(info.ip, strconv.Itoa(int(info.port)))
 }
 
-// IsLocal is part of proxy.Endpoint interface.
-func (info *endpointInfo) IsLocal() bool {
+// GetIsLocal is part of proxy.Endpoint interface.
+func (info *endpointsInfo) GetIsLocal() bool {
 	return info.isLocal
 }
 
 // IsReady returns true if an endpoint is ready and not terminating.
-func (info *endpointInfo) IsReady() bool {
+func (info *endpointsInfo) IsReady() bool {
 	return info.ready
 }
 
 // IsServing returns true if an endpoint is ready, regardless of it's terminating state.
-func (info *endpointInfo) IsServing() bool {
+func (info *endpointsInfo) IsServing() bool {
 	return info.serving
 }
 
 // IsTerminating returns true if an endpoint is terminating.
-func (info *endpointInfo) IsTerminating() bool {
+func (info *endpointsInfo) IsTerminating() bool {
 	return info.terminating
 }
 
-// ZoneHints returns the zone hints for the endpoint.
-func (info *endpointInfo) ZoneHints() sets.Set[string] {
-	return sets.Set[string]{}
-}
-
-// NodeHints returns the node hints for the endpoint.
-func (info *endpointInfo) NodeHints() sets.Set[string] {
-	return sets.Set[string]{}
+// GetZoneHint returns the zone hint for the endpoint.
+func (info *endpointsInfo) GetZoneHints() sets.String {
+	return sets.String{}
 }
 
 // IP returns just the IP part of the endpoint, it's a part of proxy.Endpoint interface.
-func (info *endpointInfo) IP() string {
+func (info *endpointsInfo) IP() string {
 	return info.ip
 }
 
 // Port returns just the Port part of the endpoint.
-func (info *endpointInfo) Port() int {
-	return int(info.port)
+func (info *endpointsInfo) Port() (int, error) {
+	return int(info.port), nil
+}
+
+// Equal is part of proxy.Endpoint interface.
+func (info *endpointsInfo) Equal(other proxy.Endpoint) bool {
+	return info.String() == other.String() && info.GetIsLocal() == other.GetIsLocal()
+}
+
+// GetNodeName returns the NodeName for this endpoint.
+func (info *endpointsInfo) GetNodeName() string {
+	return ""
+}
+
+// GetZone returns the Zone for this endpoint.
+func (info *endpointsInfo) GetZone() string {
+	return ""
 }
 
 // Uses mac prefix and IPv4 address to return a mac address
@@ -315,43 +311,17 @@ func conjureMac(macPrefix string, ip net.IP) string {
 	return "02-11-22-33-44-55"
 }
 
-// This will keep the track of all terminated endpoints.
-// This is done by adding the endpoints from old endpoint map and removing the endpoints from new endpoint map.
-// This way, we have entries which are only present in old endpoint map and not in new endpoint map.
-func (proxier *Proxier) updateTerminatedEndpoints(eps []proxy.Endpoint, isOldEndpointsMap bool) {
-	for _, ep := range eps {
-		if !ep.IsLocal() {
-			if isOldEndpointsMap {
-				proxier.terminatedEndpoints[ep.IP()] = true
-			} else {
-				delete(proxier.terminatedEndpoints, ep.IP())
-			}
-		}
-	}
-}
-
 func (proxier *Proxier) endpointsMapChange(oldEndpointsMap, newEndpointsMap proxy.EndpointsMap) {
-	// This will optimize remote endpoint and loadbalancer deletion based on the annotation
-	var svcPortMap = make(map[proxy.ServicePortName]bool)
-
-	var logLevel klog.Level = 5
-	for svcPortName, eps := range oldEndpointsMap {
-		logFormattedEndpoints("endpointsMapChange oldEndpointsMap", logLevel, svcPortName, eps)
-		svcPortMap[svcPortName] = true
-		proxier.updateTerminatedEndpoints(eps, true)
-		proxier.onEndpointsMapChange(&svcPortName, false)
+	for svcPortName := range oldEndpointsMap {
+		proxier.onEndpointsMapChange(&svcPortName)
 	}
 
-	for svcPortName, eps := range newEndpointsMap {
-		logFormattedEndpoints("endpointsMapChange newEndpointsMap", logLevel, svcPortName, eps)
-		// redundantCleanup true means cleanup is called second time on the same svcPort
-		proxier.updateTerminatedEndpoints(eps, false)
-		redundantCleanup := svcPortMap[svcPortName]
-		proxier.onEndpointsMapChange(&svcPortName, redundantCleanup)
+	for svcPortName := range newEndpointsMap {
+		proxier.onEndpointsMapChange(&svcPortName)
 	}
 }
 
-func (proxier *Proxier) onEndpointsMapChange(svcPortName *proxy.ServicePortName, redundantCleanup bool) {
+func (proxier *Proxier) onEndpointsMapChange(svcPortName *proxy.ServicePortName) {
 
 	svc, exists := proxier.svcPortMap[*svcPortName]
 
@@ -363,15 +333,8 @@ func (proxier *Proxier) onEndpointsMapChange(svcPortName *proxy.ServicePortName,
 			return
 		}
 
-		if svcInfo.winProxyOptimization && redundantCleanup {
-			// This is a second cleanup call.
-			// Second cleanup on the same svcPort will be ignored if the
-			// winProxyOptimization is Enabled
-			return
-		}
-
 		klog.V(3).InfoS("Endpoints are modified. Service is stale", "servicePortName", svcPortName)
-		svcInfo.cleanupAllPolicies(proxier.endpointsMap[*svcPortName], proxier.mapStaleLoadbalancers, true)
+		svcInfo.cleanupAllPolicies(proxier.endpointsMap[*svcPortName])
 	} else {
 		// If no service exists, just cleanup the remote endpoints
 		klog.V(3).InfoS("Endpoints are orphaned, cleaning up")
@@ -381,7 +344,7 @@ func (proxier *Proxier) onEndpointsMapChange(svcPortName *proxy.ServicePortName,
 		if exists {
 			// Cleanup Endpoints references
 			for _, ep := range epInfos {
-				epInfo, ok := ep.(*endpointInfo)
+				epInfo, ok := ep.(*endpointsInfo)
 
 				if ok {
 					epInfo.Cleanup()
@@ -418,32 +381,38 @@ func (proxier *Proxier) onServiceMapChange(svcPortName *proxy.ServicePortName) {
 		}
 
 		klog.V(3).InfoS("Updating existing service port", "servicePortName", svcPortName, "clusterIP", svcInfo.ClusterIP(), "port", svcInfo.Port(), "protocol", svcInfo.Protocol())
-		svcInfo.cleanupAllPolicies(proxier.endpointsMap[*svcPortName], proxier.mapStaleLoadbalancers, false)
+		svcInfo.cleanupAllPolicies(proxier.endpointsMap[*svcPortName])
 	}
 }
 
-// returns a new proxy.Endpoint which abstracts a endpointInfo
+// returns a new proxy.Endpoint which abstracts a endpointsInfo
 func (proxier *Proxier) newEndpointInfo(baseInfo *proxy.BaseEndpointInfo, _ *proxy.ServicePortName) proxy.Endpoint {
 
-	info := &endpointInfo{
+	portNumber, err := baseInfo.Port()
+
+	if err != nil {
+		portNumber = 0
+	}
+
+	info := &endpointsInfo{
 		ip:         baseInfo.IP(),
-		port:       uint16(baseInfo.Port()),
-		isLocal:    baseInfo.IsLocal(),
+		port:       uint16(portNumber),
+		isLocal:    baseInfo.GetIsLocal(),
 		macAddress: conjureMac("02-11", netutils.ParseIPSloppy(baseInfo.IP())),
 		refCount:   new(uint16),
 		hnsID:      "",
 		hns:        proxier.hns,
 
-		ready:       baseInfo.IsReady(),
-		serving:     baseInfo.IsServing(),
-		terminating: baseInfo.IsTerminating(),
+		ready:       baseInfo.Ready,
+		serving:     baseInfo.Serving,
+		terminating: baseInfo.Terminating,
 	}
 
 	return info
 }
 
-func newSourceVIP(hns HostNetworkService, network string, ip string, mac string, providerAddress string) (*endpointInfo, error) {
-	hnsEndpoint := &endpointInfo{
+func newSourceVIP(hns HostNetworkService, network string, ip string, mac string, providerAddress string) (*endpointsInfo, error) {
+	hnsEndpoint := &endpointsInfo{
 		ip:              ip,
 		isLocal:         true,
 		macAddress:      mac,
@@ -457,27 +426,15 @@ func newSourceVIP(hns HostNetworkService, network string, ip string, mac string,
 	return ep, err
 }
 
-func (ep *endpointInfo) DecrementRefCount() {
-	klog.V(3).InfoS("Decrementing Endpoint RefCount", "endpointInfo", ep)
-	if !ep.IsLocal() && ep.refCount != nil && *ep.refCount > 0 {
-		*ep.refCount--
-	}
-	refCount := 0
-	if ep.refCount != nil {
-		refCount = int(*ep.refCount)
-	}
-	klog.V(5).InfoS("Endpoint RefCount after decrement.", "endpointInfo", ep, "refCount", refCount)
-}
-
-func (ep *endpointInfo) Cleanup() {
-	klog.V(3).InfoS("Endpoint cleanup", "endpointInfo", ep)
-	if !ep.IsLocal() && ep.refCount != nil {
+func (ep *endpointsInfo) Cleanup() {
+	klog.V(3).InfoS("Endpoint cleanup", "endpointsInfo", ep)
+	if !ep.GetIsLocal() && ep.refCount != nil {
 		*ep.refCount--
 
 		// Remove the remote hns endpoint, if no service is referring it
 		// Never delete a Local Endpoint. Local Endpoints are already created by other entities.
 		// Remove only remote endpoints created by this service
-		if *ep.refCount <= 0 && !ep.IsLocal() {
+		if *ep.refCount <= 0 && !ep.GetIsLocal() {
 			klog.V(4).InfoS("Removing endpoints, since no one is referencing it", "endpoint", ep)
 			err := ep.hns.deleteEndpoint(ep.hnsID)
 			if err == nil {
@@ -504,15 +461,8 @@ func (refCountMap endPointsReferenceCountMap) getRefCount(hnsID string) *uint16 
 func (proxier *Proxier) newServiceInfo(port *v1.ServicePort, service *v1.Service, bsvcPortInfo *proxy.BaseServicePortInfo) proxy.ServicePort {
 	info := &serviceInfo{BaseServicePortInfo: bsvcPortInfo}
 	preserveDIP := service.Annotations["preserve-destination"] == "true"
-	// Annotation introduced to enable optimized loadbalancing
-	winProxyOptimization := !(strings.ToUpper(service.Annotations["winProxyOptimization"]) == "DISABLED")
-	localTrafficDSR := service.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyLocal
-	var internalTrafficLocal bool
-	if service.Spec.InternalTrafficPolicy != nil {
-		internalTrafficLocal = *service.Spec.InternalTrafficPolicy == v1.ServiceInternalTrafficPolicyLocal
-	}
-	hcnImpl := proxier.hcn
-	err := hcnImpl.DsrSupported()
+	localTrafficDSR := service.Spec.ExternalTrafficPolicy == v1.ServiceExternalTrafficPolicyTypeLocal
+	err := hcn.DSRSupported()
 	if err != nil {
 		preserveDIP = false
 		localTrafficDSR = false
@@ -528,18 +478,16 @@ func (proxier *Proxier) newServiceInfo(port *v1.ServicePort, service *v1.Service
 	info.targetPort = targetPort
 	info.hns = proxier.hns
 	info.localTrafficDSR = localTrafficDSR
-	info.internalTrafficLocal = internalTrafficLocal
-	info.winProxyOptimization = winProxyOptimization
-	klog.V(3).InfoS("Flags enabled for service", "service", service.Name, "localTrafficDSR", localTrafficDSR, "internalTrafficLocal", internalTrafficLocal, "preserveDIP", preserveDIP, "winProxyOptimization", winProxyOptimization)
 
-	for _, eip := range info.ExternalIPs() {
-		info.externalIPs = append(info.externalIPs, &externalIPInfo{ip: eip.String()})
+	for _, eip := range service.Spec.ExternalIPs {
+		info.externalIPs = append(info.externalIPs, &externalIPInfo{ip: eip})
 	}
 
-	for _, ingress := range info.LoadBalancerVIPs() {
-		info.loadBalancerIngressIPs = append(info.loadBalancerIngressIPs, &loadBalancerIngressInfo{ip: ingress.String()})
+	for _, ingress := range service.Status.LoadBalancer.Ingress {
+		if netutils.ParseIPSloppy(ingress.IP) != nil {
+			info.loadBalancerIngressIPs = append(info.loadBalancerIngressIPs, &loadBalancerIngressInfo{ip: ingress.IP})
+		}
 	}
-
 	return info
 }
 
@@ -563,16 +511,17 @@ func (network hnsNetworkInfo) findRemoteSubnetProviderAddress(ip string) string 
 
 type endPointsReferenceCountMap map[string]*uint16
 
-// Proxier is an HNS-based proxy
+// Proxier is an hns based proxy for connections between a localhost:lport
+// and services that provide the actual backends.
 type Proxier struct {
-	// ipFamily defines the IP family which this proxier is tracking.
-	ipFamily v1.IPFamily
+	// TODO(imroc): implement node handler for winkernel proxier.
+	proxyconfig.NoopNodeHandler
 
 	// endpointsChanges and serviceChanges contains all changes to endpoints and
 	// services that happened since policies were synced. For a single object,
 	// changes are accumulated, i.e. previous is state from before all of them,
 	// current is state after applying all of those.
-	endpointsChanges  *proxy.EndpointsChangeTracker
+	endpointsChanges  *proxy.EndpointChangeTracker
 	serviceChanges    *proxy.ServiceChangeTracker
 	endPointsRefCount endPointsReferenceCountMap
 	mu                sync.Mutex // protects the following fields
@@ -583,17 +532,26 @@ type Proxier struct {
 	// with some partial data after kube-proxy restart.
 	endpointSlicesSynced bool
 	servicesSynced       bool
+	isIPv6Mode           bool
 	initialized          int32
-	syncRunner           *runner.BoundedFrequencyRunner // governs calls to syncProxyRules
+	syncRunner           *async.BoundedFrequencyRunner // governs calls to syncProxyRules
 	// These are effectively const and do not need the mutex to be held.
-	nodeName string
-	nodeIP   net.IP
+	masqueradeAll  bool
+	masqueradeMark string
+	clusterCIDR    string
+	hostname       string
+	nodeIP         net.IP
+	recorder       events.EventRecorder
 
 	serviceHealthServer healthcheck.ServiceHealthServer
-	healthzServer       *healthcheck.ProxyHealthServer
+	healthzServer       healthcheck.ProxierHealthUpdater
+
+	// Since converting probabilities (floats) to strings is expensive
+	// and we are using only probabilities in the format of 1/n, we are
+	// precomputing some number of those and cache for future reuse.
+	precomputedProbabilities []string
 
 	hns               HostNetworkService
-	hcn               HcnService
 	network           hnsNetworkInfo
 	sourceVip         string
 	hostMac           string
@@ -603,8 +561,6 @@ type Proxier struct {
 
 	forwardHealthCheckVip bool
 	rootHnsEndpointName   string
-	mapStaleLoadbalancers map[string]bool // This maintains entries of stale load balancers which are pending delete in last iteration
-	terminatedEndpoints   map[string]bool // This maintains entries of endpoints which are terminated. Key is ip address:portnumber
 }
 
 type localPort struct {
@@ -638,72 +594,41 @@ type closeable interface {
 // Proxier implements proxy.Provider
 var _ proxy.Provider = &Proxier{}
 
-// NewProxier returns a new single-stack winkernel proxier.
+// NewProxier returns a new Proxier
 func NewProxier(
-	ipFamily v1.IPFamily,
 	syncPeriod time.Duration,
 	minSyncPeriod time.Duration,
-	nodeName string,
+	masqueradeAll bool,
+	masqueradeBit int,
+	clusterCIDR string,
+	hostname string,
 	nodeIP net.IP,
 	recorder events.EventRecorder,
-	healthzServer *healthcheck.ProxyHealthServer,
-	healthzBindAddress string,
+	healthzServer healthcheck.ProxierHealthUpdater,
 	config config.KubeProxyWinkernelConfiguration,
-) (*Proxier, error) {
-	// windows listens to all node addresses
-	nodePortAddresses := proxyutil.NewNodePortAddresses(ipFamily, nil)
-	serviceHealthServer := healthcheck.NewServiceHealthServer(nodeName, recorder, nodePortAddresses, healthzServer, ipFamily)
-
-	var healthzPort int
-	if len(healthzBindAddress) > 0 {
-		_, port, _ := net.SplitHostPort(healthzBindAddress)
-		healthzPort, _ = strconv.Atoi(port)
-	}
-
-	hcnImpl := newHcnImpl()
-	proxier, err := newProxierInternal(
-		ipFamily,
-		nodeName,
-		nodeIP,
-		serviceHealthServer,
-		healthzServer,
-		healthzPort,
-		hcnImpl,
-		&localHostMacProvider{},
-		config,
-		true, // waitForHNSOverlay
-	)
-	if err != nil {
-		return nil, err
-	}
-
-	klog.V(3).Info("Record sync params", "minSyncPeriod", minSyncPeriod, "syncPeriod", syncPeriod, "maxSyncPeriod", syncPeriod)
-	proxier.syncRunner = runner.NewBoundedFrequencyRunner("sync-runner", proxier.syncProxyRules, minSyncPeriod, syncPeriod, syncPeriod)
-
-	return proxier, nil
-}
-
-// allow internal testing of proxier
-func newProxierInternal(
-	ipFamily v1.IPFamily,
-	nodeName string,
-	nodeIP net.IP,
-	serviceHealthServer healthcheck.ServiceHealthServer,
-	healthzServer *healthcheck.ProxyHealthServer,
 	healthzPort int,
-	hcnImpl HcnService,
-	hostMacProvider HostMacProvider,
-	config config.KubeProxyWinkernelConfiguration,
-	waitForHNSOverlay bool,
 ) (*Proxier, error) {
-	hns, supportedFeatures := newHostNetworkService(hcnImpl)
+	masqueradeValue := 1 << uint(masqueradeBit)
+	masqueradeMark := fmt.Sprintf("%#08x/%#08x", masqueradeValue, masqueradeValue)
+
+	if nodeIP == nil {
+		klog.InfoS("Invalid nodeIP, initializing kube-proxy with 127.0.0.1 as nodeIP")
+		nodeIP = netutils.ParseIPSloppy("127.0.0.1")
+	}
+
+	if len(clusterCIDR) == 0 {
+		klog.InfoS("ClusterCIDR not specified, unable to distinguish between internal and external traffic")
+	}
+
+	serviceHealthServer := healthcheck.NewServiceHealthServer(hostname, recorder, []string{} /* windows listen to all node addresses */)
+	hns, supportedFeatures := newHostNetworkService()
 	hnsNetworkName, err := getNetworkName(config.NetworkName)
 	if err != nil {
 		return nil, err
 	}
 
 	klog.V(3).InfoS("Cleaning up old HNS policy lists")
-	hcnImpl.DeleteAllHnsLoadBalancerPolicy()
+	deleteAllHnsLoadBalancerPolicy()
 
 	// Get HNS network information
 	hnsNetworkInfo, err := getNetworkInfo(hns, hnsNetworkName)
@@ -714,10 +639,7 @@ func newProxierInternal(
 	// Network could have been detected before Remote Subnet Routes are applied or ManagementIP is updated
 	// Sleep and update the network to include new information
 	if isOverlay(hnsNetworkInfo) {
-		if waitForHNSOverlay {
-			time.Sleep(10 * time.Second)
-		}
-
+		time.Sleep(10 * time.Second)
 		hnsNetworkInfo, err = hns.getNetworkByName(hnsNetworkName)
 		if err != nil {
 			return nil, fmt.Errorf("could not find HNS network %s", hnsNetworkName)
@@ -729,8 +651,7 @@ func newProxierInternal(
 	if isDSR && !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.WinDSR) {
 		return nil, fmt.Errorf("WinDSR feature gate not enabled")
 	}
-
-	err = hcnImpl.DsrSupported()
+	err = hcn.DSRSupported()
 	if isDSR && err != nil {
 		return nil, err
 	}
@@ -741,7 +662,7 @@ func newProxierInternal(
 		if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.WinOverlay) {
 			return nil, fmt.Errorf("WinOverlay feature gate not enabled")
 		}
-		err = hcnImpl.RemoteSubnetSupported()
+		err = hcn.RemoteSubnetSupported()
 		if err != nil {
 			return nil, err
 		}
@@ -759,69 +680,88 @@ func newProxierInternal(
 			}
 		}
 
-		hostMac = hostMacProvider.GetHostMac(nodeIP)
-
+		interfaces, _ := net.Interfaces() //TODO create interfaces
+		for _, inter := range interfaces {
+			addresses, _ := inter.Addrs()
+			for _, addr := range addresses {
+				addrIP, _, _ := netutils.ParseCIDRSloppy(addr.String())
+				if addrIP.String() == nodeIP.String() {
+					klog.V(2).InfoS("Record Host MAC address", "addr", inter.HardwareAddr)
+					hostMac = inter.HardwareAddr.String()
+				}
+			}
+		}
 		if len(hostMac) == 0 {
 			return nil, fmt.Errorf("could not find host mac address for %s", nodeIP)
 		}
 	}
 
+	isIPv6 := netutils.IsIPv6(nodeIP)
 	proxier := &Proxier{
-		ipFamily:              ipFamily,
 		endPointsRefCount:     make(endPointsReferenceCountMap),
 		svcPortMap:            make(proxy.ServicePortMap),
 		endpointsMap:          make(proxy.EndpointsMap),
-		nodeName:              nodeName,
+		masqueradeAll:         masqueradeAll,
+		masqueradeMark:        masqueradeMark,
+		clusterCIDR:           clusterCIDR,
+		hostname:              hostname,
 		nodeIP:                nodeIP,
+		recorder:              recorder,
 		serviceHealthServer:   serviceHealthServer,
 		healthzServer:         healthzServer,
 		hns:                   hns,
-		hcn:                   hcnImpl,
 		network:               *hnsNetworkInfo,
 		sourceVip:             sourceVip,
 		hostMac:               hostMac,
 		isDSR:                 isDSR,
 		supportedFeatures:     supportedFeatures,
+		isIPv6Mode:            isIPv6,
 		healthzPort:           healthzPort,
 		rootHnsEndpointName:   config.RootHnsEndpointName,
 		forwardHealthCheckVip: config.ForwardHealthCheckVip,
-		mapStaleLoadbalancers: make(map[string]bool),
-		terminatedEndpoints:   make(map[string]bool),
 	}
 
-	serviceChanges := proxy.NewServiceChangeTracker(ipFamily, proxier.newServiceInfo, proxier.serviceMapChange)
-	endPointChangeTracker := proxy.NewEndpointsChangeTracker(ipFamily, nodeName, proxier.newEndpointInfo, proxier.endpointsMapChange)
+	ipFamily := v1.IPv4Protocol
+	if isIPv6 {
+		ipFamily = v1.IPv6Protocol
+	}
+	serviceChanges := proxy.NewServiceChangeTracker(proxier.newServiceInfo, ipFamily, recorder, proxier.serviceMapChange)
+	endPointChangeTracker := proxy.NewEndpointChangeTracker(hostname, proxier.newEndpointInfo, ipFamily, recorder, proxier.endpointsMapChange)
 	proxier.endpointsChanges = endPointChangeTracker
 	proxier.serviceChanges = serviceChanges
 
+	burstSyncs := 2
+	klog.V(3).InfoS("Record sync param", "minSyncPeriod", minSyncPeriod, "syncPeriod", syncPeriod, "burstSyncs", burstSyncs)
+	proxier.syncRunner = async.NewBoundedFrequencyRunner("sync-runner", proxier.syncProxyRules, minSyncPeriod, syncPeriod, burstSyncs)
 	return proxier, nil
 }
 
 func NewDualStackProxier(
 	syncPeriod time.Duration,
 	minSyncPeriod time.Duration,
-	nodeName string,
-	nodeIPs map[v1.IPFamily]net.IP,
+	masqueradeAll bool,
+	masqueradeBit int,
+	clusterCIDR string,
+	hostname string,
+	nodeIP [2]net.IP,
 	recorder events.EventRecorder,
-	healthzServer *healthcheck.ProxyHealthServer,
-	healthzBindAddress string,
+	healthzServer healthcheck.ProxierHealthUpdater,
 	config config.KubeProxyWinkernelConfiguration,
+	healthzPort int,
 ) (proxy.Provider, error) {
 
 	// Create an ipv4 instance of the single-stack proxier
-	ipv4Proxier, err := NewProxier(v1.IPv4Protocol, syncPeriod, minSyncPeriod,
-		nodeName, nodeIPs[v1.IPv4Protocol], recorder, healthzServer,
-		healthzBindAddress, config)
+	ipv4Proxier, err := NewProxier(syncPeriod, minSyncPeriod, masqueradeAll, masqueradeBit,
+		clusterCIDR, hostname, nodeIP[0], recorder, healthzServer, config, healthzPort)
 
 	if err != nil {
-		return nil, fmt.Errorf("unable to create ipv4 proxier: %v, nodeName: %s, nodeIP:%v", err, nodeName, nodeIPs[v1.IPv4Protocol])
+		return nil, fmt.Errorf("unable to create ipv4 proxier: %v, hostname: %s, clusterCIDR : %s, nodeIP:%v", err, hostname, clusterCIDR, nodeIP[0])
 	}
 
-	ipv6Proxier, err := NewProxier(v1.IPv6Protocol, syncPeriod, minSyncPeriod,
-		nodeName, nodeIPs[v1.IPv6Protocol], recorder, healthzServer,
-		healthzBindAddress, config)
+	ipv6Proxier, err := NewProxier(syncPeriod, minSyncPeriod, masqueradeAll, masqueradeBit,
+		clusterCIDR, hostname, nodeIP[1], recorder, healthzServer, config, healthzPort)
 	if err != nil {
-		return nil, fmt.Errorf("unable to create ipv6 proxier: %v, nodeName: %s, nodeIP:%v", err, nodeName, nodeIPs[v1.IPv6Protocol])
+		return nil, fmt.Errorf("unable to create ipv6 proxier: %v, hostname: %s, clusterCIDR : %s, nodeIP:%v", err, hostname, clusterCIDR, nodeIP[1])
 	}
 
 	// Return a meta-proxier that dispatch calls between the two
@@ -833,32 +773,22 @@ func NewDualStackProxier(
 // It returns true if an error was encountered. Errors are logged.
 func CleanupLeftovers() (encounteredError bool) {
 	// Delete all Hns Load Balancer Policies
-	newHcnImpl().DeleteAllHnsLoadBalancerPolicy()
+	deleteAllHnsLoadBalancerPolicy()
 	// TODO
 	// Delete all Hns Remote endpoints
 
 	return encounteredError
 }
 
-func (svcInfo *serviceInfo) cleanupAllPolicies(endpoints []proxy.Endpoint, mapStaleLoadbalancers map[string]bool, isEndpointChange bool) {
+func (svcInfo *serviceInfo) cleanupAllPolicies(endpoints []proxy.Endpoint) {
 	klog.V(3).InfoS("Service cleanup", "serviceInfo", svcInfo)
-	// if it's an endpoint change and winProxyOptimization annotation enable, skip lb deletion and remoteEndpoint deletion
-	winProxyOptimization := isEndpointChange && svcInfo.winProxyOptimization
-	if winProxyOptimization {
-		klog.V(3).InfoS("Skipped loadbalancer deletion.", "hnsID", svcInfo.hnsID, "nodePorthnsID", svcInfo.nodePorthnsID, "winProxyOptimization", svcInfo.winProxyOptimization, "isEndpointChange", isEndpointChange)
-	} else {
-		// Skip the svcInfo.policyApplied check to remove all the policies
-		svcInfo.deleteLoadBalancerPolicy(mapStaleLoadbalancers)
-	}
+	// Skip the svcInfo.policyApplied check to remove all the policies
+	svcInfo.deleteLoadBalancerPolicy()
 	// Cleanup Endpoints references
 	for _, ep := range endpoints {
-		epInfo, ok := ep.(*endpointInfo)
+		epInfo, ok := ep.(*endpointsInfo)
 		if ok {
-			if winProxyOptimization {
-				epInfo.DecrementRefCount()
-			} else {
-				epInfo.Cleanup()
-			}
+			epInfo.Cleanup()
 		}
 	}
 	if svcInfo.remoteEndpoint != nil {
@@ -868,11 +798,10 @@ func (svcInfo *serviceInfo) cleanupAllPolicies(endpoints []proxy.Endpoint, mapSt
 	svcInfo.policyApplied = false
 }
 
-func (svcInfo *serviceInfo) deleteLoadBalancerPolicy(mapStaleLoadbalancer map[string]bool) {
+func (svcInfo *serviceInfo) deleteLoadBalancerPolicy() {
 	// Remove the Hns Policy corresponding to this service
 	hns := svcInfo.hns
 	if err := hns.deleteLoadBalancer(svcInfo.hnsID); err != nil {
-		mapStaleLoadbalancer[svcInfo.hnsID] = true
 		klog.V(1).ErrorS(err, "Error deleting Hns loadbalancer policy resource.", "hnsID", svcInfo.hnsID, "ClusterIP", svcInfo.ClusterIP())
 	} else {
 		// On successful delete, remove hnsId
@@ -880,7 +809,6 @@ func (svcInfo *serviceInfo) deleteLoadBalancerPolicy(mapStaleLoadbalancer map[st
 	}
 
 	if err := hns.deleteLoadBalancer(svcInfo.nodePorthnsID); err != nil {
-		mapStaleLoadbalancer[svcInfo.nodePorthnsID] = true
 		klog.V(1).ErrorS(err, "Error deleting Hns NodePort policy resource.", "hnsID", svcInfo.nodePorthnsID, "NodePort", svcInfo.NodePort())
 	} else {
 		// On successful delete, remove hnsId
@@ -888,7 +816,6 @@ func (svcInfo *serviceInfo) deleteLoadBalancerPolicy(mapStaleLoadbalancer map[st
 	}
 
 	for _, externalIP := range svcInfo.externalIPs {
-		mapStaleLoadbalancer[externalIP.hnsID] = true
 		if err := hns.deleteLoadBalancer(externalIP.hnsID); err != nil {
 			klog.V(1).ErrorS(err, "Error deleting Hns ExternalIP policy resource.", "hnsID", externalIP.hnsID, "IP", externalIP.ip)
 		} else {
@@ -897,9 +824,7 @@ func (svcInfo *serviceInfo) deleteLoadBalancerPolicy(mapStaleLoadbalancer map[st
 		}
 	}
 	for _, lbIngressIP := range svcInfo.loadBalancerIngressIPs {
-		klog.V(3).InfoS("Loadbalancer Hns LoadBalancer delete triggered for loadBalancer Ingress resources in cleanup", "lbIngressIP", lbIngressIP)
 		if err := hns.deleteLoadBalancer(lbIngressIP.hnsID); err != nil {
-			mapStaleLoadbalancer[lbIngressIP.hnsID] = true
 			klog.V(1).ErrorS(err, "Error deleting Hns IngressIP policy resource.", "hnsID", lbIngressIP.hnsID, "IP", lbIngressIP.ip)
 		} else {
 			// On successful delete, remove hnsId
@@ -908,7 +833,6 @@ func (svcInfo *serviceInfo) deleteLoadBalancerPolicy(mapStaleLoadbalancer map[st
 
 		if lbIngressIP.healthCheckHnsID != "" {
 			if err := hns.deleteLoadBalancer(lbIngressIP.healthCheckHnsID); err != nil {
-				mapStaleLoadbalancer[lbIngressIP.healthCheckHnsID] = true
 				klog.V(1).ErrorS(err, "Error deleting Hns IngressIP HealthCheck policy resource.", "hnsID", lbIngressIP.healthCheckHnsID, "IP", lbIngressIP.ip)
 			} else {
 				// On successful delete, remove hnsId
@@ -918,12 +842,41 @@ func (svcInfo *serviceInfo) deleteLoadBalancerPolicy(mapStaleLoadbalancer map[st
 	}
 }
 
+func deleteAllHnsLoadBalancerPolicy() {
+	plists, err := hcsshim.HNSListPolicyListRequest()
+	if err != nil {
+		return
+	}
+	for _, plist := range plists {
+		klog.V(3).InfoS("Remove policy", "policies", plist)
+		_, err = plist.Delete()
+		if err != nil {
+			klog.ErrorS(err, "Failed to delete policy list")
+		}
+	}
+
+}
+
+func getHnsNetworkInfo(hnsNetworkName string) (*hnsNetworkInfo, error) {
+	hnsnetwork, err := hcsshim.GetHNSNetworkByName(hnsNetworkName)
+	if err != nil {
+		klog.ErrorS(err, "Failed to get HNS Network by name")
+		return nil, err
+	}
+
+	return &hnsNetworkInfo{
+		id:          hnsnetwork.Id,
+		name:        hnsnetwork.Name,
+		networkType: hnsnetwork.Type,
+	}, nil
+}
+
 // Sync is called to synchronize the proxier state to hns as soon as possible.
 func (proxier *Proxier) Sync() {
 	if proxier.healthzServer != nil {
-		proxier.healthzServer.QueuedUpdate(proxier.ipFamily)
+		proxier.healthzServer.QueuedUpdate()
 	}
-	metrics.SyncProxyRulesLastQueuedTimestamp.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
+	metrics.SyncProxyRulesLastQueuedTimestamp.SetToCurrentTime()
 	proxier.syncRunner.Run()
 }
 
@@ -931,10 +884,10 @@ func (proxier *Proxier) Sync() {
 func (proxier *Proxier) SyncLoop() {
 	// Update healthz timestamp at beginning in case Sync() never succeeds.
 	if proxier.healthzServer != nil {
-		proxier.healthzServer.Updated(proxier.ipFamily)
+		proxier.healthzServer.Updated()
 	}
 	// synthesize "last change queued" time as the informers are syncing.
-	metrics.SyncProxyRulesLastQueuedTimestamp.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
+	metrics.SyncProxyRulesLastQueuedTimestamp.SetToCurrentTime()
 	proxier.syncRunner.Loop(wait.NeverStop)
 }
 
@@ -982,6 +935,20 @@ func (proxier *Proxier) OnServiceSynced() {
 	proxier.syncProxyRules()
 }
 
+func shouldSkipService(svcName types.NamespacedName, service *v1.Service) bool {
+	// if ClusterIP is "None" or empty, skip proxying
+	if !helper.IsServiceIPSet(service) {
+		klog.V(3).InfoS("Skipping service due to clusterIP", "serviceName", svcName, "clusterIP", service.Spec.ClusterIP)
+		return true
+	}
+	// Even if ClusterIP is set, ServiceTypeExternalName services don't get proxied
+	if service.Spec.Type == v1.ServiceTypeExternalName {
+		klog.V(3).InfoS("Skipping service due to Type=ExternalName", "serviceName", svcName)
+		return true
+	}
+	return false
+}
+
 // OnEndpointSliceAdd is called whenever creation of a new endpoint slice object
 // is observed.
 func (proxier *Proxier) OnEndpointSliceAdd(endpointSlice *discovery.EndpointSlice) {
@@ -1018,17 +985,6 @@ func (proxier *Proxier) OnEndpointSlicesSynced() {
 	proxier.syncProxyRules()
 }
 
-// OnServiceCIDRsChanged is called whenever a change is observed
-// in any of the ServiceCIDRs, and provides complete list of service cidrs.
-func (proxier *Proxier) OnServiceCIDRsChanged(_ []string) {}
-
-// TODO(imroc): implement OnTopologyChanged for winkernel proxier.
-// OnTopologyChange is called whenever node topology labels are changed.
-// The informer is tweaked to listen for updates of the node where this
-// instance of kube-proxy is running, this guarantees the changed labels
-// are for this node.
-func (proxier *Proxier) OnTopologyChange(topologyLabels map[string]string) {}
-
 func (proxier *Proxier) cleanupAllPolicies() {
 	for svcName, svc := range proxier.svcPortMap {
 		svcInfo, ok := svc.(*serviceInfo)
@@ -1036,7 +992,7 @@ func (proxier *Proxier) cleanupAllPolicies() {
 			klog.ErrorS(nil, "Failed to cast serviceInfo", "serviceName", svcName)
 			continue
 		}
-		svcInfo.cleanupAllPolicies(proxier.endpointsMap[svcName], proxier.mapStaleLoadbalancers, false)
+		svcInfo.cleanupAllPolicies(proxier.endpointsMap[svcName])
 	}
 }
 
@@ -1047,84 +1003,15 @@ func isNetworkNotFoundError(err error) bool {
 	if _, ok := err.(hcn.NetworkNotFoundError); ok {
 		return true
 	}
-	if _, ok := err.(hnslib.NetworkNotFoundError); ok {
+	if _, ok := err.(hcsshim.NetworkNotFoundError); ok {
 		return true
 	}
 	return false
 }
 
-// isAllEndpointsTerminating function will return true if all the endpoints are terminating.
-// If atleast one is not terminating, then return false
-func (proxier *Proxier) isAllEndpointsTerminating(svcName proxy.ServicePortName, isLocalTrafficDSR bool) bool {
-	for _, epInfo := range proxier.endpointsMap[svcName] {
-		ep, ok := epInfo.(*endpointInfo)
-		if !ok {
-			continue
-		}
-		if isLocalTrafficDSR && !ep.IsLocal() {
-			// KEP-1669: Ignore remote endpoints when the ExternalTrafficPolicy is Local (DSR Mode)
-			continue
-		}
-		// If Readiness Probe fails and pod is not under delete, then
-		// the state of the endpoint will be - Ready:False, Serving:False, Terminating:False
-		if !ep.IsReady() && !ep.IsTerminating() {
-			// Ready:false, Terminating:False, ignore
-			continue
-		}
-		if !ep.IsTerminating() {
-			return false
-		}
-	}
-	return true
-}
-
-// isAllEndpointsNonServing function will return true if all the endpoints are non serving.
-// If atleast one is serving, then return false
-func (proxier *Proxier) isAllEndpointsNonServing(svcName proxy.ServicePortName, isLocalTrafficDSR bool) bool {
-	for _, epInfo := range proxier.endpointsMap[svcName] {
-		ep, ok := epInfo.(*endpointInfo)
-		if !ok {
-			continue
-		}
-		if isLocalTrafficDSR && !ep.IsLocal() {
-			continue
-		}
-		if ep.IsServing() {
-			return false
-		}
-	}
-	return true
-}
-
-// updateQueriedEndpoints updates the queriedEndpoints map with newly created endpoint details
-func updateQueriedEndpoints(newHnsEndpoint *endpointInfo, queriedEndpoints map[string]*endpointInfo) {
-	// store newly created endpoints in queriedEndpoints
-	queriedEndpoints[newHnsEndpoint.hnsID] = newHnsEndpoint
-	queriedEndpoints[newHnsEndpoint.ip] = newHnsEndpoint
-}
-
-func (proxier *Proxier) requiresUpdateLoadbalancer(lbHnsID string, endpointCount int) bool {
-	return proxier.supportedFeatures.ModifyLoadbalancer && lbHnsID != "" && endpointCount > 0
-}
-
-// handleUpdateLoadbalancerFailure will handle the error returned by updatePolicy. If the error is due to unsupported feature,
-// then it will set the supportedFeatures.ModifyLoadbalancer to false. return true means skip the iteration.
-func (proxier *Proxier) handleUpdateLoadbalancerFailure(err error, hnsID, svcIP string, endpointCount int) (skipIteration bool) {
-	if err != nil {
-		if hcn.IsNotImplemented(err) {
-			klog.Warning("Update loadbalancer policies is not implemented.", "hnsID", hnsID, "svcIP", svcIP, "endpointCount", endpointCount)
-			proxier.supportedFeatures.ModifyLoadbalancer = false
-		} else {
-			klog.ErrorS(err, "Update loadbalancer policy failed", "hnsID", hnsID, "svcIP", svcIP, "endpointCount", endpointCount)
-			skipIteration = true
-		}
-	}
-	return skipIteration
-}
-
 // This is where all of the hns save/restore calls happen.
 // assumes proxier.mu is held
-func (proxier *Proxier) syncProxyRules() (retryError error) {
+func (proxier *Proxier) syncProxyRules() {
 	proxier.mu.Lock()
 	defer proxier.mu.Unlock()
 
@@ -1137,14 +1024,14 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	// Keep track of how long syncs take.
 	start := time.Now()
 	defer func() {
-		metrics.SyncProxyRulesLatency.WithLabelValues(string(proxier.ipFamily)).Observe(metrics.SinceInSeconds(start))
+		metrics.SyncProxyRulesLatency.Observe(metrics.SinceInSeconds(start))
 		klog.V(4).InfoS("Syncing proxy rules complete", "elapsed", time.Since(start))
 	}()
 
 	hnsNetworkName := proxier.network.name
 	hns := proxier.hns
 
-	var gatewayHnsendpoint *endpointInfo
+	var gatewayHnsendpoint *endpointsInfo
 	if proxier.forwardHealthCheckVip {
 		gatewayHnsendpoint, _ = hns.getEndpointByName(proxier.rootHnsEndpointName)
 	}
@@ -1160,15 +1047,20 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		return
 	}
 
-	// Clear terminated endpoints map
-	clear(proxier.terminatedEndpoints)
-
 	// We assume that if this was called, we really want to sync them,
 	// even if nothing changed in the meantime. In other words, callers are
 	// responsible for detecting no-op changes and not calling this function.
-	_ = proxier.svcPortMap.Update(proxier.serviceChanges)
-	_ = proxier.endpointsMap.Update(proxier.endpointsChanges)
+	serviceUpdateResult := proxier.svcPortMap.Update(proxier.serviceChanges)
+	endpointUpdateResult := proxier.endpointsMap.Update(proxier.endpointsChanges)
 
+	staleServices := serviceUpdateResult.UDPStaleClusterIP
+	// merge stale services gathered from updateEndpointsMap
+	for _, svcPortName := range endpointUpdateResult.StaleServiceNames {
+		if svcInfo, ok := proxier.svcPortMap[svcPortName]; ok && svcInfo != nil && svcInfo.Protocol() == v1.ProtocolUDP {
+			klog.V(2).InfoS("Stale udp service", "servicePortName", svcPortName, "clusterIP", svcInfo.ClusterIP())
+			staleServices.Insert(svcInfo.ClusterIP().String())
+		}
+	}
 	// Query HNS for endpoints and load balancers
 	queriedEndpoints, err := hns.getAllEndpointsByNetwork(hnsNetworkName)
 	if err != nil {
@@ -1177,7 +1069,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	}
 	if queriedEndpoints == nil {
 		klog.V(4).InfoS("No existing endpoints found in HNS")
-		queriedEndpoints = make(map[string]*(endpointInfo))
+		queriedEndpoints = make(map[string]*(endpointsInfo))
 	}
 	queriedLoadBalancers, err := hns.getAllLoadBalancers()
 	if queriedLoadBalancers == nil {
@@ -1198,9 +1090,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 		}
 	}
 
-	klog.V(3).InfoS("Syncing Policies", "proxierFamily", proxier.ipFamily, "serviceCount", len(proxier.svcPortMap), "endpointCount", len(proxier.endpointsMap), "queriedEndpointsCount", len(queriedEndpoints), "queriedLoadBalancersCount", len(queriedLoadBalancers))
-
-	defer klog.V(3).InfoS("Syncing Policies complete", "proxierFamily", proxier.ipFamily)
+	klog.V(3).InfoS("Syncing Policies")
 
 	// Program HNS by adding corresponding policies for each service.
 	for svcName, svc := range proxier.svcPortMap {
@@ -1219,7 +1109,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			serviceVipEndpoint := queriedEndpoints[svcInfo.ClusterIP().String()]
 			if serviceVipEndpoint == nil {
 				klog.V(4).InfoS("No existing remote endpoint", "IP", svcInfo.ClusterIP())
-				hnsEndpoint := &endpointInfo{
+				hnsEndpoint := &endpointsInfo{
 					ip:              svcInfo.ClusterIP().String(),
 					isLocal:         false,
 					macAddress:      proxier.hostMac,
@@ -1235,66 +1125,37 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				newHnsEndpoint.refCount = proxier.endPointsRefCount.getRefCount(newHnsEndpoint.hnsID)
 				*newHnsEndpoint.refCount++
 				svcInfo.remoteEndpoint = newHnsEndpoint
-				updateQueriedEndpoints(newHnsEndpoint, queriedEndpoints)
+				// store newly created endpoints in queriedEndpoints
+				queriedEndpoints[newHnsEndpoint.hnsID] = newHnsEndpoint
+				queriedEndpoints[newHnsEndpoint.ip] = newHnsEndpoint
 			}
 		}
 
-		var hnsEndpoints []endpointInfo
-		var hnsLocalEndpoints []endpointInfo
+		var hnsEndpoints []endpointsInfo
+		var hnsLocalEndpoints []endpointsInfo
 		klog.V(4).InfoS("Applying Policy", "serviceInfo", svcName)
 		// Create Remote endpoints for every endpoint, corresponding to the service
 		containsPublicIP := false
 		containsNodeIP := false
-		var allEndpointsTerminating, allEndpointsNonServing bool
-		someEndpointsServing := true
-
-		if len(svcInfo.loadBalancerIngressIPs) > 0 {
-			// Check should be done only if comes under the feature gate or enabled
-			// The check should be done only if Spec.Type == Loadbalancer.
-			allEndpointsTerminating = proxier.isAllEndpointsTerminating(svcName, svcInfo.localTrafficDSR)
-			allEndpointsNonServing = proxier.isAllEndpointsNonServing(svcName, svcInfo.localTrafficDSR)
-			someEndpointsServing = !allEndpointsNonServing
-			klog.V(4).InfoS("Terminating status checked for all endpoints", "svcClusterIP", svcInfo.ClusterIP(), "allEndpointsTerminating", allEndpointsTerminating, "allEndpointsNonServing", allEndpointsNonServing, "localTrafficDSR", svcInfo.localTrafficDSR)
-		} else {
-			klog.V(4).InfoS("Skipped terminating status check for all endpoints", "svcClusterIP", svcInfo.ClusterIP(), "ingressLBCount", len(svcInfo.loadBalancerIngressIPs))
-		}
 
 		for _, epInfo := range proxier.endpointsMap[svcName] {
-			ep, ok := epInfo.(*endpointInfo)
+			ep, ok := epInfo.(*endpointsInfo)
 			if !ok {
-				klog.ErrorS(nil, "Failed to cast endpointInfo", "serviceName", svcName)
+				klog.ErrorS(nil, "Failed to cast endpointsInfo", "serviceName", svcName)
 				continue
 			}
 
-			if svcInfo.internalTrafficLocal && svcInfo.localTrafficDSR && !ep.IsLocal() {
-				// No need to use or create remote endpoint when internal and external traffic policy is remote
-				klog.V(3).InfoS("Skipping the endpoint. Both internalTraffic and external traffic policies are local", "EpIP", ep.ip, " EpPort", ep.port)
+			if !ep.IsReady() {
 				continue
 			}
-
-			if someEndpointsServing {
-
-				if !allEndpointsTerminating && !ep.IsReady() {
-					klog.V(3).InfoS("Skipping the endpoint for LB creation. Endpoint is either not ready or all not all endpoints are terminating", "EpIP", ep.ip, " EpPort", ep.port, "allEndpointsTerminating", allEndpointsTerminating, "IsEpReady", ep.IsReady())
-					continue
-				}
-				if !ep.IsServing() {
-					klog.V(3).InfoS("Skipping the endpoint for LB creation. Endpoint is not serving", "EpIP", ep.ip, " EpPort", ep.port, "IsEpServing", ep.IsServing())
-					continue
-				}
-
-			}
-
-			var newHnsEndpoint *endpointInfo
+			var newHnsEndpoint *endpointsInfo
 			hnsNetworkName := proxier.network.name
 			var err error
 
 			// targetPort is zero if it is specified as a name in port.TargetPort, so the real port should be got from endpoints.
-			// Note that hnslib.AddLoadBalancer() doesn't support endpoints with different ports, so only port from first endpoint is used.
-			// TODO(feiskyer): add support of different endpoint ports after hnslib.AddLoadBalancer() add that.
-			if svcInfo.targetPort == 0 || svcInfo.targetPort != int(ep.port) {
-				// Update the targetPort to the first endpoint's port if it is not specified or different from the endpoint's port.
-				klog.V(3).InfoS("Update targetPort", "oldTargetPort", svcInfo.targetPort, "newTargetPort", ep.port)
+			// Note that hcsshim.AddLoadBalancer() doesn't support endpoints with different ports, so only port from first endpoint is used.
+			// TODO(feiskyer): add support of different endpoint ports after hcsshim.AddLoadBalancer() add that.
+			if svcInfo.targetPort == 0 {
 				svcInfo.targetPort = int(ep.port)
 			}
 			// There is a bug in Windows Server 2019 that can cause two endpoints to be created with the same IP address, so we need to check using endpoint ID first.
@@ -1311,7 +1172,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 
 			if newHnsEndpoint == nil {
-				if ep.IsLocal() {
+				if ep.GetIsLocal() {
 					klog.ErrorS(err, "Local endpoint not found: on network", "ip", ep.IP(), "hnsNetworkName", hnsNetworkName)
 					continue
 				}
@@ -1332,7 +1193,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						providerAddress = proxier.nodeIP.String()
 					}
 
-					hnsEndpoint := &endpointInfo{
+					hnsEndpoint := &endpointsInfo{
 						ip:              ep.ip,
 						isLocal:         false,
 						macAddress:      conjureMac("02-11", netutils.ParseIPSloppy(ep.ip)),
@@ -1341,13 +1202,12 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 					newHnsEndpoint, err = hns.createEndpoint(hnsEndpoint, hnsNetworkName)
 					if err != nil {
-						klog.ErrorS(err, "Remote endpoint creation failed", "endpointInfo", hnsEndpoint)
+						klog.ErrorS(err, "Remote endpoint creation failed", "endpointsInfo", hnsEndpoint)
 						continue
 					}
-					updateQueriedEndpoints(newHnsEndpoint, queriedEndpoints)
 				} else {
 
-					hnsEndpoint := &endpointInfo{
+					hnsEndpoint := &endpointsInfo{
 						ip:         ep.ip,
 						isLocal:    false,
 						macAddress: ep.macAddress,
@@ -1358,7 +1218,6 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 						klog.ErrorS(err, "Remote endpoint creation failed")
 						continue
 					}
-					updateQueriedEndpoints(newHnsEndpoint, queriedEndpoints)
 				}
 			}
 			// For Overlay networks 'SourceVIP' on an Load balancer Policy can either be chosen as
@@ -1372,7 +1231,7 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			// a) Endpoints are any IP's outside the cluster ==> Choose NodeIP as the SourceVIP
 			// b) Endpoints are IP addresses of a remote node => Choose NodeIP as the SourceVIP
 			// c) Everything else (Local POD's, Remote POD's, Node IP of current node) ==> Choose the configured SourceVIP
-			if strings.EqualFold(proxier.network.networkType, NETWORK_TYPE_OVERLAY) && !ep.IsLocal() {
+			if strings.EqualFold(proxier.network.networkType, NETWORK_TYPE_OVERLAY) && !ep.GetIsLocal() {
 				providerAddress := proxier.network.findRemoteSubnetProviderAddress(ep.IP())
 
 				isNodeIP := (ep.IP() == providerAddress)
@@ -1384,10 +1243,10 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			}
 
 			// Save the hnsId for reference
-			klog.V(1).InfoS("Hns endpoint resource", "endpointInfo", newHnsEndpoint)
+			klog.V(1).InfoS("Hns endpoint resource", "endpointsInfo", newHnsEndpoint)
 
 			hnsEndpoints = append(hnsEndpoints, *newHnsEndpoint)
-			if newHnsEndpoint.IsLocal() {
+			if newHnsEndpoint.GetIsLocal() {
 				hnsLocalEndpoints = append(hnsLocalEndpoints, *newHnsEndpoint)
 			} else {
 				// We only share the refCounts for remote endpoints
@@ -1397,24 +1256,17 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 
 			ep.hnsID = newHnsEndpoint.hnsID
 
-			klog.V(3).InfoS("Endpoint resource found", "endpointInfo", ep)
+			klog.V(3).InfoS("Endpoint resource found", "endpointsInfo", ep)
 		}
 
-		klog.V(3).InfoS("Associated endpoints for service", "endpointInfo", fmt.Sprintf("%v", hnsEndpoints), "serviceName", svcName)
+		klog.V(3).InfoS("Associated endpoints for service", "endpointsInfo", hnsEndpoints, "serviceName", svcName)
 
 		if len(svcInfo.hnsID) > 0 {
 			// This should not happen
-			klog.InfoS("Load Balancer already exists.", "hnsID", svcInfo.hnsID)
+			klog.InfoS("Load Balancer already exists -- Debug ", "hnsID", svcInfo.hnsID)
 		}
 
-		// In ETP:Cluster, if all endpoints are under termination,
-		// it will have serving and terminating, else only ready and serving
 		if len(hnsEndpoints) == 0 {
-			if svcInfo.winProxyOptimization {
-				// Deleting loadbalancers when there are no endpoints to serve.
-				klog.V(3).InfoS("Cleanup existing ", "endpointInfo", hnsEndpoints, "serviceName", svcName)
-				svcInfo.deleteLoadBalancerPolicy(proxier.mapStaleLoadbalancers)
-			}
 			klog.ErrorS(nil, "Endpoint information not available for service, not applying any policy", "serviceName", svcName)
 			continue
 		}
@@ -1431,60 +1283,23 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 			klog.InfoS("Session Affinity is not supported on this version of Windows")
 		}
 
-		endpointsAvailableForLB := !allEndpointsTerminating && !allEndpointsNonServing
-
-		// clusterIPEndpoints is the endpoint list used for creating ClusterIP loadbalancer.
-		clusterIPEndpoints := hnsEndpoints
-		if svcInfo.internalTrafficLocal {
-			// Take local endpoints for clusterip loadbalancer when internal traffic policy is local.
-			clusterIPEndpoints = hnsLocalEndpoints
+		hnsLoadBalancer, err := hns.getLoadBalancer(
+			hnsEndpoints,
+			loadBalancerFlags{isDSR: proxier.isDSR, isIPv6: proxier.isIPv6Mode, sessionAffinity: sessionAffinityClientIP},
+			sourceVip,
+			svcInfo.ClusterIP().String(),
+			Enum(svcInfo.Protocol()),
+			uint16(svcInfo.targetPort),
+			uint16(svcInfo.Port()),
+			queriedLoadBalancers,
+		)
+		if err != nil {
+			klog.ErrorS(err, "Policy creation failed")
+			continue
 		}
 
-		if proxier.requiresUpdateLoadbalancer(svcInfo.hnsID, len(clusterIPEndpoints)) {
-			hnsLoadBalancer, err = hns.updateLoadBalancer(
-				svcInfo.hnsID,
-				sourceVip,
-				svcInfo.ClusterIP().String(),
-				clusterIPEndpoints,
-				loadBalancerFlags{isDSR: proxier.isDSR, isIPv6: proxier.ipFamily == v1.IPv6Protocol, sessionAffinity: sessionAffinityClientIP},
-				Enum(svcInfo.Protocol()),
-				uint16(svcInfo.targetPort),
-				uint16(svcInfo.Port()),
-				queriedLoadBalancers,
-			)
-			if skipIteration := proxier.handleUpdateLoadbalancerFailure(err, svcInfo.hnsID, svcInfo.ClusterIP().String(), len(clusterIPEndpoints)); skipIteration {
-				continue
-			}
-		}
-
-		if !proxier.requiresUpdateLoadbalancer(svcInfo.hnsID, len(clusterIPEndpoints)) {
-			proxier.deleteExistingLoadBalancer(hns, svcInfo.winProxyOptimization, &svcInfo.hnsID, svcInfo.ClusterIP().String(), Enum(svcInfo.Protocol()), uint16(svcInfo.targetPort), uint16(svcInfo.Port()), clusterIPEndpoints, queriedLoadBalancers)
-			if len(clusterIPEndpoints) > 0 {
-
-				// If all endpoints are terminating, then no need to create Cluster IP LoadBalancer
-				// Cluster IP LoadBalancer creation
-				hnsLoadBalancer, err := hns.getLoadBalancer(
-					clusterIPEndpoints,
-					loadBalancerFlags{isDSR: proxier.isDSR, isIPv6: proxier.ipFamily == v1.IPv6Protocol, sessionAffinity: sessionAffinityClientIP},
-					sourceVip,
-					svcInfo.ClusterIP().String(),
-					Enum(svcInfo.Protocol()),
-					uint16(svcInfo.targetPort),
-					uint16(svcInfo.Port()),
-					queriedLoadBalancers,
-				)
-				if err != nil {
-					klog.ErrorS(err, "ClusterIP policy creation failed", "clusterIP", svcInfo.ClusterIP(), "serviceName", svcName, "proxierIPFamily", proxier.ipFamily)
-					continue
-				}
-
-				svcInfo.hnsID = hnsLoadBalancer.hnsID
-				klog.V(3).InfoS("Hns LoadBalancer resource created for cluster ip resources", "clusterIP", svcInfo.ClusterIP(), "hnsID", hnsLoadBalancer.hnsID, "serviceName", svcName, "proxierIPFamily", proxier.ipFamily)
-
-			} else {
-				klog.V(3).InfoS("Skipped creating Hns LoadBalancer for cluster ip resources. Reason : all endpoints are terminating", "clusterIP", svcInfo.ClusterIP(), "nodeport", svcInfo.NodePort(), "allEndpointsTerminating", allEndpointsTerminating)
-			}
-		}
+		svcInfo.hnsID = hnsLoadBalancer.hnsID
+		klog.V(3).InfoS("Hns LoadBalancer resource created for cluster ip resources", "clusterIP", svcInfo.ClusterIP(), "hnsID", hnsLoadBalancer.hnsID)
 
 		// If nodePort is specified, user should be able to use nodeIP:nodePort to reach the backend endpoints
 		if svcInfo.NodePort() > 0 {
@@ -1495,51 +1310,27 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				nodePortEndpoints = hnsLocalEndpoints
 			}
 
-			if proxier.requiresUpdateLoadbalancer(svcInfo.nodePorthnsID, len(nodePortEndpoints)) && endpointsAvailableForLB {
-				hnsLoadBalancer, err = hns.updateLoadBalancer(
-					svcInfo.nodePorthnsID,
+			if len(nodePortEndpoints) > 0 {
+				hnsLoadBalancer, err := hns.getLoadBalancer(
+					nodePortEndpoints,
+					loadBalancerFlags{isDSR: svcInfo.localTrafficDSR, localRoutedVIP: true, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.isIPv6Mode},
 					sourceVip,
 					"",
-					nodePortEndpoints,
-					loadBalancerFlags{isVipExternalIP: true, isDSR: svcInfo.localTrafficDSR, localRoutedVIP: true, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.ipFamily == v1.IPv6Protocol},
 					Enum(svcInfo.Protocol()),
 					uint16(svcInfo.targetPort),
 					uint16(svcInfo.NodePort()),
 					queriedLoadBalancers,
 				)
-				if skipIteration := proxier.handleUpdateLoadbalancerFailure(err, svcInfo.nodePorthnsID, sourceVip, len(nodePortEndpoints)); skipIteration {
+				if err != nil {
+					klog.ErrorS(err, "Policy creation failed")
 					continue
 				}
+
+				svcInfo.nodePorthnsID = hnsLoadBalancer.hnsID
+				klog.V(3).InfoS("Hns LoadBalancer resource created for nodePort resources", "clusterIP", svcInfo.ClusterIP(), "nodeport", svcInfo.NodePort(), "hnsID", hnsLoadBalancer.hnsID)
+			} else {
+				klog.V(3).InfoS("Skipped creating Hns LoadBalancer for nodePort resources", "clusterIP", svcInfo.ClusterIP(), "nodeport", svcInfo.NodePort(), "hnsID", hnsLoadBalancer.hnsID)
 			}
-
-			if !proxier.requiresUpdateLoadbalancer(svcInfo.nodePorthnsID, len(nodePortEndpoints)) {
-				proxier.deleteExistingLoadBalancer(hns, svcInfo.winProxyOptimization, &svcInfo.nodePorthnsID, "", Enum(svcInfo.Protocol()), uint16(svcInfo.targetPort), uint16(svcInfo.NodePort()), nodePortEndpoints, queriedLoadBalancers)
-
-				if len(nodePortEndpoints) > 0 && endpointsAvailableForLB {
-					// If all endpoints are in terminating stage, then no need to create Node Port LoadBalancer
-					hnsLoadBalancer, err := hns.getLoadBalancer(
-						nodePortEndpoints,
-						loadBalancerFlags{isVipExternalIP: true, isDSR: svcInfo.localTrafficDSR, localRoutedVIP: true, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.ipFamily == v1.IPv6Protocol},
-						sourceVip,
-						"",
-						Enum(svcInfo.Protocol()),
-						uint16(svcInfo.targetPort),
-						uint16(svcInfo.NodePort()),
-						queriedLoadBalancers,
-					)
-					if err != nil {
-						klog.ErrorS(err, "Nodeport policy creation failed", "nodeport", svcInfo.NodePort(), "sourceVip", sourceVip, "proxierIPFamily", proxier.ipFamily, "nodeIP", proxier.nodeIP.String())
-						continue
-					}
-
-					svcInfo.nodePorthnsID = hnsLoadBalancer.hnsID
-					klog.V(3).InfoS("Hns LoadBalancer resource created for nodePort resources", "clusterIP", svcInfo.ClusterIP(), "nodeport", svcInfo.NodePort(), "hnsID", hnsLoadBalancer.hnsID, "sourceVip", sourceVip, "proxierIPFamily", proxier.ipFamily, "nodeIP", proxier.nodeIP.String())
-				} else {
-					klog.V(3).InfoS("Skipped creating Hns LoadBalancer for nodePort resources", "clusterIP", svcInfo.ClusterIP(), "nodeport", svcInfo.NodePort(), "allEndpointsTerminating", allEndpointsTerminating)
-				}
-			}
-		} else {
-			klog.V(3).InfoS("Skipped configuring NodePort for service", "serviceName", svcName, "nodePort", svcInfo.NodePort(), "proxierIPFamily", proxier.ipFamily)
 		}
 
 		// Create a Load Balancer Policy for each external IP
@@ -1550,51 +1341,28 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				externalIPEndpoints = hnsLocalEndpoints
 			}
 
-			if proxier.requiresUpdateLoadbalancer(externalIP.hnsID, len(externalIPEndpoints)) && endpointsAvailableForLB {
-				hnsLoadBalancer, err = hns.updateLoadBalancer(
-					externalIP.hnsID,
+			if len(externalIPEndpoints) > 0 {
+				// Try loading existing policies, if already available
+				hnsLoadBalancer, err = hns.getLoadBalancer(
+					externalIPEndpoints,
+					loadBalancerFlags{isDSR: svcInfo.localTrafficDSR, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.isIPv6Mode},
 					sourceVip,
 					externalIP.ip,
-					externalIPEndpoints,
-					loadBalancerFlags{isVipExternalIP: true, isDSR: svcInfo.localTrafficDSR, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.ipFamily == v1.IPv6Protocol},
 					Enum(svcInfo.Protocol()),
 					uint16(svcInfo.targetPort),
 					uint16(svcInfo.Port()),
 					queriedLoadBalancers,
 				)
-				if skipIteration := proxier.handleUpdateLoadbalancerFailure(err, externalIP.hnsID, externalIP.ip, len(externalIPEndpoints)); skipIteration {
+				if err != nil {
+					klog.ErrorS(err, "Policy creation failed")
 					continue
 				}
-			}
-
-			if !proxier.requiresUpdateLoadbalancer(externalIP.hnsID, len(externalIPEndpoints)) {
-				proxier.deleteExistingLoadBalancer(hns, svcInfo.winProxyOptimization, &externalIP.hnsID, externalIP.ip, Enum(svcInfo.Protocol()), uint16(svcInfo.targetPort), uint16(svcInfo.Port()), externalIPEndpoints, queriedLoadBalancers)
-
-				if len(externalIPEndpoints) > 0 && endpointsAvailableForLB {
-					// If all endpoints are in terminating stage, then no need to External IP LoadBalancer
-					// Try loading existing policies, if already available
-					hnsLoadBalancer, err = hns.getLoadBalancer(
-						externalIPEndpoints,
-						loadBalancerFlags{isVipExternalIP: true, isDSR: svcInfo.localTrafficDSR, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.ipFamily == v1.IPv6Protocol},
-						sourceVip,
-						externalIP.ip,
-						Enum(svcInfo.Protocol()),
-						uint16(svcInfo.targetPort),
-						uint16(svcInfo.Port()),
-						queriedLoadBalancers,
-					)
-					if err != nil {
-						klog.ErrorS(err, "ExternalIP policy creation failed", "externalIP", externalIP.ip)
-						continue
-					}
-					externalIP.hnsID = hnsLoadBalancer.hnsID
-					klog.V(3).InfoS("Hns LoadBalancer resource created for externalIP resources", "externalIPInfo", externalIP, "hnsID", hnsLoadBalancer.hnsID)
-				} else {
-					klog.V(3).InfoS("Skipped creating Hns LoadBalancer for externalIP resources", "externalIPInfo", externalIP, "allEndpointsTerminating", allEndpointsTerminating)
-				}
+				externalIP.hnsID = hnsLoadBalancer.hnsID
+				klog.V(3).InfoS("Hns LoadBalancer resource created for externalIP resources", "externalIP", externalIP, "hnsID", hnsLoadBalancer.hnsID)
+			} else {
+				klog.V(3).InfoS("Skipped creating Hns LoadBalancer for externalIP resources", "externalIP", externalIP, "hnsID", hnsLoadBalancer.hnsID)
 			}
 		}
-
 		// Create a Load Balancer Policy for each loadbalancer ingress
 		for _, lbIngressIP := range svcInfo.loadBalancerIngressIPs {
 			// Try loading existing policies, if already available
@@ -1603,96 +1371,48 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 				lbIngressEndpoints = hnsLocalEndpoints
 			}
 
-			if proxier.requiresUpdateLoadbalancer(lbIngressIP.hnsID, len(lbIngressEndpoints)) {
-				hnsLoadBalancer, err = hns.updateLoadBalancer(
-					lbIngressIP.hnsID,
+			if len(lbIngressEndpoints) > 0 {
+				hnsLoadBalancer, err := hns.getLoadBalancer(
+					lbIngressEndpoints,
+					loadBalancerFlags{isDSR: svcInfo.preserveDIP || svcInfo.localTrafficDSR, useMUX: svcInfo.preserveDIP, preserveDIP: svcInfo.preserveDIP, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.isIPv6Mode},
 					sourceVip,
 					lbIngressIP.ip,
-					lbIngressEndpoints,
-					loadBalancerFlags{isVipExternalIP: true, isDSR: svcInfo.preserveDIP || svcInfo.localTrafficDSR, useMUX: svcInfo.preserveDIP, preserveDIP: svcInfo.preserveDIP, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.ipFamily == v1.IPv6Protocol},
 					Enum(svcInfo.Protocol()),
 					uint16(svcInfo.targetPort),
 					uint16(svcInfo.Port()),
 					queriedLoadBalancers,
 				)
-				if skipIteration := proxier.handleUpdateLoadbalancerFailure(err, lbIngressIP.hnsID, lbIngressIP.ip, len(lbIngressEndpoints)); skipIteration {
+				if err != nil {
+					klog.ErrorS(err, "Policy creation failed")
 					continue
 				}
+				lbIngressIP.hnsID = hnsLoadBalancer.hnsID
+				klog.V(3).InfoS("Hns LoadBalancer resource created for loadBalancer Ingress resources", "lbIngressIP", lbIngressIP)
+			} else {
+				klog.V(3).InfoS("Skipped creating Hns LoadBalancer for loadBalancer Ingress resources", "lbIngressIP", lbIngressIP)
 			}
 
-			if !proxier.requiresUpdateLoadbalancer(lbIngressIP.hnsID, len(lbIngressEndpoints)) {
-				proxier.deleteExistingLoadBalancer(hns, svcInfo.winProxyOptimization, &lbIngressIP.hnsID, lbIngressIP.ip, Enum(svcInfo.Protocol()), uint16(svcInfo.targetPort), uint16(svcInfo.Port()), lbIngressEndpoints, queriedLoadBalancers)
-
-				if len(lbIngressEndpoints) > 0 {
-					hnsLoadBalancer, err := hns.getLoadBalancer(
-						lbIngressEndpoints,
-						loadBalancerFlags{isVipExternalIP: true, isDSR: svcInfo.preserveDIP || svcInfo.localTrafficDSR, useMUX: svcInfo.preserveDIP, preserveDIP: svcInfo.preserveDIP, sessionAffinity: sessionAffinityClientIP, isIPv6: proxier.ipFamily == v1.IPv6Protocol},
-						sourceVip,
-						lbIngressIP.ip,
-						Enum(svcInfo.Protocol()),
-						uint16(svcInfo.targetPort),
-						uint16(svcInfo.Port()),
-						queriedLoadBalancers,
-					)
-					if err != nil {
-						klog.ErrorS(err, "IngressIP policy creation failed", "lbIngressIP", lbIngressIP.ip, "serviceName", svcName, "proxierIPFamily", proxier.ipFamily)
-						continue
-					}
-					lbIngressIP.hnsID = hnsLoadBalancer.hnsID
-					klog.V(3).InfoS("Hns LoadBalancer resource created for loadBalancer Ingress resources", "lbIngressIPInfo", lbIngressIP, "hnsID", hnsLoadBalancer.hnsID, "serviceName", svcName, "proxierIPFamily", proxier.ipFamily)
-				} else {
-					klog.V(3).InfoS("Skipped creating Hns LoadBalancer for loadBalancer Ingress resources", "lbIngressIPInfo", lbIngressIP)
-				}
-			}
-
-			if proxier.forwardHealthCheckVip && gatewayHnsendpoint != nil && endpointsAvailableForLB {
-				// Avoid creating health check loadbalancer if all the endpoints are terminating
+			if proxier.forwardHealthCheckVip && gatewayHnsendpoint != nil {
 				nodeport := proxier.healthzPort
 				if svcInfo.HealthCheckNodePort() != 0 {
 					nodeport = svcInfo.HealthCheckNodePort()
 				}
-
-				gwEndpoints := []endpointInfo{*gatewayHnsendpoint}
-
-				if proxier.requiresUpdateLoadbalancer(lbIngressIP.healthCheckHnsID, len(gwEndpoints)) {
-					hnsLoadBalancer, err = hns.updateLoadBalancer(
-						lbIngressIP.healthCheckHnsID,
-						sourceVip,
-						lbIngressIP.ip,
-						gwEndpoints,
-						loadBalancerFlags{isDSR: false, useMUX: svcInfo.preserveDIP, preserveDIP: svcInfo.preserveDIP},
-						Enum(svcInfo.Protocol()),
-						uint16(nodeport),
-						uint16(nodeport),
-						queriedLoadBalancers,
-					)
-					if skipIteration := proxier.handleUpdateLoadbalancerFailure(err, lbIngressIP.healthCheckHnsID, lbIngressIP.ip, 1); skipIteration {
-						continue
-					}
+				hnsHealthCheckLoadBalancer, err := hns.getLoadBalancer(
+					[]endpointsInfo{*gatewayHnsendpoint},
+					loadBalancerFlags{isDSR: false, useMUX: svcInfo.preserveDIP, preserveDIP: svcInfo.preserveDIP},
+					sourceVip,
+					lbIngressIP.ip,
+					Enum(svcInfo.Protocol()),
+					uint16(nodeport),
+					uint16(nodeport),
+					queriedLoadBalancers,
+				)
+				if err != nil {
+					klog.ErrorS(err, "Policy creation failed")
+					continue
 				}
-
-				if !proxier.requiresUpdateLoadbalancer(lbIngressIP.healthCheckHnsID, len(gwEndpoints)) {
-					proxier.deleteExistingLoadBalancer(hns, svcInfo.winProxyOptimization, &lbIngressIP.healthCheckHnsID, lbIngressIP.ip, Enum(svcInfo.Protocol()), uint16(nodeport), uint16(nodeport), gwEndpoints, queriedLoadBalancers)
-
-					hnsHealthCheckLoadBalancer, err := hns.getLoadBalancer(
-						gwEndpoints,
-						loadBalancerFlags{isDSR: false, useMUX: svcInfo.preserveDIP, preserveDIP: svcInfo.preserveDIP},
-						sourceVip,
-						lbIngressIP.ip,
-						Enum(svcInfo.Protocol()),
-						uint16(nodeport),
-						uint16(nodeport),
-						queriedLoadBalancers,
-					)
-					if err != nil {
-						klog.ErrorS(err, "Healthcheck loadbalancer policy creation failed", "lbIngressIP", lbIngressIP.ip, "serviceName", svcName, "proxierIPFamily", proxier.ipFamily)
-						continue
-					}
-					lbIngressIP.healthCheckHnsID = hnsHealthCheckLoadBalancer.hnsID
-					klog.V(3).InfoS("Hns Health Check LoadBalancer resource created for loadBalancer Ingress resources", "ip", lbIngressIP)
-				}
-			} else {
-				klog.V(3).InfoS("Skipped creating Hns Health Check LoadBalancer for loadBalancer Ingress resources", "IngressIPInfo", lbIngressIP, "allEndpointsTerminating", allEndpointsTerminating)
+				lbIngressIP.healthCheckHnsID = hnsHealthCheckLoadBalancer.hnsID
+				klog.V(3).InfoS("Hns Health Check LoadBalancer resource created for loadBalancer Ingress resources", "ip", lbIngressIP)
 			}
 		}
 		svcInfo.policyApplied = true
@@ -1700,97 +1420,31 @@ func (proxier *Proxier) syncProxyRules() (retryError error) {
 	}
 
 	if proxier.healthzServer != nil {
-		proxier.healthzServer.Updated(proxier.ipFamily)
+		proxier.healthzServer.Updated()
 	}
-	metrics.SyncProxyRulesLastTimestamp.WithLabelValues(string(proxier.ipFamily)).SetToCurrentTime()
+	metrics.SyncProxyRulesLastTimestamp.SetToCurrentTime()
 
 	// Update service healthchecks.  The endpoints list might include services that are
 	// not "OnlyLocal", but the services list will not, and the serviceHealthServer
 	// will just drop those endpoints.
-	if err := proxier.serviceHealthServer.SyncServices(proxier.svcPortMap.HealthCheckNodePorts()); err != nil {
+	if err := proxier.serviceHealthServer.SyncServices(serviceUpdateResult.HCServiceNodePorts); err != nil {
 		klog.ErrorS(err, "Error syncing healthcheck services")
 	}
-	if err := proxier.serviceHealthServer.SyncEndpoints(proxier.endpointsMap.LocalReadyEndpoints()); err != nil {
+	if err := proxier.serviceHealthServer.SyncEndpoints(endpointUpdateResult.HCEndpointsLocalIPSize); err != nil {
 		klog.ErrorS(err, "Error syncing healthcheck endpoints")
 	}
 
+	// Finish housekeeping.
+	// TODO: these could be made more consistent.
+	for _, svcIP := range staleServices.UnsortedList() {
+		// TODO : Check if this is required to cleanup stale services here
+		klog.V(5).InfoS("Pending delete stale service IP connections", "IP", svcIP)
+	}
+
 	// remove stale endpoint refcount entries
-	for epIP := range proxier.terminatedEndpoints {
-		klog.V(5).InfoS("Terminated endpoints ready for deletion", "epIP", epIP)
-		if epToDelete := queriedEndpoints[epIP]; epToDelete != nil && epToDelete.hnsID != "" && !epToDelete.IsLocal() {
-			if refCount := proxier.endPointsRefCount.getRefCount(epToDelete.hnsID); refCount == nil || *refCount == 0 {
-				err := proxier.hns.deleteEndpoint(epToDelete.hnsID)
-				if err != nil {
-					klog.ErrorS(err, "Deleting unreferenced remote endpoint failed", "hnsID", epToDelete.hnsID)
-				} else {
-					klog.V(3).InfoS("Deleting unreferenced remote endpoint succeeded", "hnsID", epToDelete.hnsID, "IP", epToDelete.ip)
-				}
-			}
+	for hnsID, referenceCount := range proxier.endPointsRefCount {
+		if *referenceCount <= 0 {
+			delete(proxier.endPointsRefCount, hnsID)
 		}
 	}
-	// This will cleanup stale load balancers which are pending delete
-	// in last iteration
-	proxier.cleanupStaleLoadbalancers()
-	return
-}
-
-// deleteExistingLoadBalancer checks whether loadbalancer delete is needed or not.
-// If it is needed, the function will delete the existing loadbalancer and return true, else false.
-func (proxier *Proxier) deleteExistingLoadBalancer(hns HostNetworkService, winProxyOptimization bool, lbHnsID *string, vip string, protocol, intPort, extPort uint16, endpoints []endpointInfo, queriedLoadBalancers map[loadBalancerIdentifier]*loadBalancerInfo) bool {
-
-	if !winProxyOptimization || *lbHnsID == "" {
-		// Loadbalancer delete not needed
-		return false
-	}
-
-	lbID, lbIdErr := findLoadBalancerID(
-		endpoints,
-		vip,
-		protocol,
-		intPort,
-		extPort,
-		proxier.ipFamily == v1.IPv6Protocol,
-	)
-
-	if lbIdErr != nil {
-		return proxier.deleteLoadBalancer(hns, lbHnsID)
-	}
-
-	if _, ok := queriedLoadBalancers[lbID]; ok {
-		// The existing loadbalancer in the system is same as what we try to delete and recreate. So we skip deleting.
-		return false
-	}
-
-	return proxier.deleteLoadBalancer(hns, lbHnsID)
-}
-
-func (proxier *Proxier) deleteLoadBalancer(hns HostNetworkService, lbHnsID *string) bool {
-	klog.V(3).InfoS("Hns LoadBalancer delete triggered for loadBalancer resources", "lbHnsID", *lbHnsID, "proxierIPFamily", proxier.ipFamily)
-	if err := hns.deleteLoadBalancer(*lbHnsID); err != nil {
-		klog.ErrorS(err, "LoadBalancer deletion failed. Adding to stale loadbalancers.", "hnsID", *lbHnsID)
-		// This will be cleanup by cleanupStaleLoadbalancer fnction.
-		proxier.mapStaleLoadbalancers[*lbHnsID] = true
-	} else {
-		klog.V(3).InfoS("Hns LoadBalancer resource deleted for loadBalancer resources", "lbHnsID", *lbHnsID)
-	}
-	*lbHnsID = ""
-	return true
-}
-
-type localHostMacProvider struct{}
-
-func (r *localHostMacProvider) GetHostMac(nodeIP net.IP) string {
-	var hostMac string
-	interfaces, _ := net.Interfaces()
-	for _, inter := range interfaces {
-		addresses, _ := inter.Addrs()
-		for _, addr := range addresses {
-			addrIP, _, _ := netutils.ParseCIDRSloppy(addr.String())
-			if addrIP.String() == nodeIP.String() {
-				klog.V(2).InfoS("Record Host MAC address", "addr", inter.HardwareAddr)
-				hostMac = inter.HardwareAddr.String()
-			}
-		}
-	}
-	return hostMac
 }

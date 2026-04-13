@@ -19,7 +19,6 @@ package v1
 import metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 // +genclient
-// +genclient:method=GetClusterTestType,verb=get
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 // TestType is a top-level type. A client is created for it.
@@ -44,18 +43,16 @@ type TestTypeList struct {
 }
 
 type TestTypeStatus struct {
-	Blah string `json:"blah"`
+	Blah string
 }
 
 // +genclient:nonNamespaced
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 
 type ClusterTestTypeList struct {
-	metav1.TypeMeta `json:",inline"`
-	// +optional
-	metav1.ListMeta `json:"metadata,omitempty"`
-
-	Items []ClusterTestType `json:"items"`
+	metav1.TypeMeta
+	metav1.ListMeta
+	Items []ClusterTestType
 }
 
 // +genclient
@@ -72,8 +69,6 @@ type ClusterTestType struct {
 	Status ClusterTestTypeStatus `json:"status,omitempty"`
 }
 
-// Struct level comment
 type ClusterTestTypeStatus struct {
-	// Field level comment
-	Blah string `json:"blah"`
+	Blah string
 }

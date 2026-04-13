@@ -5,6 +5,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:controller:bootstrap-signer
@@ -40,6 +41,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: extension-apiserver-authentication-reader
@@ -60,66 +62,59 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system::leader-locking-kube-controller-manager
     namespace: kube-system
   rules:
   - apiGroups:
-    - coordination.k8s.io
+    - ""
     resources:
-    - leases
+    - configmaps
     verbs:
-    - create
-    - get
-    - list
-    - update
     - watch
   - apiGroups:
-    - coordination.k8s.io
+    - ""
+    resourceNames:
+    - kube-controller-manager
     resources:
-    - leasecandidates
+    - configmaps
     verbs:
-    - create
     - get
-    - list
     - update
-    - watch
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: Role
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system::leader-locking-kube-scheduler
     namespace: kube-system
   rules:
   - apiGroups:
-    - coordination.k8s.io
+    - ""
     resources:
-    - leases
+    - configmaps
     verbs:
-    - create
-    - get
-    - list
-    - update
     - watch
   - apiGroups:
-    - coordination.k8s.io
+    - ""
+    resourceNames:
+    - kube-scheduler
     resources:
-    - leasecandidates
+    - configmaps
     verbs:
-    - create
     - get
-    - list
     - update
-    - watch
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: Role
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:controller:bootstrap-signer
@@ -138,6 +133,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:controller:cloud-provider
@@ -157,6 +153,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:controller:token-cleaner

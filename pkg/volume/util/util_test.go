@@ -17,10 +17,10 @@ limitations under the License.
 package util
 
 import (
+	"io/ioutil"
 	"os"
 	"reflect"
 	"runtime"
-	"slices"
 	"testing"
 
 	v1 "k8s.io/api/core/v1"
@@ -31,8 +31,9 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	_ "k8s.io/kubernetes/pkg/apis/core/install"
 	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/kubernetes/pkg/util/slice"
 	"k8s.io/kubernetes/pkg/volume"
-	"k8s.io/utils/ptr"
+	utilptr "k8s.io/utils/pointer"
 )
 
 func TestLoadPodFromFile(t *testing.T) {
@@ -90,7 +91,7 @@ spec:
 	}
 
 	for _, test := range tests {
-		tempFile, err := os.CreateTemp("", "podfile")
+		tempFile, err := ioutil.TempFile("", "podfile")
 		defer os.Remove(tempFile.Name())
 		if err != nil {
 			t.Fatalf("cannot create temporary file: %v", err)
@@ -167,14 +168,14 @@ func TestFsUserFrom(t *testing.T) {
 					InitContainers: []v1.Container{
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 					},
 					Containers: []v1.Container{
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 						{
@@ -193,62 +194,25 @@ func TestFsUserFrom(t *testing.T) {
 					InitContainers: []v1.Container{
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](999),
+								RunAsUser: utilptr.Int64Ptr(999),
 							},
 						},
 					},
 					Containers: []v1.Container{
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
-							},
-						},
-					},
-					EphemeralContainers: []v1.EphemeralContainer{
-						{
-							EphemeralContainerCommon: v1.EphemeralContainerCommon{
-								SecurityContext: &v1.SecurityContext{
-									RunAsUser: ptr.To[int64](1001),
-								},
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 					},
 				},
 			},
 			wantFsUser: nil,
-		},
-		{
-			desc: "init and regular containers have runAsUser specified and the same",
-			pod: &v1.Pod{
-				Spec: v1.PodSpec{
-					SecurityContext: &v1.PodSecurityContext{},
-					InitContainers: []v1.Container{
-						{
-							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
-							},
-						},
-					},
-					Containers: []v1.Container{
-						{
-							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
-							},
-						},
-						{
-							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
-							},
-						},
-					},
-				},
-			},
-			wantFsUser: ptr.To[int64](1000),
 		},
 		{
 			desc: "all have runAsUser specified and the same",
@@ -258,34 +222,25 @@ func TestFsUserFrom(t *testing.T) {
 					InitContainers: []v1.Container{
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 					},
 					Containers: []v1.Container{
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 						{
 							SecurityContext: &v1.SecurityContext{
-								RunAsUser: ptr.To[int64](1000),
-							},
-						},
-					},
-					EphemeralContainers: []v1.EphemeralContainer{
-						{
-							EphemeralContainerCommon: v1.EphemeralContainerCommon{
-								SecurityContext: &v1.SecurityContext{
-									RunAsUser: ptr.To[int64](1000),
-								},
+								RunAsUser: utilptr.Int64Ptr(1000),
 							},
 						},
 					},
 				},
 			},
-			wantFsUser: ptr.To[int64](1000),
+			wantFsUser: utilptr.Int64Ptr(1000),
 		},
 	}
 
@@ -386,9 +341,7 @@ func TestMountOptionFromSpec(t *testing.T) {
 
 	for name, scenario := range scenarios {
 		mountOptions := MountOptionFromSpec(scenario.volume, scenario.systemOptions...)
-		slices.Sort(mountOptions)
-		slices.Sort(scenario.expectedMountList)
-		if !reflect.DeepEqual(mountOptions, scenario.expectedMountList) {
+		if !reflect.DeepEqual(slice.SortStrings(mountOptions), slice.SortStrings(scenario.expectedMountList)) {
 			t.Errorf("for %s expected mount options : %v got %v", name, scenario.expectedMountList, mountOptions)
 		}
 	}
@@ -638,12 +591,13 @@ func TestMakeAbsolutePath(t *testing.T) {
 }
 
 func TestGetPodVolumeNames(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SELinuxMountReadWriteOncePod, true)
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReadWriteOncePod, true)()
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.SELinuxMountReadWriteOncePod, true)()
 	tests := []struct {
 		name                    string
 		pod                     *v1.Pod
-		expectedMounts          sets.Set[string]
-		expectedDevices         sets.Set[string]
+		expectedMounts          sets.String
+		expectedDevices         sets.String
 		expectedSELinuxContexts map[string][]*v1.SELinuxOptions
 	}{
 		{
@@ -651,8 +605,8 @@ func TestGetPodVolumeNames(t *testing.T) {
 			pod: &v1.Pod{
 				Spec: v1.PodSpec{},
 			},
-			expectedMounts:  sets.New[string](),
-			expectedDevices: sets.New[string](),
+			expectedMounts:  sets.NewString(),
+			expectedDevices: sets.NewString(),
 		},
 		{
 			name: "pod with volumes",
@@ -695,8 +649,8 @@ func TestGetPodVolumeNames(t *testing.T) {
 					},
 				},
 			},
-			expectedMounts:  sets.New[string]("vol1", "vol2"),
-			expectedDevices: sets.New[string]("vol3", "vol4"),
+			expectedMounts:  sets.NewString("vol1", "vol2"),
+			expectedDevices: sets.NewString("vol3", "vol4"),
 		},
 		{
 			name: "pod with init containers",
@@ -739,8 +693,8 @@ func TestGetPodVolumeNames(t *testing.T) {
 					},
 				},
 			},
-			expectedMounts:  sets.New[string]("vol1", "vol2"),
-			expectedDevices: sets.New[string]("vol3", "vol4"),
+			expectedMounts:  sets.NewString("vol1", "vol2"),
+			expectedDevices: sets.NewString("vol3", "vol4"),
 		},
 		{
 			name: "pod with multiple containers",
@@ -798,8 +752,8 @@ func TestGetPodVolumeNames(t *testing.T) {
 					},
 				},
 			},
-			expectedMounts:  sets.New[string]("vol1", "vol3"),
-			expectedDevices: sets.New[string]("vol2", "vol4"),
+			expectedMounts:  sets.NewString("vol1", "vol3"),
+			expectedDevices: sets.NewString("vol2", "vol4"),
 		},
 		{
 			name: "pod with ephemeral containers",
@@ -840,8 +794,8 @@ func TestGetPodVolumeNames(t *testing.T) {
 					},
 				},
 			},
-			expectedMounts:  sets.New[string]("vol1", "vol2"),
-			expectedDevices: sets.New[string](),
+			expectedMounts:  sets.NewString("vol1", "vol2"),
+			expectedDevices: sets.NewString(),
 		},
 		{
 			name: "pod with SELinuxOptions",
@@ -913,7 +867,7 @@ func TestGetPodVolumeNames(t *testing.T) {
 					},
 				},
 			},
-			expectedMounts: sets.New[string]("vol1", "vol2", "vol3"),
+			expectedMounts: sets.NewString("vol1", "vol2", "vol3"),
 			expectedSELinuxContexts: map[string][]*v1.SELinuxOptions{
 				"vol1": {
 					{
@@ -947,12 +901,12 @@ func TestGetPodVolumeNames(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			mounts, devices, contexts := GetPodVolumeNames(test.pod, true /* collectSELinuxOptions */)
+			mounts, devices, contexts := GetPodVolumeNames(test.pod)
 			if !mounts.Equal(test.expectedMounts) {
-				t.Errorf("Expected mounts: %q, got %q", sets.List[string](mounts), sets.List[string](test.expectedMounts))
+				t.Errorf("Expected mounts: %q, got %q", mounts.List(), test.expectedMounts.List())
 			}
 			if !devices.Equal(test.expectedDevices) {
-				t.Errorf("Expected devices: %q, got %q", sets.List[string](devices), sets.List[string](test.expectedDevices))
+				t.Errorf("Expected devices: %q, got %q", devices.List(), test.expectedDevices.List())
 			}
 			if len(contexts) == 0 {
 				contexts = nil

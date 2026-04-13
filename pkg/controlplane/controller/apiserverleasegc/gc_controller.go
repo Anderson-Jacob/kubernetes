@@ -18,6 +18,7 @@ package apiserverleasegc
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	v1 "k8s.io/api/coordination/v1"
@@ -70,38 +71,29 @@ func NewAPIServerLeaseGC(clientset kubernetes.Interface, gcCheckPeriod time.Dura
 }
 
 // Run starts one worker.
-//
-//logcheck:context // RunWithContext should be used instead of Run in code which supports contextual logging.
 func (c *Controller) Run(stopCh <-chan struct{}) {
-	c.RunWithContext(wait.ContextForChannel(stopCh))
-}
+	defer utilruntime.HandleCrash()
+	defer klog.Infof("Shutting down apiserver lease garbage collector")
 
-// RunWithContext starts one worker with a context.
-func (c *Controller) RunWithContext(ctx context.Context) {
-	logger := klog.FromContext(ctx)
-	defer utilruntime.HandleCrashWithContext(ctx)
-	defer logger.Info("Shutting down apiserver lease garbage collector")
-
-	logger.Info("Starting apiserver lease garbage collector")
+	klog.Infof("Starting apiserver lease garbage collector")
 
 	// we have a personal informer that is narrowly scoped, start it.
-	go c.leaseInformer.RunWithContext(ctx)
+	go c.leaseInformer.Run(stopCh)
 
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, c.leasesSynced) {
-		utilruntime.HandleErrorWithContext(ctx, nil, "Timed out waiting for caches to sync")
+	if !cache.WaitForCacheSync(stopCh, c.leasesSynced) {
+		utilruntime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
 		return
 	}
 
-	go wait.UntilWithContext(ctx, c.gc, c.gcCheckPeriod)
+	go wait.Until(c.gc, c.gcCheckPeriod, stopCh)
 
-	<-ctx.Done()
+	<-stopCh
 }
 
-func (c *Controller) gc(ctx context.Context) {
+func (c *Controller) gc() {
 	leases, err := c.leaseLister.Leases(c.leaseNamespace).List(labels.Everything())
-	logger := klog.FromContext(ctx)
 	if err != nil {
-		logger.Error(err, "Error while listing apiserver leases")
+		klog.ErrorS(err, "Error while listing apiserver leases")
 		return
 	}
 	for _, lease := range leases {
@@ -110,16 +102,16 @@ func (c *Controller) gc(ctx context.Context) {
 			continue
 		}
 		// double check latest lease from apiserver before deleting
-		lease, err := c.kubeclientset.CoordinationV1().Leases(c.leaseNamespace).Get(ctx, lease.Name, metav1.GetOptions{})
+		lease, err := c.kubeclientset.CoordinationV1().Leases(c.leaseNamespace).Get(context.TODO(), lease.Name, metav1.GetOptions{})
 		if err != nil && !errors.IsNotFound(err) {
-			logger.Error(err, "Error getting lease")
+			klog.ErrorS(err, "Error getting lease")
 			continue
 		}
 		if errors.IsNotFound(err) || lease == nil {
 			// In an HA cluster, this can happen if the lease was deleted
 			// by the same GC controller in another apiserver, which is legit.
 			// We don't expect other components to delete the lease.
-			logger.V(4).Info("Cannot find apiserver lease", "err", err)
+			klog.V(4).InfoS("Cannot find apiserver lease", "err", err)
 			continue
 		}
 		// evaluate lease from apiserver
@@ -127,14 +119,14 @@ func (c *Controller) gc(ctx context.Context) {
 			continue
 		}
 		if err := c.kubeclientset.CoordinationV1().Leases(c.leaseNamespace).Delete(
-			ctx, lease.Name, metav1.DeleteOptions{}); err != nil {
+			context.TODO(), lease.Name, metav1.DeleteOptions{}); err != nil {
 			if errors.IsNotFound(err) {
 				// In an HA cluster, this can happen if the lease was deleted
 				// by the same GC controller in another apiserver, which is legit.
 				// We don't expect other components to delete the lease.
-				logger.V(4).Info("Apiserver lease is gone already", "err", err)
+				klog.V(4).InfoS("Apiserver lease is gone already", "err", err)
 			} else {
-				logger.Error(err, "Error deleting lease")
+				klog.ErrorS(err, "Error deleting lease")
 			}
 		}
 	}

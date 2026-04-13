@@ -30,21 +30,16 @@ import (
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
-	basemetric "k8s.io/component-base/metrics"
-	metricstestutil "k8s.io/component-base/metrics/testutil"
+	fakecloud "k8s.io/cloud-provider/fake"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
-	"k8s.io/kubernetes/pkg/controller/podgc"
-	podgcmetrics "k8s.io/kubernetes/pkg/controller/podgc/metrics"
 	"k8s.io/kubernetes/pkg/controller/volume/attachdetach"
 	volumecache "k8s.io/kubernetes/pkg/controller/volume/attachdetach/cache"
-	"k8s.io/kubernetes/pkg/controller/volume/attachdetach/metrics"
 	"k8s.io/kubernetes/pkg/controller/volume/persistentvolume"
 	persistentvolumeoptions "k8s.io/kubernetes/pkg/controller/volume/persistentvolume/options"
 	"k8s.io/kubernetes/pkg/volume"
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func fakePodWithVol(namespace string) *v1.Pod {
@@ -124,7 +119,7 @@ func fakePodWithPVC(name, pvcName, namespace string) (*v1.Pod, *v1.PersistentVol
 			AccessModes: []v1.PersistentVolumeAccessMode{
 				v1.ReadWriteOnce,
 			},
-			Resources: v1.VolumeResourceRequirements{
+			Resources: v1.ResourceRequirements{
 				Requests: v1.ResourceList{
 					v1.ResourceName(v1.ResourceStorage): resource.MustParse("5Gi"),
 				},
@@ -142,104 +137,12 @@ var defaultTimerConfig = attachdetach.TimerConfig{
 	DesiredStateOfWorldPopulatorListPodsRetryDuration: 3 * time.Second,
 }
 
-// TestPodTerminationWithNodeOOSDetach integration test verifies that if `out-of-service` taints is applied to the node
-// Which is shutdown non gracefully, then all the pods will immediately get terminated and volume be immediately detached
-// without waiting for the default timout period
-func TestPodTerminationWithNodeOOSDetach(t *testing.T) {
-	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
-	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
-	defer server.TearDownFn()
-
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	testClient, ctrl, pvCtrl, podgcCtrl, informers := createAdClients(tCtx, t, server, defaultSyncPeriod, attachdetach.TimerConfig{
-		ReconcilerLoopPeriod:                        100 * time.Millisecond,
-		ReconcilerMaxWaitForUnmountDuration:         6 * time.Second,
-		DesiredStateOfWorldPopulatorLoopSleepPeriod: 24 * time.Hour,
-		// Use high duration to disable DesiredStateOfWorldPopulator.findAndAddActivePods loop in test.
-		DesiredStateOfWorldPopulatorListPodsRetryDuration: 24 * time.Hour,
-	})
-
-	namespaceName := "test-node-oos"
-	nodeName := "node-sandbox"
-	node := &v1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: nodeName,
-			Annotations: map[string]string{
-				util.ControllerManagedAttachAnnotation: "true",
-			},
-		},
-	}
-	ns := framework.CreateNamespaceOrDie(testClient, namespaceName, t)
-	defer framework.DeleteNamespaceOrDie(testClient, ns, t)
-
-	_, err := testClient.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{})
-	if err != nil {
-		t.Fatalf("Failed to created node : %v", err)
-	}
-
-	pod := fakePodWithVol(namespaceName)
-	if _, err := testClient.CoreV1().Pods(pod.Namespace).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
-		t.Errorf("Failed to create pod : %v", err)
-	}
-
-	// start controller loop
-	podInformer := informers.Core().V1().Pods().Informer()
-	informers.Start(tCtx.Done())
-	informers.WaitForCacheSync(tCtx.Done())
-	go ctrl.Run(tCtx)
-	go pvCtrl.Run(tCtx)
-	go podgcCtrl.Run(tCtx)
-
-	waitToObservePods(t, podInformer, 1)
-	// wait for volume to be attached
-	waitForVolumeToBeAttached(tCtx, t, testClient, pod.Name, nodeName)
-
-	// Patch the node to mark the volume in use as attach-detach controller verifies if safe to detach the volume
-	// based on that.
-	node.Status.VolumesInUse = append(node.Status.VolumesInUse, "kubernetes.io/mock-provisioner/fake-mount")
-	node, err = testClient.CoreV1().Nodes().UpdateStatus(context.TODO(), node, metav1.UpdateOptions{})
-	if err != nil {
-		t.Fatalf("error in patch volumeInUse status to nodes: %s", err)
-	}
-	// Delete the pod with grace period time so that it is stuck in terminating state
-	gracePeriod := int64(300)
-	err = testClient.CoreV1().Pods(namespaceName).Delete(context.TODO(), pod.Name, metav1.DeleteOptions{
-		GracePeriodSeconds: &gracePeriod,
-	})
-	if err != nil {
-		t.Fatalf("error in deleting pod: %v", err)
-	}
-
-	// varify that DeletionTimestamp is not nil, means pod is in `Terminating` stsate
-	waitForPodDeletionTimestampToSet(tCtx, t, testClient, pod.Name, pod.Namespace)
-
-	// taint the node `out-of-service`
-	taint := v1.Taint{
-		Key:    v1.TaintNodeOutOfService,
-		Effect: v1.TaintEffectNoExecute,
-	}
-	node.Spec.Taints = append(node.Spec.Taints, taint)
-	if _, err := testClient.CoreV1().Nodes().Update(context.TODO(), node, metav1.UpdateOptions{}); err != nil {
-		t.Fatalf("error in patch oos taint to node: %v", err)
-	}
-	waitForNodeToBeTainted(tCtx, t, testClient, v1.TaintNodeOutOfService, nodeName)
-
-	// Verify if the pod was force deleted.
-	// When the node has out-of-service taint, and only if node is NotReady and pod is Terminating force delete will happen.
-	waitForMetric(tCtx, t, podgcmetrics.DeletingPodsTotal.WithLabelValues(namespaceName, podgcmetrics.PodGCReasonTerminatingOutOfService), 1, "terminating-pod-metric")
-	// verify the volume was force detached
-	// Note: Metrics are accumulating
-	waitForMetric(tCtx, t, metrics.ForceDetachMetricCounter.WithLabelValues(metrics.ForceDetachReasonOutOfService), 1, "detach-metric")
-
-}
-
 // Via integration test we can verify that if pod delete
 // event is somehow missed by AttachDetach controller - it still
 // gets cleaned up by Desired State of World populator.
 func TestPodDeletionWithDswp(t *testing.T) {
 	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
-	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount"}, framework.SharedEtcd())
 	defer server.TearDownFn()
 
 	namespaceName := "test-pod-deletion"
@@ -252,36 +155,37 @@ func TestPodDeletionWithDswp(t *testing.T) {
 		},
 	}
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	testClient, ctrl, pvCtrl, podgcCtrl, informers := createAdClients(tCtx, t, server, defaultSyncPeriod, defaultTimerConfig)
+	testClient, ctrl, pvCtrl, informers := createAdClients(t, server, defaultSyncPeriod, defaultTimerConfig)
 
 	ns := framework.CreateNamespaceOrDie(testClient, namespaceName, t)
 	defer framework.DeleteNamespaceOrDie(testClient, ns, t)
 
 	pod := fakePodWithVol(namespaceName)
+	podStopCh := make(chan struct{})
 
-	if _, err := testClient.CoreV1().Nodes().Create(tCtx, node, metav1.CreateOptions{}); err != nil {
+	if _, err := testClient.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to created node : %v", err)
 	}
 
 	// start controller loop
-	go informers.Core().V1().Nodes().Informer().Run(tCtx.Done())
-	if _, err := testClient.CoreV1().Pods(ns.Name).Create(tCtx, pod, metav1.CreateOptions{}); err != nil {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go informers.Core().V1().Nodes().Informer().Run(ctx.Done())
+	if _, err := testClient.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
 		t.Errorf("Failed to create pod : %v", err)
 	}
 
 	podInformer := informers.Core().V1().Pods().Informer()
-	go podInformer.Run(tCtx.Done())
+	go podInformer.Run(ctx.Done())
 
-	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(tCtx.Done())
-	go informers.Core().V1().PersistentVolumes().Informer().Run(tCtx.Done())
-	go informers.Storage().V1().VolumeAttachments().Informer().Run(tCtx.Done())
-	initCSIObjects(tCtx.Done(), informers)
-	go ctrl.Run(tCtx)
+	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(ctx.Done())
+	go informers.Core().V1().PersistentVolumes().Informer().Run(ctx.Done())
+	go informers.Storage().V1().VolumeAttachments().Informer().Run(ctx.Done())
+	initCSIObjects(ctx.Done(), informers)
+	go ctrl.Run(ctx.Done())
 	// Run pvCtrl to avoid leaking goroutines started during its creation.
-	go pvCtrl.Run(tCtx)
-	go podgcCtrl.Run(tCtx)
+	go pvCtrl.Run(ctx)
 
 	waitToObservePods(t, podInformer, 1)
 	podKey, err := cache.MetaNamespaceKeyFunc(pod)
@@ -297,6 +201,7 @@ func TestPodDeletionWithDswp(t *testing.T) {
 
 	waitForPodsInDSWP(t, ctrl.GetDesiredStateOfWorld())
 	// let's stop pod events from getting triggered
+	close(podStopCh)
 	err = podInformer.GetStore().Delete(podInformerObj)
 	if err != nil {
 		t.Fatalf("Error deleting pod : %v", err)
@@ -312,9 +217,9 @@ func initCSIObjects(stopCh <-chan struct{}, informers clientgoinformers.SharedIn
 	go informers.Storage().V1().CSIDrivers().Informer().Run(stopCh)
 }
 
-func TestPodUpdateWithADC(t *testing.T) {
+func TestPodUpdateWithWithADC(t *testing.T) {
 	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
-	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount"}, framework.SharedEtcd())
 	defer server.TearDownFn()
 	namespaceName := "test-pod-update"
 
@@ -327,9 +232,7 @@ func TestPodUpdateWithADC(t *testing.T) {
 		},
 	}
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	testClient, ctrl, pvCtrl, podgcCtrl, informers := createAdClients(tCtx, t, server, defaultSyncPeriod, defaultTimerConfig)
+	testClient, ctrl, pvCtrl, informers := createAdClients(t, server, defaultSyncPeriod, defaultTimerConfig)
 
 	ns := framework.CreateNamespaceOrDie(testClient, namespaceName, t)
 	defer framework.DeleteNamespaceOrDie(testClient, ns, t)
@@ -352,14 +255,16 @@ func TestPodUpdateWithADC(t *testing.T) {
 	go podInformer.Run(podStopCh)
 
 	// start controller loop
-	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(tCtx.Done())
-	go informers.Core().V1().PersistentVolumes().Informer().Run(tCtx.Done())
-	go informers.Storage().V1().VolumeAttachments().Informer().Run(tCtx.Done())
-	initCSIObjects(tCtx.Done(), informers)
-	go ctrl.Run(tCtx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(ctx.Done())
+	go informers.Core().V1().PersistentVolumes().Informer().Run(ctx.Done())
+	go informers.Storage().V1().VolumeAttachments().Informer().Run(ctx.Done())
+	initCSIObjects(ctx.Done(), informers)
+	go ctrl.Run(ctx.Done())
 	// Run pvCtrl to avoid leaking goroutines started during its creation.
-	go pvCtrl.Run(tCtx)
-	go podgcCtrl.Run(tCtx)
+	go pvCtrl.Run(ctx)
 
 	waitToObservePods(t, podInformer, 1)
 	podKey, err := cache.MetaNamespaceKeyFunc(pod)
@@ -382,6 +287,79 @@ func TestPodUpdateWithADC(t *testing.T) {
 	}
 
 	waitForPodFuncInDSWP(t, ctrl.GetDesiredStateOfWorld(), 20*time.Second, "expected 0 pods in dsw after pod completion", 0)
+}
+
+func TestPodUpdateWithKeepTerminatedPodVolumes(t *testing.T) {
+	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount"}, framework.SharedEtcd())
+	defer server.TearDownFn()
+	namespaceName := "test-pod-update"
+
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "node-sandbox",
+			Annotations: map[string]string{
+				util.ControllerManagedAttachAnnotation:  "true",
+				util.KeepTerminatedPodVolumesAnnotation: "true",
+			},
+		},
+	}
+
+	testClient, ctrl, pvCtrl, informers := createAdClients(t, server, defaultSyncPeriod, defaultTimerConfig)
+
+	ns := framework.CreateNamespaceOrDie(testClient, namespaceName, t)
+	defer framework.DeleteNamespaceOrDie(testClient, ns, t)
+
+	pod := fakePodWithVol(namespaceName)
+	podStopCh := make(chan struct{})
+	defer close(podStopCh)
+
+	if _, err := testClient.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{}); err != nil {
+		t.Fatalf("Failed to created node : %v", err)
+	}
+
+	go informers.Core().V1().Nodes().Informer().Run(podStopCh)
+
+	if _, err := testClient.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
+		t.Errorf("Failed to create pod : %v", err)
+	}
+
+	podInformer := informers.Core().V1().Pods().Informer()
+	go podInformer.Run(podStopCh)
+
+	// start controller loop
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(ctx.Done())
+	go informers.Core().V1().PersistentVolumes().Informer().Run(ctx.Done())
+	go informers.Storage().V1().VolumeAttachments().Informer().Run(ctx.Done())
+	initCSIObjects(ctx.Done(), informers)
+	go ctrl.Run(ctx.Done())
+	// Run pvCtrl to avoid leaking goroutines started during its creation.
+	go pvCtrl.Run(ctx)
+
+	waitToObservePods(t, podInformer, 1)
+	podKey, err := cache.MetaNamespaceKeyFunc(pod)
+	if err != nil {
+		t.Fatalf("MetaNamespaceKeyFunc failed with : %v", err)
+	}
+
+	_, _, err = podInformer.GetStore().GetByKey(podKey)
+
+	if err != nil {
+		t.Fatalf("Pod not found in Pod Informer cache : %v", err)
+	}
+
+	waitForPodsInDSWP(t, ctrl.GetDesiredStateOfWorld())
+
+	pod.Status.Phase = v1.PodSucceeded
+
+	if _, err := testClient.CoreV1().Pods(ns.Name).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{}); err != nil {
+		t.Errorf("Failed to update pod : %v", err)
+	}
+
+	waitForPodFuncInDSWP(t, ctrl.GetDesiredStateOfWorld(), 20*time.Second, "expected non-zero pods in dsw if KeepTerminatedPodVolumesAnnotation is set", 1)
 }
 
 // wait for the podInformer to observe the pods. Call this function before
@@ -425,7 +403,7 @@ func waitForPodFuncInDSWP(t *testing.T, dswp volumecache.DesiredStateOfWorld, ch
 	}
 }
 
-func createAdClients(ctx context.Context, t *testing.T, server *kubeapiservertesting.TestServer, syncPeriod time.Duration, timers attachdetach.TimerConfig) (*clientset.Clientset, attachdetach.AttachDetachController, *persistentvolume.PersistentVolumeController, *podgc.PodGCController, clientgoinformers.SharedInformerFactory) {
+func createAdClients(t *testing.T, server *kubeapiservertesting.TestServer, syncPeriod time.Duration, timers attachdetach.TimerConfig) (*clientset.Clientset, attachdetach.AttachDetachController, *persistentvolume.PersistentVolumeController, clientgoinformers.SharedInformerFactory) {
 	config := restclient.CopyConfig(server.ClientConfig)
 	config.QPS = 1000000
 	config.Burst = 1000000
@@ -446,9 +424,9 @@ func createAdClients(ctx context.Context, t *testing.T, server *kubeapiservertes
 		Detachers:              nil,
 	}
 	plugins := []volume.VolumePlugin{plugin}
+	cloud := &fakecloud.Cloud{}
 	informers := clientgoinformers.NewSharedInformerFactory(testClient, resyncPeriod)
 	ctrl, err := attachdetach.NewAttachDetachController(
-		ctx,
 		testClient,
 		informers.Core().V1().Pods(),
 		informers.Core().V1().Nodes(),
@@ -457,12 +435,13 @@ func createAdClients(ctx context.Context, t *testing.T, server *kubeapiservertes
 		informers.Storage().V1().CSINodes(),
 		informers.Storage().V1().CSIDrivers(),
 		informers.Storage().V1().VolumeAttachments(),
+		cloud,
 		plugins,
 		nil, /* prober */
 		false,
 		5*time.Second,
-		false,
 		timers,
+		nil, /* filteredDialOptions */
 	)
 
 	if err != nil {
@@ -475,6 +454,8 @@ func createAdClients(ctx context.Context, t *testing.T, server *kubeapiservertes
 		KubeClient:                testClient,
 		SyncPeriod:                controllerOptions.PVClaimBinderSyncPeriod,
 		VolumePlugins:             plugins,
+		Cloud:                     nil,
+		ClusterName:               "volume-test-cluster",
 		VolumeInformer:            informers.Core().V1().PersistentVolumes(),
 		ClaimInformer:             informers.Core().V1().PersistentVolumeClaims(),
 		ClassInformer:             informers.Storage().V1().StorageClasses(),
@@ -482,20 +463,11 @@ func createAdClients(ctx context.Context, t *testing.T, server *kubeapiservertes
 		NodeInformer:              informers.Core().V1().Nodes(),
 		EnableDynamicProvisioning: false,
 	}
-	podgcCtrl := podgc.NewPodGCInternal(
-		ctx,
-		testClient,
-		informers.Core().V1().Pods(),
-		informers.Core().V1().Nodes(),
-		0,
-		500*time.Millisecond,
-		time.Second,
-	)
-	pvCtrl, err := persistentvolume.NewController(ctx, params)
+	pvCtrl, err := persistentvolume.NewController(params)
 	if err != nil {
 		t.Fatalf("Failed to create PV controller: %v", err)
 	}
-	return testClient, ctrl, pvCtrl, podgcCtrl, informers
+	return testClient, ctrl, pvCtrl, informers
 }
 
 // Via integration test we can verify that if pod add
@@ -503,7 +475,7 @@ func createAdClients(ctx context.Context, t *testing.T, server *kubeapiservertes
 // gets added by Desired State of World populator.
 func TestPodAddedByDswp(t *testing.T) {
 	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
-	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount"}, framework.SharedEtcd())
 	defer server.TearDownFn()
 	namespaceName := "test-pod-deletion"
 
@@ -515,10 +487,7 @@ func TestPodAddedByDswp(t *testing.T) {
 			},
 		},
 	}
-
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	testClient, ctrl, pvCtrl, podgcCtrl, informers := createAdClients(tCtx, t, server, defaultSyncPeriod, defaultTimerConfig)
+	testClient, ctrl, pvCtrl, informers := createAdClients(t, server, defaultSyncPeriod, defaultTimerConfig)
 
 	ns := framework.CreateNamespaceOrDie(testClient, namespaceName, t)
 	defer framework.DeleteNamespaceOrDie(testClient, ns, t)
@@ -526,13 +495,13 @@ func TestPodAddedByDswp(t *testing.T) {
 	pod := fakePodWithVol(namespaceName)
 	podStopCh := make(chan struct{})
 
-	if _, err := testClient.CoreV1().Nodes().Create(tCtx, node, metav1.CreateOptions{}); err != nil {
+	if _, err := testClient.CoreV1().Nodes().Create(context.TODO(), node, metav1.CreateOptions{}); err != nil {
 		t.Fatalf("Failed to created node : %v", err)
 	}
 
 	go informers.Core().V1().Nodes().Informer().Run(podStopCh)
 
-	if _, err := testClient.CoreV1().Pods(ns.Name).Create(tCtx, pod, metav1.CreateOptions{}); err != nil {
+	if _, err := testClient.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
 		t.Errorf("Failed to create pod : %v", err)
 	}
 
@@ -540,14 +509,16 @@ func TestPodAddedByDswp(t *testing.T) {
 	go podInformer.Run(podStopCh)
 
 	// start controller loop
-	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(tCtx.Done())
-	go informers.Core().V1().PersistentVolumes().Informer().Run(tCtx.Done())
-	go informers.Storage().V1().VolumeAttachments().Informer().Run(tCtx.Done())
-	initCSIObjects(tCtx.Done(), informers)
-	go ctrl.Run(tCtx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go informers.Core().V1().PersistentVolumeClaims().Informer().Run(ctx.Done())
+	go informers.Core().V1().PersistentVolumes().Informer().Run(ctx.Done())
+	go informers.Storage().V1().VolumeAttachments().Informer().Run(ctx.Done())
+	initCSIObjects(ctx.Done(), informers)
+	go ctrl.Run(ctx.Done())
 	// Run pvCtrl to avoid leaking goroutines started during its creation.
-	go pvCtrl.Run(tCtx)
-	go podgcCtrl.Run(tCtx)
+	go pvCtrl.Run(ctx)
 
 	waitToObservePods(t, podInformer, 1)
 	podKey, err := cache.MetaNamespaceKeyFunc(pod)
@@ -581,15 +552,11 @@ func TestPodAddedByDswp(t *testing.T) {
 
 func TestPVCBoundWithADC(t *testing.T) {
 	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
-	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount"}, framework.SharedEtcd())
 	defer server.TearDownFn()
-
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-
 	namespaceName := "test-pod-deletion"
 
-	testClient, ctrl, pvCtrl, podgcCtrl, informers := createAdClients(tCtx, t, server, defaultSyncPeriod, attachdetach.TimerConfig{
+	testClient, ctrl, pvCtrl, informers := createAdClients(t, server, defaultSyncPeriod, attachdetach.TimerConfig{
 		ReconcilerLoopPeriod:                        100 * time.Millisecond,
 		ReconcilerMaxWaitForUnmountDuration:         6 * time.Second,
 		DesiredStateOfWorldPopulatorLoopSleepPeriod: 24 * time.Hour,
@@ -614,7 +581,7 @@ func TestPVCBoundWithADC(t *testing.T) {
 
 	// pods with pvc not bound
 	pvcs := []*v1.PersistentVolumeClaim{}
-	for i := range 3 {
+	for i := 0; i < 3; i++ {
 		pod, pvc := fakePodWithPVC(fmt.Sprintf("fakepod-pvcnotbound-%d", i), fmt.Sprintf("fakepvc-%d", i), namespaceName)
 		if _, err := testClient.CoreV1().Pods(pod.Namespace).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
 			t.Errorf("Failed to create pod : %v", err)
@@ -632,12 +599,14 @@ func TestPVCBoundWithADC(t *testing.T) {
 	}
 
 	// start controller loop
-	informers.Start(tCtx.Done())
-	informers.WaitForCacheSync(tCtx.Done())
-	initCSIObjects(tCtx.Done(), informers)
-	go ctrl.Run(tCtx)
-	go pvCtrl.Run(tCtx)
-	go podgcCtrl.Run(tCtx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	informers.Start(ctx.Done())
+	informers.WaitForCacheSync(ctx.Done())
+	initCSIObjects(ctx.Done(), informers)
+	go ctrl.Run(ctx.Done())
+	go pvCtrl.Run(ctx)
 
 	waitToObservePods(t, informers.Core().V1().Pods().Informer(), 4)
 	// Give attachdetach controller enough time to populate pods into DSWP.
@@ -669,72 +638,5 @@ func createPVForPVC(t *testing.T, testClient *clientset.Clientset, pvc *v1.Persi
 	}
 	if _, err := testClient.CoreV1().PersistentVolumes().Create(context.TODO(), pv, metav1.CreateOptions{}); err != nil {
 		t.Errorf("Failed to create pv : %v", err)
-	}
-}
-
-// Wait for DeletionTimestamp added to pod
-func waitForPodDeletionTimestampToSet(tCtx context.Context, t *testing.T, testingClient *clientset.Clientset, podName, podNamespace string) {
-	if err := wait.PollUntilContextCancel(tCtx, 100*time.Millisecond, false, func(context.Context) (bool, error) {
-		pod, err := testingClient.CoreV1().Pods(podNamespace).Get(context.TODO(), podName, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if pod.DeletionTimestamp != nil {
-			return true, nil
-		}
-		return false, nil
-	}); err != nil {
-		t.Fatalf("Failed to get deletionTimestamp of pod: %s, namespace: %s", podName, podNamespace)
-	}
-}
-
-// Wait for VolumeAttach added to node
-func waitForVolumeToBeAttached(ctx context.Context, t *testing.T, testingClient *clientset.Clientset, podName, nodeName string) {
-	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 120*time.Second, false, func(context.Context) (bool, error) {
-		node, err := testingClient.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
-		if len(node.Status.VolumesAttached) >= 1 {
-			return true, nil
-		}
-		if err != nil {
-			t.Fatalf("Failed to get the node : %v", err)
-		}
-		return false, nil
-	}); err != nil {
-		t.Fatalf("Failed to attach volume to pod: %s for node: %s", podName, nodeName)
-	}
-}
-
-// Wait for taint added to node
-func waitForNodeToBeTainted(ctx context.Context, t *testing.T, testingClient *clientset.Clientset, taintKey, nodeName string) {
-	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 60*time.Second, false, func(context.Context) (bool, error) {
-		node, err := testingClient.CoreV1().Nodes().Get(context.TODO(), nodeName, metav1.GetOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, taint := range node.Spec.Taints {
-			if taint.Key == taintKey {
-				return true, nil
-			}
-		}
-		return false, nil
-	}); err != nil {
-		t.Fatalf("Failed to add taint: %s to node: %s", taintKey, nodeName)
-	}
-}
-
-func waitForMetric(ctx context.Context, t *testing.T, m basemetric.CounterMetric, expectedCount float64, identifier string) {
-	if err := wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 60*time.Second, false, func(ctx context.Context) (done bool, err error) {
-		gotCount, err := metricstestutil.GetCounterMetricValue(m)
-		if err != nil {
-			t.Fatal(err, identifier)
-		}
-		t.Logf("expected metric count %g but got %g for %s", expectedCount, gotCount, identifier)
-		// As metrics are global, this condition ( >= ) is applied, just to check the minimum expectation.
-		if gotCount >= expectedCount {
-			return true, nil
-		}
-		return false, nil
-	}); err != nil {
-		t.Fatalf("Failed to match the count of metrics to expect: %v", expectedCount)
 	}
 }

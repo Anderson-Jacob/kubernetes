@@ -14,15 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//go:generate mockery
+//go:generate mockgen -source=status_manager.go -destination=testing/mock_pod_status_provider.go -package=testing PodStatusProvider
 package status
 
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -36,14 +34,12 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
-	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
+	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
-	kubeutil "k8s.io/kubernetes/pkg/kubelet/util"
 	statusutil "k8s.io/kubernetes/pkg/util/pod"
 )
 
@@ -58,59 +54,31 @@ type versionedPodStatus struct {
 	// at is the time at which the most recent status update was detected
 	at time.Time
 
-	// True if the status is generated at the end of SyncTerminatedPod, or after it is completed.
-	podIsFinished bool
-
 	status v1.PodStatus
+}
+
+type podStatusSyncRequest struct {
+	podUID types.UID
+	status versionedPodStatus
 }
 
 // Updates pod statuses in apiserver. Writes only when new status has changed.
 // All methods are thread-safe.
 type manager struct {
 	kubeClient clientset.Interface
-	podManager PodManager
+	podManager kubepod.Manager
 	// Map from pod UID to sync status of the corresponding pod.
-	podStatuses         map[types.UID]versionedPodStatus
-	podResizeConditions map[types.UID]podResizeConditions
-	podStatusesLock     sync.RWMutex
-	podStatusChannel    chan struct{}
+	podStatuses      map[types.UID]versionedPodStatus
+	podStatusesLock  sync.RWMutex
+	podStatusChannel chan podStatusSyncRequest
 	// Map from (mirror) pod UID to latest status version successfully sent to the API server.
 	// apiStatusVersions must only be accessed from the sync thread.
 	apiStatusVersions map[kubetypes.MirrorPodUID]uint64
 	podDeletionSafety PodDeletionSafetyProvider
-
-	podStartupLatencyHelper PodStartupLatencyStateHelper
-	notifiers               []PodUpdateNotifier
 }
 
-type podResizeConditions struct {
-	PodResizePending    *v1.PodCondition
-	PodResizeInProgress *v1.PodCondition
-}
-
-func (prc podResizeConditions) List() []*v1.PodCondition {
-	var conditions []*v1.PodCondition
-	if prc.PodResizePending != nil {
-		conditions = append(conditions, prc.PodResizePending)
-	}
-	if prc.PodResizeInProgress != nil {
-		conditions = append(conditions, prc.PodResizeInProgress)
-	}
-	return conditions
-}
-
-// PodManager is the subset of methods the manager needs to observe the actual state of the kubelet.
-// See pkg/k8s.io/kubernetes/pkg/kubelet/pod.Manager for method godoc.
-type PodManager interface {
-	GetPodByUID(types.UID) (*v1.Pod, bool)
-	GetMirrorPodByPod(*v1.Pod) (*v1.Pod, bool)
-	TranslatePodUID(uid types.UID) kubetypes.ResolvedPodUID
-	GetUIDTranslations() (podToMirror map[kubetypes.ResolvedPodUID]kubetypes.MirrorPodUID, mirrorToPod map[kubetypes.MirrorPodUID]kubetypes.ResolvedPodUID)
-}
-
-// PodStatusProvider knows how to provide status for a pod. It is intended to be used by other components
-// that need to introspect the authoritative status of a pod.  The PodStatusProvider represents the actual
-// status of a running pod as the kubelet sees it.
+// PodStatusProvider knows how to provide status for a pod. It's intended to be used by other components
+// that need to introspect status.
 type PodStatusProvider interface {
 	// GetPodStatus returns the cached status for the provided pod UID, as well as whether it
 	// was a cache hit.
@@ -119,28 +87,10 @@ type PodStatusProvider interface {
 
 // PodDeletionSafetyProvider provides guarantees that a pod can be safely deleted.
 type PodDeletionSafetyProvider interface {
+	// PodResourcesAreReclaimed returns true if the pod can safely be deleted.
+	PodResourcesAreReclaimed(pod *v1.Pod, status v1.PodStatus) bool
 	// PodCouldHaveRunningContainers returns true if the pod could have running containers.
 	PodCouldHaveRunningContainers(pod *v1.Pod) bool
-}
-
-type PodStartupLatencyStateHelper interface {
-	RecordStatusUpdated(pod *v1.Pod)
-	DeletePodStartupState(podUID types.UID)
-}
-
-// PodUpdateNotifier is an interface for receiving pod status updates.
-type PodUpdateNotifier interface {
-	// OnPodUpdated is called when a pod's status is updated.
-	OnPodUpdated(pod *v1.Pod, status v1.PodStatus, isAdded bool)
-	// OnPodRemoved is called when a pod is terminated.
-	OnPodRemoved(pod *v1.Pod)
-}
-
-type podStatusNotification struct {
-	pod           *v1.Pod
-	status        v1.PodStatus
-	isAdded       bool
-	podIsFinished bool
 }
 
 // Manager is the Source of truth for kubelet pod status, and should be kept up-to-date with
@@ -149,132 +99,70 @@ type Manager interface {
 	PodStatusProvider
 
 	// Start the API server status sync loop.
-	Start(ctx context.Context)
-
-	// AddPodUpdateNotifier adds a subscriber to receive pod status updates.
-	AddPodUpdateNotifier(notifier PodUpdateNotifier)
+	Start()
 
 	// SetPodStatus caches updates the cached status for the given pod, and triggers a status update.
-	SetPodStatus(logger klog.Logger, pod *v1.Pod, status v1.PodStatus) (v1.PodStatus, bool)
+	SetPodStatus(pod *v1.Pod, status v1.PodStatus)
 
 	// SetContainerReadiness updates the cached container status with the given readiness, and
 	// triggers a status update.
-	SetContainerReadiness(logger klog.Logger, podUID types.UID, containerID kubecontainer.ContainerID, ready bool)
+	SetContainerReadiness(podUID types.UID, containerID kubecontainer.ContainerID, ready bool)
 
 	// SetContainerStartup updates the cached container status with the given startup, and
 	// triggers a status update.
-	SetContainerStartup(logger klog.Logger, podUID types.UID, containerID kubecontainer.ContainerID, started bool)
+	SetContainerStartup(podUID types.UID, containerID kubecontainer.ContainerID, started bool)
 
 	// TerminatePod resets the container status for the provided pod to terminated and triggers
 	// a status update.
-	TerminatePod(logger klog.Logger, pod *v1.Pod)
+	TerminatePod(pod *v1.Pod)
 
 	// RemoveOrphanedStatuses scans the status cache and removes any entries for pods not included in
 	// the provided podUIDs.
-	RemoveOrphanedStatuses(logger klog.Logger, podUIDs map[types.UID]bool)
-
-	// GetPodResizeConditions returns cached PodStatus Resize conditions value
-	GetPodResizeConditions(podUID types.UID) []*v1.PodCondition
-
-	// SetPodResizePendingCondition caches the last PodResizePending condition for the pod.
-	// It returns true if the condition reason or observedGeneration is modified as a result of this call.
-	SetPodResizePendingCondition(podUID types.UID, reason, message string, observedGeneration int64) bool
-
-	// SetPodResizeInProgressCondition caches the last PodResizeInProgress condition for the pod.
-	// This function does not update observedGeneration if the condition already exists, nor does
-	// it allow the reason or message to be cleared.
-	// It returns true if the condition is modified as a result of this call, and it returns
-	// the observedGeneration of the condition.
-	SetPodResizeInProgressCondition(podUID types.UID, reason, message string, observedGeneration int64) (int64, bool)
-
-	// ClearPodResizePendingCondition clears the PodResizePending condition for the pod from the cache.
-	ClearPodResizePendingCondition(podUID types.UID)
-
-	// ClearPodResizeInProgressCondition clears the PodResizeInProgress condition for the pod from the cache.
-	// If the condition was cleared, it returns the observedGeneration of the cleared condition and true.
-	// Otherwise it returns zero and false.
-	ClearPodResizeInProgressCondition(podUID types.UID) (int64, bool)
-
-	// IsPodResizeDeferred returns true if the pod resize is currently deferred.
-	IsPodResizeDeferred(podUID types.UID) bool
-
-	// IsPodResizeInfeasible returns true if the pod resize is infeasible.
-	IsPodResizeInfeasible(podUID types.UID) bool
-
-	// BackfillPodResizeConditions backfills the status manager's resize conditions by reading them from the
-	// provided pods' statuses.
-	BackfillPodResizeConditions(pods []*v1.Pod)
+	RemoveOrphanedStatuses(podUIDs map[types.UID]bool)
 }
 
 const syncPeriod = 10 * time.Second
 
 // NewManager returns a functional Manager.
-func NewManager(kubeClient clientset.Interface, podManager PodManager, podDeletionSafety PodDeletionSafetyProvider, podStartupLatencyHelper PodStartupLatencyStateHelper) Manager {
+func NewManager(kubeClient clientset.Interface, podManager kubepod.Manager, podDeletionSafety PodDeletionSafetyProvider) Manager {
 	return &manager{
-		kubeClient:              kubeClient,
-		podManager:              podManager,
-		podStatuses:             make(map[types.UID]versionedPodStatus),
-		podResizeConditions:     make(map[types.UID]podResizeConditions),
-		podStatusChannel:        make(chan struct{}, 1),
-		apiStatusVersions:       make(map[kubetypes.MirrorPodUID]uint64),
-		podDeletionSafety:       podDeletionSafety,
-		podStartupLatencyHelper: podStartupLatencyHelper,
+		kubeClient:        kubeClient,
+		podManager:        podManager,
+		podStatuses:       make(map[types.UID]versionedPodStatus),
+		podStatusChannel:  make(chan podStatusSyncRequest, 1000), // Buffer up to 1000 statuses
+		apiStatusVersions: make(map[kubetypes.MirrorPodUID]uint64),
+		podDeletionSafety: podDeletionSafety,
 	}
 }
 
-// isPodStatusByKubeletEqual returns true if the given pod statuses are equal, ignoring
-// fields not managed by the kubelet (including non-kubelet-owned pod conditions,
-// ResourceClaimStatuses, ExtendedResourceClaimStatus, and
-// NodeAllocatableResourceClaimStatuses). Statuses are assumed to be
-// normalized before calling this function.
+// isPodStatusByKubeletEqual returns true if the given pod statuses are equal when non-kubelet-owned
+// pod conditions are excluded.
+// This method normalizes the status before comparing so as to make sure that meaningless
+// changes will be ignored.
 func isPodStatusByKubeletEqual(oldStatus, status *v1.PodStatus) bool {
 	oldCopy := oldStatus.DeepCopy()
-
-	newConditions := make(map[v1.PodConditionType]*v1.PodCondition, len(status.Conditions))
-	oldConditions := make(map[v1.PodConditionType]*v1.PodCondition, len(oldStatus.Conditions))
 	for _, c := range status.Conditions {
-		if kubetypes.PodConditionByKubelet(c.Type) || kubetypes.PodConditionSharedByKubelet(c.Type) {
-			newConditions[c.Type] = &c
+		if kubetypes.PodConditionByKubelet(c.Type) {
+			_, oc := podutil.GetPodCondition(oldCopy, c.Type)
+			if oc == nil || oc.Status != c.Status || oc.Message != c.Message || oc.Reason != c.Reason {
+				return false
+			}
 		}
 	}
-	for _, c := range oldStatus.Conditions {
-		if kubetypes.PodConditionByKubelet(c.Type) || kubetypes.PodConditionSharedByKubelet(c.Type) {
-			oldConditions[c.Type] = &c
-		}
-	}
-
-	if len(newConditions) != len(oldConditions) {
-		return false
-	}
-	for _, newCondition := range newConditions {
-		oldCondition := oldConditions[newCondition.Type]
-		if oldCondition == nil || oldCondition.Status != newCondition.Status || oldCondition.Message != newCondition.Message || oldCondition.Reason != newCondition.Reason {
-			return false
-		}
-	}
-
 	oldCopy.Conditions = status.Conditions
-	// ResourceClaimStatuses is not owned and not modified by kubelet.
-	oldCopy.ResourceClaimStatuses = status.ResourceClaimStatuses
-	// ExtendedResourceClaimStatus is not owned and not modified by kubelet.
-	oldCopy.ExtendedResourceClaimStatus = status.ExtendedResourceClaimStatus
-	// NodeAllocatableResourceClaimStatuses is not owned and not modified by kubelet.
-	oldCopy.NodeAllocatableResourceClaimStatuses = status.NodeAllocatableResourceClaimStatuses
-
 	return apiequality.Semantic.DeepEqual(oldCopy, status)
 }
 
-func (m *manager) Start(ctx context.Context) {
-	logger := klog.FromContext(ctx)
+func (m *manager) Start() {
 	// Don't start the status manager if we don't have a client. This will happen
 	// on the master, where the kubelet is responsible for bootstrapping the pods
 	// of the master components.
 	if m.kubeClient == nil {
-		logger.Info("Kubernetes client is nil, not starting status manager")
+		klog.InfoS("Kubernetes client is nil, not starting status manager")
 		return
 	}
 
-	logger.Info("Starting to sync pod status with apiserver")
+	klog.InfoS("Starting to sync pod status with apiserver")
 
 	//nolint:staticcheck // SA1015 Ticker can leak since this is only called once and doesn't handle termination.
 	syncTicker := time.NewTicker(syncPeriod).C
@@ -283,175 +171,22 @@ func (m *manager) Start(ctx context.Context) {
 	go wait.Forever(func() {
 		for {
 			select {
-			case <-m.podStatusChannel:
-				logger.V(4).Info("Syncing updated statuses")
-				m.syncBatch(ctx, false)
+			case syncRequest := <-m.podStatusChannel:
+				klog.V(5).InfoS("Status Manager: syncing pod with status from podStatusChannel",
+					"podUID", syncRequest.podUID,
+					"statusVersion", syncRequest.status.version,
+					"status", syncRequest.status.status)
+				m.syncPod(syncRequest.podUID, syncRequest.status)
 			case <-syncTicker:
-				logger.V(4).Info("Syncing all statuses")
-				m.syncBatch(ctx, true)
+				klog.V(5).InfoS("Status Manager: syncing batch")
+				// remove any entries in the status channel since the batch will handle them
+				for i := len(m.podStatusChannel); i > 0; i-- {
+					<-m.podStatusChannel
+				}
+				m.syncBatch()
 			}
 		}
 	}, 0)
-}
-
-func (m *manager) AddPodUpdateNotifier(notifier PodUpdateNotifier) {
-	m.podStatusesLock.Lock()
-	defer m.podStatusesLock.Unlock()
-	m.notifiers = append(m.notifiers, notifier)
-}
-
-// GetPodResizeConditions returns the last cached ResizeStatus value.
-func (m *manager) GetPodResizeConditions(podUID types.UID) []*v1.PodCondition {
-	m.podStatusesLock.RLock()
-	defer m.podStatusesLock.RUnlock()
-	return m.podResizeConditions[podUID].List()
-}
-
-// SetPodResizePendingCondition caches the last PodResizePending condition for the pod.
-// It returns true if the condition reason or observedGeneration is modified as a result of this call.
-func (m *manager) SetPodResizePendingCondition(podUID types.UID, reason, message string, observedGeneration int64) bool {
-	m.podStatusesLock.Lock()
-	defer m.podStatusesLock.Unlock()
-
-	previousCondition := m.podResizeConditions[podUID].PodResizePending
-
-	if reason != v1.PodReasonInfeasible {
-		// For all other "pending" reasons, we set the reason to "Deferred".
-		reason = v1.PodReasonDeferred
-	}
-
-	m.podResizeConditions[podUID] = podResizeConditions{
-		PodResizePending:    updatedPodResizeCondition(v1.PodResizePending, m.podResizeConditions[podUID].PodResizePending, reason, message, observedGeneration),
-		PodResizeInProgress: m.podResizeConditions[podUID].PodResizeInProgress,
-	}
-
-	if previousCondition == nil {
-		m.recordPendingResizeCount()
-		return true
-	} else {
-		return previousCondition.Reason != reason || previousCondition.ObservedGeneration != observedGeneration
-	}
-}
-
-// This function does not update observedGeneration if the condition already exists, nor does
-// it allow the reason or message to be cleared.
-// It returns true if the condition is modified as a result of this call, and it returns
-// the observedGeneration of the condition.
-func (m *manager) SetPodResizeInProgressCondition(podUID types.UID, reason, message string, observedGeneration int64) (int64, bool) {
-	m.podStatusesLock.Lock()
-	defer m.podStatusesLock.Unlock()
-
-	previousCondition := m.podResizeConditions[podUID].PodResizeInProgress
-	if c := m.podResizeConditions[podUID].PodResizeInProgress; c != nil {
-		// Preserve the old reason, message if they exist.
-		if reason == "" && message == "" {
-			reason = c.Reason
-			message = c.Message
-		}
-		// The observedGeneration is always preserved. To update it, the caller must
-		// clear the existing condition first.
-		observedGeneration = c.ObservedGeneration
-	}
-
-	m.podResizeConditions[podUID] = podResizeConditions{
-		PodResizeInProgress: updatedPodResizeCondition(v1.PodResizeInProgress, m.podResizeConditions[podUID].PodResizeInProgress, reason, message, observedGeneration),
-		PodResizePending:    m.podResizeConditions[podUID].PodResizePending,
-	}
-
-	if previousCondition == nil {
-		m.recordInProgressResizeCount()
-	} else {
-		// Ignore lastProbeTime when comparing conditions.
-		previousCondition.LastProbeTime = m.podResizeConditions[podUID].PodResizeInProgress.LastProbeTime
-		previousCondition.LastTransitionTime = m.podResizeConditions[podUID].PodResizeInProgress.LastTransitionTime
-	}
-
-	return observedGeneration, !reflect.DeepEqual(previousCondition, m.podResizeConditions[podUID].PodResizeInProgress)
-}
-
-// ClearPodResizePendingCondition clears the PodResizePending condition for the pod from the cache.
-func (m *manager) ClearPodResizePendingCondition(podUID types.UID) {
-	m.podStatusesLock.Lock()
-	defer m.podStatusesLock.Unlock()
-
-	if m.podResizeConditions[podUID].PodResizePending == nil {
-		return
-	}
-
-	m.podResizeConditions[podUID] = podResizeConditions{
-		PodResizeInProgress: m.podResizeConditions[podUID].PodResizeInProgress,
-		PodResizePending:    nil,
-	}
-
-	m.recordPendingResizeCount()
-}
-
-// ClearPodResizeInProgressCondition clears the PodResizeInProgress condition for the pod from the cache.
-// If the condition was cleared, it returns the observedGeneration of the cleared condition and true.
-// Otherwise it returns zero and false.
-func (m *manager) ClearPodResizeInProgressCondition(podUID types.UID) (int64, bool) {
-	m.podStatusesLock.Lock()
-	defer m.podStatusesLock.Unlock()
-
-	if m.podResizeConditions[podUID].PodResizeInProgress == nil {
-		return 0, false
-	}
-
-	generation := m.podResizeConditions[podUID].PodResizeInProgress.ObservedGeneration
-	m.podResizeConditions[podUID] = podResizeConditions{
-		PodResizePending:    m.podResizeConditions[podUID].PodResizePending,
-		PodResizeInProgress: nil,
-	}
-
-	m.recordInProgressResizeCount()
-	return generation, true
-}
-
-func (m *manager) BackfillPodResizeConditions(pods []*v1.Pod) {
-	m.podStatusesLock.Lock()
-	defer m.podStatusesLock.Unlock()
-
-	for _, pod := range pods {
-		for _, c := range pod.Status.Conditions {
-			switch c.Type {
-			case v1.PodResizePending:
-				newCondition := updatedPodResizeCondition(v1.PodResizePending, nil, c.Reason, c.Message, c.ObservedGeneration)
-				oldConditions := m.podResizeConditions[pod.UID]
-
-				m.podResizeConditions[pod.UID] = podResizeConditions{
-					PodResizePending:    newCondition,
-					PodResizeInProgress: oldConditions.PodResizeInProgress,
-				}
-
-			case v1.PodResizeInProgress:
-				newCondition := updatedPodResizeCondition(v1.PodResizeInProgress, nil, c.Reason, c.Message, c.ObservedGeneration)
-				oldConditions := m.podResizeConditions[pod.UID]
-
-				m.podResizeConditions[pod.UID] = podResizeConditions{
-					PodResizeInProgress: newCondition,
-					PodResizePending:    oldConditions.PodResizePending,
-				}
-			}
-		}
-	}
-	m.recordPendingResizeCount()
-	m.recordInProgressResizeCount()
-}
-
-// IsPodResizeDeferred returns true if the pod resize is currently deferred.
-func (m *manager) IsPodResizeDeferred(podUID types.UID) bool {
-	m.podStatusesLock.RLock()
-	defer m.podStatusesLock.RUnlock()
-
-	return m.podResizeConditions[podUID].PodResizePending != nil && m.podResizeConditions[podUID].PodResizePending.Reason == v1.PodReasonDeferred
-}
-
-// IsPodResizeInfeasible returns true if the pod resize is currently infeasible.
-func (m *manager) IsPodResizeInfeasible(podUID types.UID) bool {
-	m.podStatusesLock.RLock()
-	defer m.podStatusesLock.RUnlock()
-
-	return m.podResizeConditions[podUID].PodResizePending != nil && m.podResizeConditions[podUID].PodResizePending.Reason == v1.PodReasonInfeasible
 }
 
 func (m *manager) GetPodStatus(uid types.UID) (v1.PodStatus, bool) {
@@ -461,52 +196,32 @@ func (m *manager) GetPodStatus(uid types.UID) (v1.PodStatus, bool) {
 	return status.status, ok
 }
 
-func (m *manager) SetPodStatus(logger klog.Logger, pod *v1.Pod, status v1.PodStatus) (v1.PodStatus, bool) {
-	var notification *podStatusNotification
-	defer func() {
-		if notification != nil {
-			m.sendNotification(notification)
-		}
-	}()
-
+func (m *manager) SetPodStatus(pod *v1.Pod, status v1.PodStatus) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 
 	// Make sure we're caching a deep copy.
 	status = *status.DeepCopy()
 
-	// Set the observedGeneration for this pod status.
-	status.ObservedGeneration = podutil.CalculatePodStatusObservedGeneration(pod)
-
 	// Force a status update if deletion timestamp is set. This is necessary
 	// because if the pod is in the non-running state, the pod worker still
 	// needs to be able to trigger an update and/or deletion.
-	changed, notif := m.updateStatusInternal(logger, pod, status, pod.DeletionTimestamp != nil, false)
-	notification = notif
-
-	return m.podStatuses[pod.UID].status, changed
+	m.updateStatusInternal(pod, status, pod.DeletionTimestamp != nil)
 }
 
-func (m *manager) SetContainerReadiness(logger klog.Logger, podUID types.UID, containerID kubecontainer.ContainerID, ready bool) {
-	var notification *podStatusNotification
-	defer func() {
-		if notification != nil {
-			m.sendNotification(notification)
-		}
-	}()
-
+func (m *manager) SetContainerReadiness(podUID types.UID, containerID kubecontainer.ContainerID, ready bool) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 
 	pod, ok := m.podManager.GetPodByUID(podUID)
 	if !ok {
-		logger.V(4).Info("Pod has been deleted, no need to update readiness", "podUID", podUID)
+		klog.V(4).InfoS("Pod has been deleted, no need to update readiness", "podUID", string(podUID))
 		return
 	}
 
 	oldStatus, found := m.podStatuses[pod.UID]
 	if !found {
-		logger.Info("Container readiness changed before pod has synced",
+		klog.InfoS("Container readiness changed before pod has synced",
 			"pod", klog.KObj(pod),
 			"containerID", containerID.String())
 		return
@@ -515,14 +230,14 @@ func (m *manager) SetContainerReadiness(logger klog.Logger, podUID types.UID, co
 	// Find the container to update.
 	containerStatus, _, ok := findContainerStatus(&oldStatus.status, containerID.String())
 	if !ok {
-		logger.Info("Container readiness changed for unknown container",
+		klog.InfoS("Container readiness changed for unknown container",
 			"pod", klog.KObj(pod),
 			"containerID", containerID.String())
 		return
 	}
 
 	if containerStatus.Ready == ready {
-		logger.V(4).Info("Container readiness unchanged",
+		klog.V(4).InfoS("Container readiness unchanged",
 			"ready", ready,
 			"pod", klog.KObj(pod),
 			"containerID", containerID.String())
@@ -546,37 +261,28 @@ func (m *manager) SetContainerReadiness(logger klog.Logger, podUID types.UID, co
 		if conditionIndex != -1 {
 			status.Conditions[conditionIndex] = condition
 		} else {
-			logger.Info("PodStatus missing condition type", "conditionType", conditionType, "status", status)
+			klog.InfoS("PodStatus missing condition type", "conditionType", conditionType, "status", status)
 			status.Conditions = append(status.Conditions, condition)
 		}
 	}
-
-	allContainerStatuses := append(status.InitContainerStatuses, status.ContainerStatuses...)
-	updateConditionFunc(v1.PodReady, GeneratePodReadyCondition(pod, &oldStatus.status, status.Conditions, allContainerStatuses, status.Phase))
-	updateConditionFunc(v1.ContainersReady, GenerateContainersReadyCondition(pod, &oldStatus.status, allContainerStatuses, status.Phase))
-	_, notification = m.updateStatusInternal(logger, pod, status, false, false)
+	updateConditionFunc(v1.PodReady, GeneratePodReadyCondition(&pod.Spec, status.Conditions, status.ContainerStatuses, status.Phase))
+	updateConditionFunc(v1.ContainersReady, GenerateContainersReadyCondition(&pod.Spec, status.ContainerStatuses, status.Phase))
+	m.updateStatusInternal(pod, status, false)
 }
 
-func (m *manager) SetContainerStartup(logger klog.Logger, podUID types.UID, containerID kubecontainer.ContainerID, started bool) {
-	var notification *podStatusNotification
-	defer func() {
-		if notification != nil {
-			m.sendNotification(notification)
-		}
-	}()
-
+func (m *manager) SetContainerStartup(podUID types.UID, containerID kubecontainer.ContainerID, started bool) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 
 	pod, ok := m.podManager.GetPodByUID(podUID)
 	if !ok {
-		logger.V(4).Info("Pod has been deleted, no need to update startup", "podUID", string(podUID))
+		klog.V(4).InfoS("Pod has been deleted, no need to update startup", "podUID", string(podUID))
 		return
 	}
 
 	oldStatus, found := m.podStatuses[pod.UID]
 	if !found {
-		logger.Info("Container startup changed before pod has synced",
+		klog.InfoS("Container startup changed before pod has synced",
 			"pod", klog.KObj(pod),
 			"containerID", containerID.String())
 		return
@@ -585,14 +291,14 @@ func (m *manager) SetContainerStartup(logger klog.Logger, podUID types.UID, cont
 	// Find the container to update.
 	containerStatus, _, ok := findContainerStatus(&oldStatus.status, containerID.String())
 	if !ok {
-		logger.Info("Container startup changed for unknown container",
+		klog.InfoS("Container startup changed for unknown container",
 			"pod", klog.KObj(pod),
 			"containerID", containerID.String())
 		return
 	}
 
 	if containerStatus.Started != nil && *containerStatus.Started == started {
-		logger.V(4).Info("Container startup unchanged",
+		klog.V(4).InfoS("Container startup unchanged",
 			"pod", klog.KObj(pod),
 			"containerID", containerID.String())
 		return
@@ -603,7 +309,7 @@ func (m *manager) SetContainerStartup(logger klog.Logger, podUID types.UID, cont
 	containerStatus, _, _ = findContainerStatus(&status, containerID.String())
 	containerStatus.Started = &started
 
-	_, notification = m.updateStatusInternal(logger, pod, status, false, false)
+	m.updateStatusInternal(pod, status, false)
 }
 
 func findContainerStatus(status *v1.PodStatus, containerID string) (containerStatus *v1.ContainerStatus, init bool, ok bool) {
@@ -632,37 +338,27 @@ func findContainerStatus(status *v1.PodStatus, containerID string) (containerSta
 // the pod as successful. If we have not yet initialized the pod in the presence of init containers,
 // the init container failure status is sufficient to describe the pod as failing, and we do not need
 // to override waiting containers (unless there is evidence the pod previously started those containers).
-// It also makes sure that pods are transitioned to a terminal phase (Failed or Succeeded) before
-// their deletion.
-func (m *manager) TerminatePod(logger klog.Logger, pod *v1.Pod) {
-	var notification *podStatusNotification
-	defer func() {
-		if notification != nil {
-			m.sendNotification(notification)
-		}
-	}()
-
+func (m *manager) TerminatePod(pod *v1.Pod) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 
 	// ensure that all containers have a terminated state - because we do not know whether the container
 	// was successful, always report an error
 	oldStatus := &pod.Status
-	cachedStatus, isCached := m.podStatuses[pod.UID]
-	if isCached {
+	if cachedStatus, ok := m.podStatuses[pod.UID]; ok {
 		oldStatus = &cachedStatus.status
 	}
 	status := *oldStatus.DeepCopy()
 
 	// once a pod has initialized, any missing status is treated as a failure
-	if hasPodInitialized(logger, pod) {
+	if hasPodInitialized(pod) {
 		for i := range status.ContainerStatuses {
 			if status.ContainerStatuses[i].State.Terminated != nil {
 				continue
 			}
 			status.ContainerStatuses[i].State = v1.ContainerState{
 				Terminated: &v1.ContainerStateTerminated{
-					Reason:   kubecontainer.ContainerReasonStatusUnknown,
+					Reason:   "ContainerStatusUnknown",
 					Message:  "The container could not be located when the pod was terminated",
 					ExitCode: 137,
 				},
@@ -678,38 +374,20 @@ func (m *manager) TerminatePod(logger klog.Logger, pod *v1.Pod) {
 		}
 		status.InitContainerStatuses[i].State = v1.ContainerState{
 			Terminated: &v1.ContainerStateTerminated{
-				Reason:   kubecontainer.ContainerReasonStatusUnknown,
+				Reason:   "ContainerStatusUnknown",
 				Message:  "The container could not be located when the pod was terminated",
 				ExitCode: 137,
 			},
 		}
 	}
 
-	// Make sure all pods are transitioned to a terminal phase.
-	// TODO(#116484): Also assign terminal phase to static an pods.
-	if !kubetypes.IsStaticPod(pod) {
-		switch status.Phase {
-		case v1.PodSucceeded, v1.PodFailed:
-			// do nothing, already terminal
-		case v1.PodPending, v1.PodRunning:
-			if status.Phase == v1.PodRunning && isCached {
-				logger.Info("Terminal running pod should have already been marked as failed, programmer error", "pod", klog.KObj(pod), "podUID", pod.UID)
-			}
-			logger.V(3).Info("Marking terminal pod as failed", "oldPhase", status.Phase, "pod", klog.KObj(pod), "podUID", pod.UID)
-			status.Phase = v1.PodFailed
-		default:
-			logger.Error(fmt.Errorf("unknown phase: %v", status.Phase), "Unknown phase, programmer error", "pod", klog.KObj(pod), "podUID", pod.UID)
-			status.Phase = v1.PodFailed
-		}
-	}
-
-	logger.V(5).Info("TerminatePod calling updateStatusInternal", "pod", klog.KObj(pod), "podUID", pod.UID)
-	_, notification = m.updateStatusInternal(logger, pod, status, true, true)
+	klog.V(5).InfoS("TerminatePod calling updateStatusInternal", "pod", klog.KObj(pod), "podUID", pod.UID)
+	m.updateStatusInternal(pod, status, true)
 }
 
 // hasPodInitialized returns true if the pod has no evidence of ever starting a regular container, which
 // implies those containers should not be transitioned to terminated status.
-func hasPodInitialized(logger klog.Logger, pod *v1.Pod) bool {
+func hasPodInitialized(pod *v1.Pod) bool {
 	// a pod without init containers is always initialized
 	if len(pod.Spec.InitContainers) == 0 {
 		return true
@@ -722,25 +400,12 @@ func hasPodInitialized(logger klog.Logger, pod *v1.Pod) bool {
 	}
 	// if the last init container has ever completed with a zero exit code, the pod is initialized
 	if l := len(pod.Status.InitContainerStatuses); l > 0 {
-		container, ok := kubeutil.GetContainerByIndex(pod.Spec.InitContainers, pod.Status.InitContainerStatuses, l-1)
-		if !ok {
-			logger.V(4).Info("Mismatch between pod spec and status, likely programmer error", "pod", klog.KObj(pod), "containerName", container.Name)
-			return false
+		container := pod.Status.InitContainerStatuses[l-1]
+		if state := container.LastTerminationState; state.Terminated != nil && state.Terminated.ExitCode == 0 {
+			return true
 		}
-
-		containerStatus := pod.Status.InitContainerStatuses[l-1]
-		if podutil.IsRestartableInitContainer(&container) {
-			if containerStatus.State.Running != nil &&
-				containerStatus.Started != nil && *containerStatus.Started {
-				return true
-			}
-		} else { // regular init container
-			if state := containerStatus.LastTerminationState; state.Terminated != nil && state.Terminated.ExitCode == 0 {
-				return true
-			}
-			if state := containerStatus.State; state.Terminated != nil && state.Terminated.ExitCode == 0 {
-				return true
-			}
+		if state := container.State; state.Terminated != nil && state.Terminated.ExitCode == 0 {
+			return true
 		}
 	}
 	// otherwise the pod has no record of being initialized
@@ -749,7 +414,7 @@ func hasPodInitialized(logger klog.Logger, pod *v1.Pod) bool {
 
 // initializedContainers returns all status except for suffix of containers that are in Waiting
 // state, which is the set of containers that have attempted to start at least once. If all containers
-// are Waiting, the first container is always returned.
+// are Watiing, the first container is always returned.
 func initializedContainers(containers []v1.ContainerStatus) []v1.ContainerStatus {
 	for i := len(containers) - 1; i >= 0; i-- {
 		if containers[i].State.Waiting == nil || containers[i].LastTerminationState.Terminated != nil {
@@ -766,77 +431,23 @@ func initializedContainers(containers []v1.ContainerStatus) []v1.ContainerStatus
 // checkContainerStateTransition ensures that no container is trying to transition
 // from a terminated to non-terminated state, which is illegal and indicates a
 // logical error in the kubelet.
-func checkContainerStateTransition(oldStatuses, newStatuses *v1.PodStatus, podSpec *v1.PodSpec) error {
+func checkContainerStateTransition(oldStatuses, newStatuses []v1.ContainerStatus, restartPolicy v1.RestartPolicy) error {
 	// If we should always restart, containers are allowed to leave the terminated state
-	if podSpec.RestartPolicy == v1.RestartPolicyAlways {
+	if restartPolicy == v1.RestartPolicyAlways {
 		return nil
 	}
-	// If the pod can restart in-place, allow all containers to leave the terminated state.
-	if utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits) {
-		if podutil.AllContainersCouldRestart(podSpec) {
-			return nil
-		}
-	}
-	for _, oldStatus := range oldStatuses.ContainerStatuses {
+	for _, oldStatus := range oldStatuses {
 		// Skip any container that wasn't terminated
 		if oldStatus.State.Terminated == nil {
 			continue
 		}
 		// Skip any container that failed but is allowed to restart
-		if oldStatus.State.Terminated.ExitCode != 0 && podSpec.RestartPolicy == v1.RestartPolicyOnFailure {
+		if oldStatus.State.Terminated.ExitCode != 0 && restartPolicy == v1.RestartPolicyOnFailure {
 			continue
 		}
-		// Skip any container that is allowed to restart by container restart policy
-		if utilfeature.DefaultFeatureGate.Enabled(features.ContainerRestartRules) {
-			restartable := false
-			for _, container := range podSpec.Containers {
-				if container.Name == oldStatus.Name && podutil.ContainerShouldRestart(container, *podSpec, oldStatus.State.Terminated.ExitCode) {
-					restartable = true
-				}
-			}
-			if restartable {
-				continue
-			}
-		}
-		for _, newStatus := range newStatuses.ContainerStatuses {
+		for _, newStatus := range newStatuses {
 			if oldStatus.Name == newStatus.Name && newStatus.State.Terminated == nil {
 				return fmt.Errorf("terminated container %v attempted illegal transition to non-terminated state", newStatus.Name)
-			}
-		}
-	}
-
-	for i, oldStatus := range oldStatuses.InitContainerStatuses {
-		initContainer, ok := kubeutil.GetContainerByIndex(podSpec.InitContainers, oldStatuses.InitContainerStatuses, i)
-		if !ok {
-			return fmt.Errorf("found mismatch between pod spec and status, container: %v", oldStatus.Name)
-		}
-		// Skip any restartable init container as it always is allowed to restart
-		if podutil.IsRestartableInitContainer(&initContainer) {
-			continue
-		}
-		// Skip any container that wasn't terminated
-		if oldStatus.State.Terminated == nil {
-			continue
-		}
-		// Skip any container that failed but is allowed to restart
-		if oldStatus.State.Terminated.ExitCode != 0 && podSpec.RestartPolicy == v1.RestartPolicyOnFailure {
-			continue
-		}
-		// Skip any container that is allowed to restart by container restart policy
-		if utilfeature.DefaultFeatureGate.Enabled(features.ContainerRestartRules) {
-			restartable := false
-			for _, container := range podSpec.InitContainers {
-				if container.Name == oldStatus.Name && podutil.ContainerShouldRestart(container, *podSpec, oldStatus.State.Terminated.ExitCode) {
-					restartable = true
-				}
-			}
-			if restartable {
-				continue
-			}
-		}
-		for _, newStatus := range newStatuses.InitContainerStatuses {
-			if oldStatus.Name == newStatus.Name && newStatus.State.Terminated == nil {
-				return fmt.Errorf("terminated init container %v attempted illegal transition to non-terminated state", newStatus.Name)
 			}
 		}
 	}
@@ -844,20 +455,13 @@ func checkContainerStateTransition(oldStatuses, newStatuses *v1.PodStatus, podSp
 }
 
 // updateStatusInternal updates the internal status cache, and queues an update to the api server if
-// necessary.
+// necessary. Returns whether an update was triggered.
 // This method IS NOT THREAD SAFE and must be called from a locked function.
-func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v1.PodStatus, forceUpdate, podIsFinished bool) (bool, *podStatusNotification) {
+func (m *manager) updateStatusInternal(pod *v1.Pod, status v1.PodStatus, forceUpdate bool) bool {
 	var oldStatus v1.PodStatus
 	cachedStatus, isCached := m.podStatuses[pod.UID]
 	if isCached {
 		oldStatus = cachedStatus.status
-		// TODO(#116484): Also assign terminal phase to static pods.
-		if !kubetypes.IsStaticPod(pod) {
-			if cachedStatus.podIsFinished && !podIsFinished {
-				logger.Info("Got unexpected podIsFinished=false, while podIsFinished=true in status cache, programmer error", "pod", klog.KObj(pod))
-				podIsFinished = true
-			}
-		}
 	} else if mirrorPod, ok := m.podManager.GetMirrorPodByPod(pod); ok {
 		oldStatus = mirrorPod.Status
 	} else {
@@ -865,9 +469,13 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 	}
 
 	// Check for illegal state transition in containers
-	if err := checkContainerStateTransition(&oldStatus, &status, &pod.Spec); err != nil {
-		logger.Error(err, "Status update on pod aborted", "pod", klog.KObj(pod))
-		return false, nil
+	if err := checkContainerStateTransition(oldStatus.ContainerStatuses, status.ContainerStatuses, pod.Spec.RestartPolicy); err != nil {
+		klog.ErrorS(err, "Status update on pod aborted", "pod", klog.KObj(pod))
+		return false
+	}
+	if err := checkContainerStateTransition(oldStatus.InitContainerStatuses, status.InitContainerStatuses, pod.Spec.RestartPolicy); err != nil {
+		klog.ErrorS(err, "Status update on pod aborted", "pod", klog.KObj(pod))
+		return false
 	}
 
 	// Set ContainersReadyCondition.LastTransitionTime.
@@ -879,37 +487,26 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 	// Set InitializedCondition.LastTransitionTime.
 	updateLastTransitionTime(&status, &oldStatus, v1.PodInitialized)
 
-	// Set PodReadyToStartContainersCondition.LastTransitionTime.
-	updateLastTransitionTime(&status, &oldStatus, v1.PodReadyToStartContainers)
+	// Set PodHasNetwork.LastTransitionTime.
+	updateLastTransitionTime(&status, &oldStatus, kubetypes.PodHasNetwork)
 
 	// Set PodScheduledCondition.LastTransitionTime.
 	updateLastTransitionTime(&status, &oldStatus, v1.PodScheduled)
 
-	// Set DisruptionTarget.LastTransitionTime.
-	updateLastTransitionTime(&status, &oldStatus, v1.DisruptionTarget)
-
-	// Set AllContainersRestarting.LastTransitionTime
-	updateLastTransitionTime(&status, &oldStatus, v1.AllContainersRestarting)
-
 	// ensure that the start time does not change across updates.
 	if oldStatus.StartTime != nil && !oldStatus.StartTime.IsZero() {
-		status.StartTime = oldStatus.StartTime.DeepCopy()
+		status.StartTime = oldStatus.StartTime
 	} else if status.StartTime.IsZero() {
 		// if the status has no start time, we need to set an initial time
 		now := metav1.Now()
 		status.StartTime = &now
 	}
 
-	// prevent sending unnecessary patches
-	if oldStatus.ObservedGeneration > status.ObservedGeneration {
-		status.ObservedGeneration = oldStatus.ObservedGeneration
-	}
-
 	normalizeStatus(pod, &status)
 
 	// Perform some more extensive logging of container termination state to assist in
 	// debugging production races (generally not needed).
-	if loggerV := logger.V(5); loggerV.Enabled() {
+	if klogV := klog.V(5); klogV.Enabled() {
 		var containers []string
 		for _, s := range append(append([]v1.ContainerStatus(nil), status.InitContainerStatuses...), status.ContainerStatuses...) {
 			var current, previous string
@@ -936,49 +533,21 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 			containers = append(containers, fmt.Sprintf("(%s state=%s previous=%s)", s.Name, current, previous))
 		}
 		sort.Strings(containers)
-		loggerV.Info("updateStatusInternal", "version", cachedStatus.version+1, "podIsFinished", podIsFinished, "pod", klog.KObj(pod), "podUID", pod.UID, "containers", strings.Join(containers, " "))
+		klogV.InfoS("updateStatusInternal", "version", cachedStatus.version+1, "pod", klog.KObj(pod), "podUID", pod.UID, "containers", strings.Join(containers, " "))
 	}
-
-	// Increment container termination metric for newly terminated containers.
-	// We only want to count terminations once per container per pod.
-	// By comparing the new status to the old status before we apply it to the cache,
-	// we can detect exactly when a container in this pod transitions to the
-	// Terminated state and record the metric.
-	checkAndRecordTerminations := func(oldStatuses, newStatuses []v1.ContainerStatus, containerType string) {
-		for _, newCStat := range newStatuses {
-			if newCStat.State.Terminated != nil {
-				// Find the old status for this container.
-				var oldCStat *v1.ContainerStatus
-				for i := range oldStatuses {
-					if oldStatuses[i].Name == newCStat.Name {
-						oldCStat = &oldStatuses[i]
-						break
-					}
-				}
-				// If it wasn't terminated before (or is brand new and already terminated), record it.
-				if oldCStat == nil || oldCStat.State.Terminated == nil {
-					metrics.TerminatedContainersTotal.WithLabelValues(containerType, strconv.Itoa(int(newCStat.State.Terminated.ExitCode)), newCStat.State.Terminated.Reason).Inc()
-				}
-			}
-		}
-	}
-	checkAndRecordTerminations(oldStatus.InitContainerStatuses, status.InitContainerStatuses, metrics.InitContainer)
-	checkAndRecordTerminations(oldStatus.ContainerStatuses, status.ContainerStatuses, metrics.Container)
-	checkAndRecordTerminations(oldStatus.EphemeralContainerStatuses, status.EphemeralContainerStatuses, metrics.EphemeralContainer)
 
 	// The intent here is to prevent concurrent updates to a pod's status from
 	// clobbering each other so the phase of a pod progresses monotonically.
 	if isCached && isPodStatusByKubeletEqual(&cachedStatus.status, &status) && !forceUpdate {
-		logger.V(3).Info("Ignoring same status for pod", "pod", klog.KObj(pod), "status", status)
-		return false, nil
+		klog.V(3).InfoS("Ignoring same status for pod", "pod", klog.KObj(pod), "status", status)
+		return false // No new status.
 	}
 
 	newStatus := versionedPodStatus{
-		status:        status,
-		version:       cachedStatus.version + 1,
-		podName:       pod.Name,
-		podNamespace:  pod.Namespace,
-		podIsFinished: podIsFinished,
+		status:       status,
+		version:      cachedStatus.version + 1,
+		podName:      pod.Name,
+		podNamespace: pod.Namespace,
 	}
 
 	// Multiple status updates can be generated before we update the API server,
@@ -993,31 +562,20 @@ func (m *manager) updateStatusInternal(logger klog.Logger, pod *v1.Pod, status v
 	m.podStatuses[pod.UID] = newStatus
 
 	select {
-	case m.podStatusChannel <- struct{}{}:
+	case m.podStatusChannel <- podStatusSyncRequest{pod.UID, newStatus}:
+		klog.V(5).InfoS("Status Manager: adding pod with new status to podStatusChannel",
+			"pod", klog.KObj(pod),
+			"podUID", pod.UID,
+			"statusVersion", newStatus.version,
+			"status", newStatus.status)
+		return true
 	default:
-		// there's already a status update pending
-	}
-
-	podCopy := *pod
-	podCopy.Status = status
-
-	notification := &podStatusNotification{
-		pod:           &podCopy,
-		status:        status,
-		isAdded:       !isCached && pod.DeletionTimestamp == nil,
-		podIsFinished: podIsFinished,
-	}
-
-	return true, notification
-}
-
-func (m *manager) sendNotification(n *podStatusNotification) {
-	for _, notifier := range m.notifiers {
-		if !n.podIsFinished {
-			notifier.OnPodUpdated(n.pod, n.status, n.isAdded)
-		} else {
-			notifier.OnPodRemoved(n.pod)
-		}
+		// Let the periodic syncBatch handle the update if the channel is full.
+		// We can't block, since we hold the mutex lock.
+		klog.V(4).InfoS("Skipping the status update for pod for now because the channel is full",
+			"pod", klog.KObj(pod),
+			"status", status)
+		return false
 	}
 }
 
@@ -1041,119 +599,78 @@ func (m *manager) deletePodStatus(uid types.UID) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 	delete(m.podStatuses, uid)
-	m.podStartupLatencyHelper.DeletePodStartupState(uid)
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		if _, exists := m.podResizeConditions[uid]; exists {
-			delete(m.podResizeConditions, uid)
-			m.recordInProgressResizeCount()
-			m.recordPendingResizeCount()
-		}
-	}
 }
 
 // TODO(filipg): It'd be cleaner if we can do this without signal from user.
-func (m *manager) RemoveOrphanedStatuses(logger klog.Logger, podUIDs map[types.UID]bool) {
+func (m *manager) RemoveOrphanedStatuses(podUIDs map[types.UID]bool) {
 	m.podStatusesLock.Lock()
 	defer m.podStatusesLock.Unlock()
 	for key := range m.podStatuses {
 		if _, ok := podUIDs[key]; !ok {
-			logger.V(5).Info("Removing pod from status map", "podUID", key)
+			klog.V(5).InfoS("Removing pod from status map.", "podUID", key)
 			delete(m.podStatuses, key)
-			if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-				if _, exists := m.podResizeConditions[key]; exists {
-					delete(m.podResizeConditions, key)
-					m.recordInProgressResizeCount()
-					m.recordPendingResizeCount()
-				}
-			}
 		}
 	}
 }
 
-// syncBatch syncs pods statuses with the apiserver. Returns the number of syncs
-// attempted for testing.
-func (m *manager) syncBatch(ctx context.Context, all bool) int {
-	logger := klog.FromContext(ctx)
-	type podSync struct {
-		podUID    types.UID
-		statusUID kubetypes.MirrorPodUID
-		status    versionedPodStatus
-	}
-
-	var updatedStatuses []podSync
+// syncBatch syncs pods statuses with the apiserver.
+func (m *manager) syncBatch() {
+	var updatedStatuses []podStatusSyncRequest
 	podToMirror, mirrorToPod := m.podManager.GetUIDTranslations()
 	func() { // Critical section
 		m.podStatusesLock.RLock()
 		defer m.podStatusesLock.RUnlock()
 
 		// Clean up orphaned versions.
-		if all {
-			for uid := range m.apiStatusVersions {
-				_, hasPod := m.podStatuses[types.UID(uid)]
-				_, hasMirror := mirrorToPod[uid]
-				if !hasPod && !hasMirror {
-					delete(m.apiStatusVersions, uid)
-				}
+		for uid := range m.apiStatusVersions {
+			_, hasPod := m.podStatuses[types.UID(uid)]
+			_, hasMirror := mirrorToPod[uid]
+			if !hasPod && !hasMirror {
+				delete(m.apiStatusVersions, uid)
 			}
 		}
 
-		// Decide which pods need status updates.
 		for uid, status := range m.podStatuses {
-			// translate the pod UID (source) to the status UID (API pod) -
-			// static pods are identified in source by pod UID but tracked in the
-			// API via the uid of the mirror pod
-			uidOfStatus := kubetypes.MirrorPodUID(uid)
+			syncedUID := kubetypes.MirrorPodUID(uid)
 			if mirrorUID, ok := podToMirror[kubetypes.ResolvedPodUID(uid)]; ok {
 				if mirrorUID == "" {
-					logger.V(5).Info("Static pod does not have a corresponding mirror pod; skipping",
+					klog.V(5).InfoS("Static pod does not have a corresponding mirror pod; skipping",
 						"podUID", uid,
 						"pod", klog.KRef(status.podNamespace, status.podName))
 					continue
 				}
-				uidOfStatus = mirrorUID
+				syncedUID = mirrorUID
 			}
-
-			// if a new status update has been delivered, trigger an update, otherwise the
-			// pod can wait for the next bulk check (which performs reconciliation as well)
-			if !all {
-				if m.apiStatusVersions[uidOfStatus] >= status.version {
-					continue
-				}
-				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, status})
-				continue
-			}
-
-			// Ensure that any new status, or mismatched status, or pod that is ready for
-			// deletion gets updated. If a status update fails we retry the next time any
-			// other pod is updated.
-			if m.needsUpdate(logger, types.UID(uidOfStatus), status) {
-				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, status})
-			} else if m.needsReconcile(logger, uid, status.status) {
+			if m.needsUpdate(types.UID(syncedUID), status) {
+				updatedStatuses = append(updatedStatuses, podStatusSyncRequest{uid, status})
+			} else if m.needsReconcile(uid, status.status) {
 				// Delete the apiStatusVersions here to force an update on the pod status
 				// In most cases the deleted apiStatusVersions here should be filled
 				// soon after the following syncPod() [If the syncPod() sync an update
 				// successfully].
-				delete(m.apiStatusVersions, uidOfStatus)
-				updatedStatuses = append(updatedStatuses, podSync{uid, uidOfStatus, status})
+				delete(m.apiStatusVersions, syncedUID)
+				updatedStatuses = append(updatedStatuses, podStatusSyncRequest{uid, status})
 			}
 		}
 	}()
 
 	for _, update := range updatedStatuses {
-		logger.V(5).Info("Sync pod status", "podUID", update.podUID, "statusUID", update.statusUID, "version", update.status.version)
-		m.syncPod(ctx, update.podUID, update.status)
+		klog.V(5).InfoS("Status Manager: syncPod in syncbatch", "podUID", update.podUID)
+		m.syncPod(update.podUID, update.status)
 	}
-
-	return len(updatedStatuses)
 }
 
-// syncPod syncs the given status with the API server. The caller must not hold the status lock.
-func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPodStatus) {
-	logger := klog.FromContext(ctx)
+// syncPod syncs the given status with the API server. The caller must not hold the lock.
+func (m *manager) syncPod(uid types.UID, status versionedPodStatus) {
+	if !m.needsUpdate(uid, status) {
+		klog.V(1).InfoS("Status for pod is up-to-date; skipping", "podUID", uid)
+		return
+	}
+
 	// TODO: make me easier to express from client code
-	pod, err := m.kubeClient.CoreV1().Pods(status.podNamespace).Get(ctx, status.podName, metav1.GetOptions{})
+	pod, err := m.kubeClient.CoreV1().Pods(status.podNamespace).Get(context.TODO(), status.podName, metav1.GetOptions{})
 	if errors.IsNotFound(err) {
-		logger.V(3).Info("Pod does not exist on the server",
+		klog.V(3).InfoS("Pod does not exist on the server",
 			"podUID", uid,
 			"pod", klog.KRef(status.podNamespace, status.podName))
 		// If the Pod is deleted the status will be cleared in
@@ -1161,16 +678,17 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 		return
 	}
 	if err != nil {
-		logger.Error(err, "Failed to get status for pod",
+		klog.InfoS("Failed to get status for pod",
 			"podUID", uid,
-			"pod", klog.KRef(status.podNamespace, status.podName))
+			"pod", klog.KRef(status.podNamespace, status.podName),
+			"err", err)
 		return
 	}
 
 	translatedUID := m.podManager.TranslatePodUID(pod.UID)
 	// Type convert original uid just for the purpose of comparison.
 	if len(translatedUID) > 0 && translatedUID != kubetypes.ResolvedPodUID(uid) {
-		logger.V(2).Info("Pod was deleted and then recreated, skipping status update",
+		klog.V(2).InfoS("Pod was deleted and then recreated, skipping status update",
 			"pod", klog.KObj(pod),
 			"oldPodUID", uid,
 			"podUID", translatedUID)
@@ -1178,55 +696,53 @@ func (m *manager) syncPod(ctx context.Context, uid types.UID, status versionedPo
 		return
 	}
 
-	mergedStatus := mergePodStatus(pod, pod.Status, status.status, m.podDeletionSafety.PodCouldHaveRunningContainers(pod))
+	mergedStatus := mergePodStatus(pod.Status, status.status, m.podDeletionSafety.PodCouldHaveRunningContainers(pod))
 
-	newPod, patchBytes, unchanged, err := statusutil.PatchPodStatus(ctx, m.kubeClient, pod.Namespace, pod.Name, pod.UID, pod.Status, mergedStatus)
-	logger.V(3).Info("Patch status for pod", "pod", klog.KObj(pod), "podUID", uid, "patch", string(patchBytes))
+	newPod, patchBytes, unchanged, err := statusutil.PatchPodStatus(context.TODO(), m.kubeClient, pod.Namespace, pod.Name, pod.UID, pod.Status, mergedStatus)
+	klog.V(3).InfoS("Patch status for pod", "pod", klog.KObj(pod), "podUID", uid, "patch", string(patchBytes))
 
 	if err != nil {
-		logger.Error(err, "Failed to update status for pod", "pod", klog.KObj(pod))
+		klog.InfoS("Failed to update status for pod", "pod", klog.KObj(pod), "err", err)
 		return
 	}
 	if unchanged {
-		logger.V(3).Info("Status for pod is up-to-date", "pod", klog.KObj(pod), "statusVersion", status.version)
+		klog.V(3).InfoS("Status for pod is up-to-date", "pod", klog.KObj(pod), "statusVersion", status.version)
 	} else {
-		logger.V(3).Info("Status for pod updated successfully", "pod", klog.KObj(pod), "statusVersion", status.version, "status", mergedStatus)
+		klog.V(3).InfoS("Status for pod updated successfully", "pod", klog.KObj(pod), "statusVersion", status.version, "status", mergedStatus)
 		pod = newPod
-		// We pass a new object (result of API call which contains updated ResourceVersion)
-		m.podStartupLatencyHelper.RecordStatusUpdated(pod)
 	}
 
 	// measure how long the status update took to propagate from generation to update on the server
 	if status.at.IsZero() {
-		logger.V(3).Info("Pod had no status time set", "pod", klog.KObj(pod), "podUID", uid, "version", status.version)
+		klog.V(3).InfoS("Pod had no status time set", "pod", klog.KObj(pod), "podUID", uid, "version", status.version)
 	} else {
-		duration := time.Since(status.at).Truncate(time.Millisecond)
+		duration := time.Now().Sub(status.at).Truncate(time.Millisecond)
 		metrics.PodStatusSyncDuration.Observe(duration.Seconds())
 	}
 
 	m.apiStatusVersions[kubetypes.MirrorPodUID(pod.UID)] = status.version
 
 	// We don't handle graceful deletion of mirror pods.
-	if m.canBeDeleted(logger, pod, status.status, status.podIsFinished) {
+	if m.canBeDeleted(pod, status.status) {
 		deleteOptions := metav1.DeleteOptions{
 			GracePeriodSeconds: new(int64),
 			// Use the pod UID as the precondition for deletion to prevent deleting a
 			// newly created pod with the same name and namespace.
 			Preconditions: metav1.NewUIDPreconditions(string(pod.UID)),
 		}
-		err = m.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, deleteOptions)
+		err = m.kubeClient.CoreV1().Pods(pod.Namespace).Delete(context.TODO(), pod.Name, deleteOptions)
 		if err != nil {
-			logger.Info("Failed to delete status for pod", "pod", klog.KObj(pod), "err", err)
+			klog.InfoS("Failed to delete status for pod", "pod", klog.KObj(pod), "err", err)
 			return
 		}
-		logger.V(3).Info("Pod fully terminated and removed from etcd", "pod", klog.KObj(pod))
+		klog.V(3).InfoS("Pod fully terminated and removed from etcd", "pod", klog.KObj(pod))
 		m.deletePodStatus(uid)
 	}
 }
 
 // needsUpdate returns whether the status is stale for the given pod UID.
 // This method is not thread safe, and must only be accessed by the sync thread.
-func (m *manager) needsUpdate(logger klog.Logger, uid types.UID, status versionedPodStatus) bool {
+func (m *manager) needsUpdate(uid types.UID, status versionedPodStatus) bool {
 	latest, ok := m.apiStatusVersions[kubetypes.MirrorPodUID(uid)]
 	if !ok || latest < status.version {
 		return true
@@ -1235,26 +751,14 @@ func (m *manager) needsUpdate(logger klog.Logger, uid types.UID, status versione
 	if !ok {
 		return false
 	}
-	return m.canBeDeleted(logger, pod, status.status, status.podIsFinished)
+	return m.canBeDeleted(pod, status.status)
 }
 
-func (m *manager) canBeDeleted(logger klog.Logger, pod *v1.Pod, status v1.PodStatus, podIsFinished bool) bool {
+func (m *manager) canBeDeleted(pod *v1.Pod, status v1.PodStatus) bool {
 	if pod.DeletionTimestamp == nil || kubetypes.IsMirrorPod(pod) {
 		return false
 	}
-	// Delay deletion of pods until the phase is terminal, based on pod.Status
-	// which comes from pod manager.
-	if !podutil.IsPodPhaseTerminal(pod.Status.Phase) {
-		// For debugging purposes we also log the kubelet's local phase, when the deletion is delayed.
-		logger.V(3).Info("Delaying pod deletion as the phase is non-terminal", "phase", pod.Status.Phase, "localPhase", status.Phase, "pod", klog.KObj(pod), "podUID", pod.UID)
-		return false
-	}
-	// If this is an update completing pod termination then we know the pod termination is finished.
-	if podIsFinished {
-		logger.V(3).Info("The pod termination is finished as SyncTerminatedPod completes its execution", "phase", pod.Status.Phase, "localPhase", status.Phase, "pod", klog.KObj(pod), "podUID", pod.UID)
-		return true
-	}
-	return false
+	return m.podDeletionSafety.PodResourcesAreReclaimed(pod, status)
 }
 
 // needsReconcile compares the given status with the status in the pod manager (which
@@ -1266,18 +770,18 @@ func (m *manager) canBeDeleted(logger klog.Logger, pod *v1.Pod, status v1.PodSta
 // now the pod manager only supports getting mirror pod by static pod, so we have to pass
 // static pod uid here.
 // TODO(random-liu): Simplify the logic when mirror pod manager is added.
-func (m *manager) needsReconcile(logger klog.Logger, uid types.UID, status v1.PodStatus) bool {
+func (m *manager) needsReconcile(uid types.UID, status v1.PodStatus) bool {
 	// The pod could be a static pod, so we should translate first.
 	pod, ok := m.podManager.GetPodByUID(uid)
 	if !ok {
-		logger.V(4).Info("Pod has been deleted, no need to reconcile", "podUID", uid)
+		klog.V(4).InfoS("Pod has been deleted, no need to reconcile", "podUID", string(uid))
 		return false
 	}
 	// If the pod is a static pod, we should check its mirror pod, because only status in mirror pod is meaningful to us.
 	if kubetypes.IsStaticPod(pod) {
 		mirrorPod, ok := m.podManager.GetMirrorPodByPod(pod)
 		if !ok {
-			logger.V(4).Info("Static pod has no corresponding mirror pod, no need to reconcile", "pod", klog.KObj(pod))
+			klog.V(4).InfoS("Static pod has no corresponding mirror pod, no need to reconcile", "pod", klog.KObj(pod))
 			return false
 		}
 		pod = mirrorPod
@@ -1291,9 +795,9 @@ func (m *manager) needsReconcile(logger klog.Logger, uid types.UID, status v1.Po
 		// reconcile is not needed. Just return.
 		return false
 	}
-	logger.V(3).Info("Pod status is inconsistent with cached status for pod, a reconciliation should be triggered",
+	klog.V(3).InfoS("Pod status is inconsistent with cached status for pod, a reconciliation should be triggered",
 		"pod", klog.KObj(pod),
-		"statusDiff", diff.Diff(podStatus, &status))
+		"statusDiff", diff.ObjectDiff(podStatus, &status))
 
 	return true
 }
@@ -1305,7 +809,7 @@ func (m *manager) needsReconcile(logger klog.Logger, uid types.UID, status v1.Po
 // Related issue #15262/PR #15263 to move apiserver to RFC339NANO is closed.
 func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 	bytesPerStatus := kubecontainer.MaxPodTerminationMessageLogLength
-	if containers := len(pod.Spec.Containers) + len(pod.Spec.InitContainers) + len(pod.Spec.EphemeralContainers); containers > 0 {
+	if containers := len(pod.Spec.Containers) + len(pod.Spec.InitContainers); containers > 0 {
 		bytesPerStatus = bytesPerStatus / containers
 	}
 	normalizeTimeStamp := func(t *metav1.Time) {
@@ -1333,30 +837,30 @@ func normalizeStatus(pod *v1.Pod, status *v1.PodStatus) *v1.PodStatus {
 		normalizeTimeStamp(&condition.LastTransitionTime)
 	}
 
-	normalizeContainerStatuses := func(containerStatuses []v1.ContainerStatus) {
-		for i := range containerStatuses {
-			cstatus := &containerStatuses[i]
-			normalizeContainerState(&cstatus.State)
-			normalizeContainerState(&cstatus.LastTerminationState)
-		}
+	// update container statuses
+	for i := range status.ContainerStatuses {
+		cstatus := &status.ContainerStatuses[i]
+		normalizeContainerState(&cstatus.State)
+		normalizeContainerState(&cstatus.LastTerminationState)
 	}
-
-	normalizeContainerStatuses(status.ContainerStatuses)
+	// Sort the container statuses, so that the order won't affect the result of comparison
 	sort.Sort(kubetypes.SortedContainerStatuses(status.ContainerStatuses))
 
-	normalizeContainerStatuses(status.InitContainerStatuses)
+	// update init container statuses
+	for i := range status.InitContainerStatuses {
+		cstatus := &status.InitContainerStatuses[i]
+		normalizeContainerState(&cstatus.State)
+		normalizeContainerState(&cstatus.LastTerminationState)
+	}
+	// Sort the container statuses, so that the order won't affect the result of comparison
 	kubetypes.SortInitContainerStatuses(pod, status.InitContainerStatuses)
-
-	normalizeContainerStatuses(status.EphemeralContainerStatuses)
-	sort.Sort(kubetypes.SortedContainerStatuses(status.EphemeralContainerStatuses))
-
 	return status
 }
 
 // mergePodStatus merges oldPodStatus and newPodStatus to preserve where pod conditions
 // not owned by kubelet and to ensure terminal phase transition only happens after all
 // running containers have terminated. This method does not modify the old status.
-func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldHaveRunningContainers bool) v1.PodStatus {
+func mergePodStatus(oldPodStatus, newPodStatus v1.PodStatus, couldHaveRunningContainers bool) v1.PodStatus {
 	podConditions := make([]v1.PodCondition, 0, len(oldPodStatus.Conditions)+len(newPodStatus.Conditions))
 
 	for _, c := range oldPodStatus.Conditions {
@@ -1364,40 +868,12 @@ func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldH
 			podConditions = append(podConditions, c)
 		}
 	}
-
-	transitioningToTerminalPhase := !podutil.IsPodPhaseTerminal(oldPodStatus.Phase) && podutil.IsPodPhaseTerminal(newPodStatus.Phase)
-
 	for _, c := range newPodStatus.Conditions {
 		if kubetypes.PodConditionByKubelet(c.Type) {
 			podConditions = append(podConditions, c)
-		} else if kubetypes.PodConditionSharedByKubelet(c.Type) {
-			// we replace or append all the "shared by kubelet" conditions
-			if c.Type == v1.DisruptionTarget {
-				// guard the update of the DisruptionTarget condition with a check to ensure
-				// it will only be sent once all containers have terminated and the phase
-				// is terminal. This avoids sending an unnecessary patch request to add
-				// the condition if the actual status phase transition is delayed.
-				if transitioningToTerminalPhase && !couldHaveRunningContainers {
-					// update the LastTransitionTime again here because the older transition
-					// time set in updateStatusInternal is likely stale as sending of
-					// the condition was delayed until all pod's containers have terminated.
-					updateLastTransitionTime(&newPodStatus, &oldPodStatus, c.Type)
-					if _, c := podutil.GetPodConditionFromList(newPodStatus.Conditions, c.Type); c != nil {
-						// for shared conditions we update or append in podConditions
-						podConditions = statusutil.ReplaceOrAppendPodCondition(podConditions, c)
-					}
-				}
-			}
 		}
 	}
 	newPodStatus.Conditions = podConditions
-
-	// ResourceClaimStatuses is not owned and not modified by kubelet.
-	newPodStatus.ResourceClaimStatuses = oldPodStatus.ResourceClaimStatuses
-	// ExtendedResourceClaimStatus is not owned and not modified by kubelet.
-	newPodStatus.ExtendedResourceClaimStatus = oldPodStatus.ExtendedResourceClaimStatus
-	// NodeAllocatableResourceClaimStatuses is not owned and not modified by kubelet.
-	newPodStatus.NodeAllocatableResourceClaimStatuses = oldPodStatus.NodeAllocatableResourceClaimStatuses
 
 	// Delay transitioning a pod to a terminal status unless the pod is actually terminal.
 	// The Kubelet should never transition a pod to terminal status that could have running
@@ -1408,7 +884,7 @@ func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldH
 	// the Kubelet exclusively owns must be released prior to a pod being reported terminal,
 	// while resources that have participanting components above the API use the pod's
 	// transition to a terminal phase (or full deletion) to release those resources.
-	if transitioningToTerminalPhase {
+	if !podutil.IsPodPhaseTerminal(oldPodStatus.Phase) && podutil.IsPodPhaseTerminal(newPodStatus.Phase) {
 		if couldHaveRunningContainers {
 			newPodStatus.Phase = oldPodStatus.Phase
 			newPodStatus.Reason = oldPodStatus.Reason
@@ -1422,10 +898,10 @@ func mergePodStatus(pod *v1.Pod, oldPodStatus, newPodStatus v1.PodStatus, couldH
 	// See https://issues.k8s.io/108594 for more details.
 	if podutil.IsPodPhaseTerminal(newPodStatus.Phase) {
 		if podutil.IsPodReadyConditionTrue(newPodStatus) || podutil.IsContainersReadyConditionTrue(newPodStatus) {
-			containersReadyCondition := generateContainersReadyConditionForTerminalPhase(pod, &oldPodStatus, newPodStatus.Phase)
+			containersReadyCondition := generateContainersReadyConditionForTerminalPhase(newPodStatus.Phase)
 			podutil.UpdatePodCondition(&newPodStatus, &containersReadyCondition)
 
-			podReadyCondition := generatePodReadyConditionForTerminalPhase(pod, &oldPodStatus, newPodStatus.Phase)
+			podReadyCondition := generatePodReadyConditionForTerminalPhase(newPodStatus.Phase)
 			podutil.UpdatePodCondition(&newPodStatus, &podReadyCondition)
 		}
 	}
@@ -1438,57 +914,11 @@ func NeedToReconcilePodReadiness(pod *v1.Pod) bool {
 	if len(pod.Spec.ReadinessGates) == 0 {
 		return false
 	}
-	podReadyCondition := GeneratePodReadyCondition(pod, &pod.Status, pod.Status.Conditions, pod.Status.ContainerStatuses, pod.Status.Phase)
+	podReadyCondition := GeneratePodReadyCondition(&pod.Spec, pod.Status.Conditions, pod.Status.ContainerStatuses, pod.Status.Phase)
 	i, curCondition := podutil.GetPodConditionFromList(pod.Status.Conditions, v1.PodReady)
 	// Only reconcile if "Ready" condition is present and Status or Message is not expected
 	if i >= 0 && (curCondition.Status != podReadyCondition.Status || curCondition.Message != podReadyCondition.Message) {
 		return true
 	}
 	return false
-}
-
-func updatedPodResizeCondition(conditionType v1.PodConditionType, oldCondition *v1.PodCondition, reason, message string, observedGeneration int64) *v1.PodCondition {
-	now := metav1.NewTime(time.Now())
-	var lastTransitionTime metav1.Time
-	if oldCondition == nil || oldCondition.Reason != reason {
-		lastTransitionTime = now
-	} else {
-		lastTransitionTime = oldCondition.LastTransitionTime
-	}
-
-	return &v1.PodCondition{
-		Type:               conditionType,
-		Status:             v1.ConditionTrue,
-		LastProbeTime:      now,
-		LastTransitionTime: lastTransitionTime,
-		ObservedGeneration: observedGeneration,
-		Reason:             reason,
-		Message:            message,
-	}
-}
-
-// recordPendingResizeCount sets the pending resize metric.
-func (m *manager) recordPendingResizeCount() {
-	pendingResizeCount := make(map[string]int)
-	for _, conditions := range m.podResizeConditions {
-		if conditions.PodResizePending != nil {
-			pendingResizeCount[strings.ToLower(conditions.PodResizePending.Reason)]++
-		}
-	}
-
-	metrics.PodPendingResizes.Reset()
-	for reason, count := range pendingResizeCount {
-		metrics.PodPendingResizes.WithLabelValues(reason).Set(float64(count))
-	}
-}
-
-// recordInProgressResize sets the in-progress resize metric.
-func (m *manager) recordInProgressResizeCount() {
-	inProgressResizeCount := 0
-	for _, conditions := range m.podResizeConditions {
-		if conditions.PodResizeInProgress != nil {
-			inProgressResizeCount++
-		}
-	}
-	metrics.PodInProgressResizes.Set(float64(inProgressResizeCount))
 }

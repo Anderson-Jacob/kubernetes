@@ -18,14 +18,12 @@ package storage
 
 import (
 	"context"
-	goerrors "errors"
 	"fmt"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/diff"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/generic"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
@@ -42,11 +41,7 @@ import (
 	apiserverstorage "k8s.io/apiserver/pkg/storage"
 	storeerr "k8s.io/apiserver/pkg/storage/errors"
 	etcd3testing "k8s.io/apiserver/pkg/storage/etcd3/testing"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
-	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/registry/registrytest"
 	"k8s.io/kubernetes/pkg/securitycontext"
 )
@@ -59,7 +54,7 @@ func newStorage(t *testing.T) (*REST, *BindingREST, *StatusREST, *etcd3testing.E
 		DeleteCollectionWorkers: 3,
 		ResourcePrefix:          "pods",
 	}
-	storage, err := NewStorage(restOptions, nil, nil, nil, nil)
+	storage, err := NewStorage(restOptions, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error from REST storage: %v", err)
 	}
@@ -67,18 +62,34 @@ func newStorage(t *testing.T) (*REST, *BindingREST, *StatusREST, *etcd3testing.E
 }
 
 func validNewPod() *api.Pod {
+	grace := int64(30)
 	enableServiceLinks := v1.DefaultEnableServiceLinks
+	return &api.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "foo",
+			Namespace: metav1.NamespaceDefault,
+		},
+		Spec: api.PodSpec{
+			RestartPolicy: api.RestartPolicyAlways,
+			DNSPolicy:     api.DNSClusterFirst,
 
-	pod := podtest.MakePod("foo",
-		podtest.SetContainers(podtest.MakeContainer("foo",
-			podtest.SetContainerSecurityContext(*securitycontext.ValidInternalSecurityContextWithContainerDefaults()))),
-		podtest.SetSecurityContext(&api.PodSecurityContext{}),
-	)
-	pod.Spec.SchedulerName = v1.DefaultSchedulerName
-	pod.Spec.EnableServiceLinks = &enableServiceLinks
-	pod.Spec.Containers[0].TerminationMessagePath = api.TerminationMessagePathDefault
+			TerminationGracePeriodSeconds: &grace,
+			Containers: []api.Container{
+				{
+					Name:            "foo",
+					Image:           "test",
+					ImagePullPolicy: api.PullAlways,
 
-	return pod
+					TerminationMessagePath:   api.TerminationMessagePathDefault,
+					TerminationMessagePolicy: api.TerminationMessageReadFile,
+					SecurityContext:          securitycontext.ValidInternalSecurityContextWithContainerDefaults(),
+				},
+			},
+			SecurityContext:    &api.PodSecurityContext{},
+			SchedulerName:      v1.DefaultSchedulerName,
+			EnableServiceLinks: &enableServiceLinks,
+		},
+	}
 }
 
 func validChangedPod() *api.Pod {
@@ -150,7 +161,7 @@ type FailDeletionStorage struct {
 	Called *bool
 }
 
-func (f FailDeletionStorage) Delete(_ context.Context, key string, _ runtime.Object, _ *apiserverstorage.Preconditions, _ apiserverstorage.ValidateObjectFunc, _ runtime.Object, _ apiserverstorage.DeleteOptions) error {
+func (f FailDeletionStorage) Delete(_ context.Context, key string, _ runtime.Object, _ *apiserverstorage.Preconditions, _ apiserverstorage.ValidateObjectFunc, _ runtime.Object) error {
 	*f.Called = true
 	return apiserverstorage.NewKeyNotFoundError(key, 0)
 }
@@ -163,7 +174,7 @@ func newFailDeleteStorage(t *testing.T, called *bool) (*REST, *etcd3testing.Etcd
 		DeleteCollectionWorkers: 3,
 		ResourcePrefix:          "pods",
 	}
-	storage, err := NewStorage(restOptions, nil, nil, nil, nil)
+	storage, err := NewStorage(restOptions, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error from REST storage: %v", err)
 	}
@@ -594,7 +605,7 @@ func TestConvertToTableList(t *testing.T) {
 			continue
 		}
 		if !apiequality.Semantic.DeepEqual(test.out, out) {
-			t.Errorf("%d: mismatch: %s", i, cmp.Diff(test.out, out))
+			t.Errorf("%d: mismatch: %s", i, diff.ObjectReflectDiff(test.out, out))
 		}
 	}
 }
@@ -621,63 +632,6 @@ func TestEtcdCreate(t *testing.T) {
 	_, err = storage.Get(ctx, "foo", &metav1.GetOptions{})
 	if err != nil {
 		t.Fatalf("Unexpected error %v", err)
-	}
-}
-
-func TestEtcdCreateClearsNominatedNodeName(t *testing.T) {
-	for _, featureGateEnabled := range []bool{true, false} {
-		t.Run(fmt.Sprintf("FeatureGate=%v", featureGateEnabled), func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate,
-				kubefeatures.ClearingNominatedNodeNameAfterBinding, featureGateEnabled)
-
-			storage, bindingStorage, statusStorage, server := newStorage(t)
-			defer server.Terminate(t)
-			defer storage.DestroyFunc()
-			ctx := genericapirequest.NewDefaultContext()
-
-			pod := validNewPod()
-			created, err := storage.Create(ctx, pod, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			// Set NominatedNodeName via status update
-			createdPod := created.(*api.Pod)
-			createdPod.Status.NominatedNodeName = "nominated-node"
-			_, _, err = statusStorage.Update(ctx, createdPod.Name, rest.DefaultUpdatedObjectInfo(createdPod),
-				rest.ValidateAllObjectFunc, rest.ValidateAllObjectUpdateFunc, false, &metav1.UpdateOptions{})
-			if err != nil {
-				t.Fatalf("unexpected error updating pod status: %v", err)
-			}
-
-			// Bind the pod
-			_, err = bindingStorage.Create(ctx, "foo", &api.Binding{
-				ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault, Name: "foo"},
-				Target:     api.ObjectReference{Name: "machine"},
-			}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
-			if err != nil {
-				t.Fatalf("unexpected error: %v", err)
-			}
-
-			// Verify NominatedNodeName
-			obj, err := storage.Get(ctx, "foo", &metav1.GetOptions{})
-			if err != nil {
-				t.Fatalf("Unexpected error %v", err)
-			}
-			boundPod := obj.(*api.Pod)
-
-			if featureGateEnabled {
-				if boundPod.Status.NominatedNodeName != "" {
-					t.Errorf("expected NominatedNodeName to be cleared, but got: %s",
-						boundPod.Status.NominatedNodeName)
-				}
-			} else {
-				if boundPod.Status.NominatedNodeName != "nominated-node" {
-					t.Errorf("expected NominatedNodeName to be preserved, but got: %s",
-						boundPod.Status.NominatedNodeName)
-				}
-			}
-		})
 	}
 }
 
@@ -736,14 +690,12 @@ func TestEtcdCreateWithContainersNotFound(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, kubefeatures.PodTopologyLabelsAdmission, true)
 	// Suddenly, a wild scheduler appears:
 	_, err = bindingStorage.Create(ctx, "foo", &api.Binding{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace:   metav1.NamespaceDefault,
 			Name:        "foo",
-			Annotations: map[string]string{"annotation1": "value1"},
-			Labels:      map[string]string{"label1": "label-value1"},
+			Annotations: map[string]string{"label1": "value1"},
 		},
 		Target: api.ObjectReference{Name: "machine"},
 	}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
@@ -757,11 +709,8 @@ func TestEtcdCreateWithContainersNotFound(t *testing.T) {
 	}
 	pod := obj.(*api.Pod)
 
-	if !(pod.Annotations != nil && pod.Annotations["annotation1"] == "value1") {
+	if !(pod.Annotations != nil && pod.Annotations["label1"] == "value1") {
 		t.Fatalf("Pod annotations don't match the expected: %v", pod.Annotations)
-	}
-	if !(pod.Labels != nil && pod.Labels["label1"] == "label-value1") {
-		t.Fatalf("Pod labels don't match the expected: %v", pod.Labels)
 	}
 }
 
@@ -793,58 +742,6 @@ func TestEtcdCreateWithConflict(t *testing.T) {
 	_, err = bindingStorage.Create(ctx, binding.Name, &binding, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
 	if err == nil || !errors.IsConflict(err) {
 		t.Fatalf("expected resource conflict error, not: %v", err)
-	}
-}
-
-func TestEtcdCreateWithSchedulingGates(t *testing.T) {
-	tests := []struct {
-		name            string
-		schedulingGates []api.PodSchedulingGate
-		wantErr         error
-	}{
-		{
-			name: "pod with non-nil schedulingGates",
-			schedulingGates: []api.PodSchedulingGate{
-				{Name: "foo"},
-				{Name: "bar"},
-			},
-			wantErr: goerrors.New(`Operation cannot be fulfilled on pods/binding "foo": pod foo has non-empty .spec.schedulingGates`),
-		},
-		{
-			name:            "pod with nil schedulingGates",
-			schedulingGates: nil,
-			wantErr:         nil,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			storage, bindingStorage, _, server := newStorage(t)
-			defer server.Terminate(t)
-			defer storage.Store.DestroyFunc()
-			ctx := genericapirequest.NewDefaultContext()
-
-			pod := validNewPod()
-			pod.Spec.SchedulingGates = tt.schedulingGates
-			if _, err := storage.Create(ctx, pod, rest.ValidateAllObjectFunc, &metav1.CreateOptions{}); err != nil {
-				t.Fatalf("Unexpected error: %v", err)
-			}
-			_, err := bindingStorage.Create(ctx, "foo", &api.Binding{
-				ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault, Name: "foo"},
-				Target:     api.ObjectReference{Name: "machine"},
-			}, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
-			if tt.wantErr == nil {
-				if err != nil {
-					t.Errorf("Want nil err, but got %v", err)
-				}
-			} else {
-				if err == nil {
-					t.Errorf("Want %v, but got nil err", tt.wantErr)
-				} else if tt.wantErr.Error() != err.Error() {
-					t.Errorf("Want %v, but got %v", tt.wantErr, err)
-				}
-			}
-		})
 	}
 }
 
@@ -1094,7 +991,7 @@ func TestEtcdUpdateNotScheduled(t *testing.T) {
 	podOut := obj.(*api.Pod)
 	// validChangedPod only changes the Labels, so were checking the update was valid
 	if !apiequality.Semantic.DeepEqual(podIn.Labels, podOut.Labels) {
-		t.Errorf("objects differ: %v", cmp.Diff(podOut, podIn))
+		t.Errorf("objects differ: %v", diff.ObjectDiff(podOut, podIn))
 	}
 }
 
@@ -1167,7 +1064,7 @@ func TestEtcdUpdateScheduled(t *testing.T) {
 	podOut := obj.(*api.Pod)
 	// Check to verify the Spec and Label updates match from change above.  Those are the fields changed.
 	if !apiequality.Semantic.DeepEqual(podOut.Spec, podIn.Spec) || !apiequality.Semantic.DeepEqual(podOut.Labels, podIn.Labels) {
-		t.Errorf("objects differ: %v", cmp.Diff(podOut, podIn))
+		t.Errorf("objects differ: %v", diff.ObjectDiff(podOut, podIn))
 	}
 
 }
@@ -1282,7 +1179,7 @@ func TestEtcdUpdateStatus(t *testing.T) {
 		if !apiequality.Semantic.DeepEqual(podOut.Spec, expected.Spec) ||
 			!apiequality.Semantic.DeepEqual(podOut.Labels, expected.Labels) ||
 			!apiequality.Semantic.DeepEqual(podOut.Status, expected.Status) {
-			t.Errorf("objects differ: %v", cmp.Diff(podOut, expected))
+			t.Errorf("objects differ: %v", diff.ObjectDiff(podOut, expected))
 		}
 	}
 }

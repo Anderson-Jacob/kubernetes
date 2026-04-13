@@ -20,21 +20,21 @@ import (
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestRunAsUser(t *testing.T) {
 	tests := []struct {
-		name          string
-		pod           *corev1.Pod
-		expectAllowed bool
-		expectReason  string
-		expectDetail  string
+		name         string
+		pod          *corev1.Pod
+		expectAllow  bool
+		expectReason string
+		expectDetail string
 	}{
 		{
 			name: "pod runAsUser=0",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				SecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](0)},
+				SecurityContext: &corev1.PodSecurityContext{RunAsUser: utilpointer.Int64(0)},
 				Containers: []corev1.Container{
 					{Name: "a", SecurityContext: nil},
 				},
@@ -45,12 +45,12 @@ func TestRunAsUser(t *testing.T) {
 		{
 			name: "pod runAsUser=non-zero",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				SecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
+				SecurityContext: &corev1.PodSecurityContext{RunAsUser: utilpointer.Int64(1000)},
 				Containers: []corev1.Container{
 					{Name: "a", SecurityContext: nil},
 				},
 			}},
-			expectAllowed: true,
+			expectAllow: true,
 		},
 		{
 			name: "pod runAsUser=nil",
@@ -60,19 +60,19 @@ func TestRunAsUser(t *testing.T) {
 					{Name: "a", SecurityContext: nil},
 				},
 			}},
-			expectAllowed: true,
+			expectAllow: true,
 		},
 		{
 			name: "containers runAsUser=0",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				SecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To[int64](1000)},
+				SecurityContext: &corev1.PodSecurityContext{RunAsUser: utilpointer.Int64(1000)},
 				Containers: []corev1.Container{
 					{Name: "a", SecurityContext: nil},
 					{Name: "b", SecurityContext: &corev1.SecurityContext{}},
-					{Name: "c", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](0)}},
-					{Name: "d", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](0)}},
-					{Name: "e", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](1)}},
-					{Name: "f", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](1)}},
+					{Name: "c", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(0)}},
+					{Name: "d", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(0)}},
+					{Name: "e", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(1)}},
+					{Name: "f", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(1)}},
 				},
 			}},
 			expectReason: `runAsUser=0`,
@@ -82,28 +82,27 @@ func TestRunAsUser(t *testing.T) {
 			name: "containers runAsUser=non-zero",
 			pod: &corev1.Pod{Spec: corev1.PodSpec{
 				Containers: []corev1.Container{
-					{Name: "c", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](1)}},
-					{Name: "d", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](2)}},
-					{Name: "e", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](3)}},
-					{Name: "f", SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To[int64](4)}},
+					{Name: "c", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(1)}},
+					{Name: "d", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(2)}},
+					{Name: "e", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(3)}},
+					{Name: "f", SecurityContext: &corev1.SecurityContext{RunAsUser: utilpointer.Int64(4)}},
 				},
 			}},
-			expectAllowed: true,
-		},
-		{
-			name: "host users false allowed",
-			pod: &corev1.Pod{Spec: corev1.PodSpec{
-				HostUsers: ptr.To(false),
-			}},
-			expectAllowed: true,
+			expectAllow: true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			result := runAsUser1_35(&tc.pod.ObjectMeta, &tc.pod.Spec)
-			if result.Allowed != tc.expectAllowed {
-				t.Fatalf("expected Allowed to be %v was %v", tc.expectAllowed, result.Allowed)
+			result := runAsUser_1_23(&tc.pod.ObjectMeta, &tc.pod.Spec)
+			if tc.expectAllow {
+				if !result.Allowed {
+					t.Fatalf("expected to be allowed, disallowed: %s, %s", result.ForbiddenReason, result.ForbiddenDetail)
+				}
+				return
+			}
+			if result.Allowed {
+				t.Fatal("expected disallowed")
 			}
 			if e, a := tc.expectReason, result.ForbiddenReason; e != a {
 				t.Errorf("expected\n%s\ngot\n%s", e, a)

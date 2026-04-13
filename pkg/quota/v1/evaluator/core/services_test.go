@@ -22,11 +22,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apiserver/pkg/admission"
 	quota "k8s.io/apiserver/pkg/quota/v1"
 	"k8s.io/apiserver/pkg/quota/v1/generic"
 	api "k8s.io/kubernetes/pkg/apis/core"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestServiceEvaluatorMatchesResources(t *testing.T) {
@@ -173,7 +172,7 @@ func TestServiceEvaluatorUsage(t *testing.T) {
 							Port: 27444,
 						},
 					},
-					AllocateLoadBalancerNodePorts: ptr.To(false),
+					AllocateLoadBalancerNodePorts: utilpointer.BoolPtr(false),
 				},
 			},
 			usage: corev1.ResourceList{
@@ -219,7 +218,7 @@ func TestServiceEvaluatorUsage(t *testing.T) {
 							Port: 27444,
 						},
 					},
-					AllocateLoadBalancerNodePorts: ptr.To(true),
+					AllocateLoadBalancerNodePorts: utilpointer.BoolPtr(true),
 				},
 			},
 			usage: corev1.ResourceList{
@@ -243,7 +242,7 @@ func TestServiceEvaluatorUsage(t *testing.T) {
 							NodePort: 32002,
 						},
 					},
-					AllocateLoadBalancerNodePorts: ptr.To(false),
+					AllocateLoadBalancerNodePorts: utilpointer.BoolPtr(false),
 				},
 			},
 			usage: corev1.ResourceList{
@@ -329,54 +328,5 @@ func TestServiceConstraintsFunc(t *testing.T) {
 			err != nil && test.err != err.Error():
 			t.Errorf("%s unexpected error: %v", testName, err)
 		}
-	}
-}
-
-func TestServiceEvaluatorHandles(t *testing.T) {
-	evaluator := NewServiceEvaluator(nil)
-	testCases := []struct {
-		name  string
-		attrs admission.Attributes
-		want  bool
-	}{
-		{
-			name:  "create",
-			attrs: admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Group: "core", Version: "v1", Kind: "Pod"}, "", "", schema.GroupVersionResource{Group: "core", Version: "v1", Resource: "pods"}, "", admission.Create, nil, false, nil),
-			want:  true,
-		},
-		{
-			name:  "update",
-			attrs: admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Group: "core", Version: "v1", Kind: "Pod"}, "", "", schema.GroupVersionResource{Group: "core", Version: "v1", Resource: "pods"}, "", admission.Update, nil, false, nil),
-			want:  true,
-		},
-		{
-			name:  "delete",
-			attrs: admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Group: "core", Version: "v1", Kind: "Pod"}, "", "", schema.GroupVersionResource{Group: "core", Version: "v1", Resource: "pods"}, "", admission.Delete, nil, false, nil),
-			want:  false,
-		},
-		{
-			name:  "connect",
-			attrs: admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Group: "core", Version: "v1", Kind: "Pod"}, "", "", schema.GroupVersionResource{Group: "core", Version: "v1", Resource: "pods"}, "", admission.Connect, nil, false, nil),
-			want:  false,
-		},
-		{
-			name:  "create-subresource",
-			attrs: admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Group: "core", Version: "v1", Kind: "Pod"}, "", "", schema.GroupVersionResource{Group: "core", Version: "v1", Resource: "pods"}, "subresource", admission.Create, nil, false, nil),
-			want:  false,
-		},
-		{
-			name:  "update-subresource",
-			attrs: admission.NewAttributesRecord(nil, nil, schema.GroupVersionKind{Group: "core", Version: "v1", Kind: "Pod"}, "", "", schema.GroupVersionResource{Group: "core", Version: "v1", Resource: "pods"}, "subresource", admission.Update, nil, false, nil),
-			want:  false,
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			actual := evaluator.Handles(tc.attrs)
-
-			if tc.want != actual {
-				t.Errorf("%s expected:\n%v\n, actual:\n%v", tc.name, tc.want, actual)
-			}
-		})
 	}
 }

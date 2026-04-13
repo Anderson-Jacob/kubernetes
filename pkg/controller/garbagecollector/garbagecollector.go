@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +45,7 @@ import (
 	"k8s.io/controller-manager/pkg/informerfactory"
 	"k8s.io/klog/v2"
 	c "k8s.io/kubernetes/pkg/controller"
+	"k8s.io/kubernetes/pkg/controller/apis/config/scheme"
 	"k8s.io/kubernetes/pkg/controller/garbagecollector/metrics"
 )
 
@@ -65,15 +67,17 @@ type GarbageCollector struct {
 	restMapper     meta.ResettableRESTMapper
 	metadataClient metadata.Interface
 	// garbage collector attempts to delete the items in attemptToDelete queue when the time is ripe.
-	attemptToDelete workqueue.TypedRateLimitingInterface[*node]
+	attemptToDelete workqueue.RateLimitingInterface
 	// garbage collector attempts to orphan the dependents of the items in the attemptToOrphan queue, then deletes the items.
-	attemptToOrphan        workqueue.TypedRateLimitingInterface[*node]
+	attemptToOrphan        workqueue.RateLimitingInterface
 	dependencyGraphBuilder *GraphBuilder
 	// GC caches the owners that do not exist according to the API server.
 	absentOwnerCache *ReferenceCache
 
 	kubeClient       clientset.Interface
 	eventBroadcaster record.EventBroadcaster
+
+	workerLock sync.RWMutex
 }
 
 var _ controller.Interface = (*GarbageCollector)(nil)
@@ -81,7 +85,6 @@ var _ controller.Debuggable = (*GarbageCollector)(nil)
 
 // NewGarbageCollector creates a new GarbageCollector.
 func NewGarbageCollector(
-	ctx context.Context,
 	kubeClient clientset.Interface,
 	metadataClient metadata.Interface,
 	mapper meta.ResettableRESTMapper,
@@ -89,28 +92,36 @@ func NewGarbageCollector(
 	sharedInformers informerfactory.InformerFactory,
 	informersStarted <-chan struct{},
 ) (*GarbageCollector, error) {
-	graphBuilder := NewDependencyGraphBuilder(ctx, metadataClient, mapper, ignoredResources, sharedInformers, informersStarted)
-	return NewComposedGarbageCollector(ctx, kubeClient, metadataClient, mapper, graphBuilder)
-}
 
-func NewComposedGarbageCollector(
-	ctx context.Context,
-	kubeClient clientset.Interface,
-	metadataClient metadata.Interface,
-	mapper meta.ResettableRESTMapper,
-	graphBuilder *GraphBuilder,
-) (*GarbageCollector, error) {
-	attemptToDelete, attemptToOrphan, absentOwnerCache := graphBuilder.GetGraphResources()
+	eventBroadcaster := record.NewBroadcaster()
+	eventRecorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "garbage-collector-controller"})
 
+	attemptToDelete := workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "garbage_collector_attempt_to_delete")
+	attemptToOrphan := workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "garbage_collector_attempt_to_orphan")
+	absentOwnerCache := NewReferenceCache(500)
 	gc := &GarbageCollector{
-		metadataClient:         metadataClient,
-		restMapper:             mapper,
-		attemptToDelete:        attemptToDelete,
-		attemptToOrphan:        attemptToOrphan,
-		absentOwnerCache:       absentOwnerCache,
-		kubeClient:             kubeClient,
-		eventBroadcaster:       graphBuilder.eventBroadcaster,
-		dependencyGraphBuilder: graphBuilder,
+		metadataClient:   metadataClient,
+		restMapper:       mapper,
+		attemptToDelete:  attemptToDelete,
+		attemptToOrphan:  attemptToOrphan,
+		absentOwnerCache: absentOwnerCache,
+		kubeClient:       kubeClient,
+		eventBroadcaster: eventBroadcaster,
+	}
+	gc.dependencyGraphBuilder = &GraphBuilder{
+		eventRecorder:    eventRecorder,
+		metadataClient:   metadataClient,
+		informersStarted: informersStarted,
+		restMapper:       mapper,
+		graphChanges:     workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "garbage_collector_graph_changes"),
+		uidToNode: &concurrentUIDToNode{
+			uidToNode: make(map[types.UID]*node),
+		},
+		attemptToDelete:  attemptToDelete,
+		attemptToOrphan:  attemptToOrphan,
+		absentOwnerCache: absentOwnerCache,
+		sharedInformers:  sharedInformers,
+		ignoredResources: ignoredResources,
 	}
 
 	metrics.Register()
@@ -120,147 +131,137 @@ func NewComposedGarbageCollector(
 
 // resyncMonitors starts or stops resource monitors as needed to ensure that all
 // (and only) those resources present in the map are monitored.
-func (gc *GarbageCollector) resyncMonitors(logger klog.Logger, deletableResources map[schema.GroupVersionResource]struct{}) error {
-	if err := gc.dependencyGraphBuilder.syncMonitors(logger, deletableResources); err != nil {
+func (gc *GarbageCollector) resyncMonitors(deletableResources map[schema.GroupVersionResource]struct{}) error {
+	if err := gc.dependencyGraphBuilder.syncMonitors(deletableResources); err != nil {
 		return err
 	}
-	gc.dependencyGraphBuilder.startMonitors(logger)
+	gc.dependencyGraphBuilder.startMonitors()
 	return nil
 }
 
 // Run starts garbage collector workers.
-func (gc *GarbageCollector) Run(ctx context.Context, workers int, initialSyncTimeout time.Duration) {
+func (gc *GarbageCollector) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
+	defer gc.attemptToDelete.ShutDown()
+	defer gc.attemptToOrphan.ShutDown()
+	defer gc.dependencyGraphBuilder.graphChanges.ShutDown()
 
 	// Start events processing pipeline.
-	gc.eventBroadcaster.StartStructuredLogging(3)
+	gc.eventBroadcaster.StartStructuredLogging(0)
 	gc.eventBroadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: gc.kubeClient.CoreV1().Events("")})
 	defer gc.eventBroadcaster.Shutdown()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting controller", "controller", "garbagecollector")
+	klog.Infof("Starting garbage collector controller")
+	defer klog.Infof("Shutting down garbage collector controller")
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down controller", "controller", "garbagecollector")
-		gc.dependencyGraphBuilder.graphChanges.ShutDown()
-		gc.attemptToOrphan.ShutDown()
-		gc.attemptToDelete.ShutDown()
-		wg.Wait()
-	}()
+	go gc.dependencyGraphBuilder.Run(ctx.Done())
 
-	// Start dependency graph builder.
-	wg.Go(func() {
-		gc.dependencyGraphBuilder.Run(ctx)
-	})
-
-	// Create a new context that is cancelled after the initialSyncTimeout.
-	syncCtx, cancel := context.WithTimeout(ctx, initialSyncTimeout)
-	defer cancel()
-
-	if !cache.WaitForNamedCacheSyncWithContext(syncCtx, func() bool {
-		return gc.dependencyGraphBuilder.IsSynced(logger)
-	}) {
-		logger.Info("Garbage collector: not all resource monitors could be synced, proceeding anyways")
-	} else {
-		logger.Info("Garbage collector: all resource monitors have synced")
+	if !cache.WaitForNamedCacheSync("garbage collector", ctx.Done(), gc.dependencyGraphBuilder.IsSynced) {
+		return
 	}
 
-	logger.Info("Proceeding to collect garbage")
+	klog.Infof("Garbage collector: all resource monitors have synced. Proceeding to collect garbage")
 
 	// gc workers
 	for i := 0; i < workers; i++ {
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, gc.runAttemptToDeleteWorker, 1*time.Second)
-		})
-		wg.Go(func() {
-			wait.Until(func() { gc.runAttemptToOrphanWorker(logger) }, 1*time.Second, ctx.Done())
-		})
+		go wait.UntilWithContext(ctx, gc.runAttemptToDeleteWorker, 1*time.Second)
+		go wait.Until(gc.runAttemptToOrphanWorker, 1*time.Second, ctx.Done())
 	}
+
 	<-ctx.Done()
 }
 
 // Sync periodically resyncs the garbage collector when new resources are
-// observed from discovery. When new resources are detected, it will reset
-// gc.restMapper, and resync the monitors.
+// observed from discovery. When new resources are detected, Sync will stop all
+// GC workers, reset gc.restMapper, and resync the monitors.
 //
 // Note that discoveryClient should NOT be shared with gc.restMapper, otherwise
 // the mapper's underlying discovery client will be unnecessarily reset during
 // the course of detecting new resources.
-func (gc *GarbageCollector) Sync(ctx context.Context, discoveryClient discovery.ServerResourcesInterface, period time.Duration) {
+func (gc *GarbageCollector) Sync(discoveryClient discovery.ServerResourcesInterface, period time.Duration, stopCh <-chan struct{}) {
 	oldResources := make(map[schema.GroupVersionResource]struct{})
-	wait.UntilWithContext(ctx, func(ctx context.Context) {
-		logger := klog.FromContext(ctx)
-
+	wait.Until(func() {
 		// Get the current resource list from discovery.
-		newResources, err := GetDeletableResources(logger, discoveryClient)
+		newResources := GetDeletableResources(discoveryClient)
 
+		// This can occur if there is an internal error in GetDeletableResources.
 		if len(newResources) == 0 {
-			logger.V(2).Info("no resources reported by discovery, skipping garbage collector sync")
+			klog.V(2).Infof("no resources reported by discovery, skipping garbage collector sync")
 			metrics.GarbageCollectorResourcesSyncError.Inc()
 			return
-		}
-		if groupLookupFailures, isLookupFailure := discovery.GroupDiscoveryFailedErrorGroups(err); isLookupFailure {
-			// In partial discovery cases, preserve existing synced informers for resources in the failed groups, so resyncMonitors will only add informers for newly seen resources
-			for k, v := range oldResources {
-				if _, failed := groupLookupFailures[k.GroupVersion()]; failed && gc.dependencyGraphBuilder.IsResourceSynced(k) {
-					newResources[k] = v
-				}
-			}
 		}
 
 		// Decide whether discovery has reported a change.
 		if reflect.DeepEqual(oldResources, newResources) {
-			logger.V(5).Info("no resource updates from discovery, skipping garbage collector sync")
+			klog.V(5).Infof("no resource updates from discovery, skipping garbage collector sync")
 			return
 		}
 
-		logger.V(2).Info(
-			"syncing garbage collector with updated resources from discovery",
-			"diff", printDiff(oldResources, newResources),
-		)
+		// Ensure workers are paused to avoid processing events before informers
+		// have resynced.
+		gc.workerLock.Lock()
+		defer gc.workerLock.Unlock()
 
-		// Resetting the REST mapper will also invalidate the underlying discovery
-		// client. This is a leaky abstraction and assumes behavior about the REST
-		// mapper, but we'll deal with it for now.
-		gc.restMapper.Reset()
-		logger.V(4).Info("reset restmapper")
+		// Once we get here, we should not unpause workers until we've successfully synced
+		attempt := 0
+		wait.PollImmediateUntil(100*time.Millisecond, func() (bool, error) {
+			attempt++
 
-		// Perform the monitor resync and wait for controllers to report cache sync.
-		//
-		// NOTE: It's possible that newResources will diverge from the resources
-		// discovered by restMapper during the call to Reset, since they are
-		// distinct discovery clients invalidated at different times. For example,
-		// newResources may contain resources not returned in the restMapper's
-		// discovery call if the resources appeared in-between the calls. In that
-		// case, the restMapper will fail to map some of newResources until the next
-		// attempt.
-		if err := gc.resyncMonitors(logger, newResources); err != nil {
-			utilruntime.HandleError(fmt.Errorf("failed to sync resource monitors: %w", err))
-			metrics.GarbageCollectorResourcesSyncError.Inc()
-			return
-		}
-		logger.V(4).Info("resynced monitors")
+			// On a reattempt, check if available resources have changed
+			if attempt > 1 {
+				newResources = GetDeletableResources(discoveryClient)
+				if len(newResources) == 0 {
+					klog.V(2).Infof("no resources reported by discovery (attempt %d)", attempt)
+					metrics.GarbageCollectorResourcesSyncError.Inc()
+					return false, nil
+				}
+			}
 
-		syncCtx, cancel := context.WithTimeout(ctx, period)
-		defer cancel()
+			klog.V(2).Infof("syncing garbage collector with updated resources from discovery (attempt %d): %s", attempt, printDiff(oldResources, newResources))
 
-		// gc worker no longer waits for cache to be synced, but we will keep the periodical check to provide logs & metrics
-		cacheSynced := cache.WaitForNamedCacheSyncWithContext(syncCtx, func() bool {
-			return gc.dependencyGraphBuilder.IsSynced(logger)
-		})
-		if cacheSynced {
-			logger.V(2).Info("synced garbage collector")
-		} else {
-			utilruntime.HandleError(fmt.Errorf("timed out waiting for dependency graph builder sync during GC sync"))
-			metrics.GarbageCollectorResourcesSyncError.Inc()
-		}
+			// Resetting the REST mapper will also invalidate the underlying discovery
+			// client. This is a leaky abstraction and assumes behavior about the REST
+			// mapper, but we'll deal with it for now.
+			gc.restMapper.Reset()
+			klog.V(4).Infof("reset restmapper")
 
-		// Finally, keep track of our new resource monitor state.
-		// Monitors where the cache sync times out are still tracked here as
-		// subsequent runs should stop them if their resources were removed.
+			// Perform the monitor resync and wait for controllers to report cache sync.
+			//
+			// NOTE: It's possible that newResources will diverge from the resources
+			// discovered by restMapper during the call to Reset, since they are
+			// distinct discovery clients invalidated at different times. For example,
+			// newResources may contain resources not returned in the restMapper's
+			// discovery call if the resources appeared in-between the calls. In that
+			// case, the restMapper will fail to map some of newResources until the next
+			// attempt.
+			if err := gc.resyncMonitors(newResources); err != nil {
+				utilruntime.HandleError(fmt.Errorf("failed to sync resource monitors (attempt %d): %v", attempt, err))
+				metrics.GarbageCollectorResourcesSyncError.Inc()
+				return false, nil
+			}
+			klog.V(4).Infof("resynced monitors")
+
+			// wait for caches to fill for a while (our sync period) before attempting to rediscover resources and retry syncing.
+			// this protects us from deadlocks where available resources changed and one of our informer caches will never fill.
+			// informers keep attempting to sync in the background, so retrying doesn't interrupt them.
+			// the call to resyncMonitors on the reattempt will no-op for resources that still exist.
+			// note that workers stay paused until we successfully resync.
+			if !cache.WaitForNamedCacheSync("garbage collector", waitForStopOrTimeout(stopCh, period), gc.dependencyGraphBuilder.IsSynced) {
+				utilruntime.HandleError(fmt.Errorf("timed out waiting for dependency graph builder sync during GC sync (attempt %d)", attempt))
+				metrics.GarbageCollectorResourcesSyncError.Inc()
+				return false, nil
+			}
+
+			// success, break out of the loop
+			return true, nil
+		}, stopCh)
+
+		// Finally, keep track of our new state. Do this after all preceding steps
+		// have succeeded to ensure we'll retry on subsequent syncs if an error
+		// occurred.
 		oldResources = newResources
-	}, period)
+		klog.V(2).Infof("synced garbage collector")
+	}, period, stopCh)
 }
 
 // printDiff returns a human-readable summary of what resources were added and removed
@@ -280,9 +281,22 @@ func printDiff(oldResources, newResources map[schema.GroupVersionResource]struct
 	return fmt.Sprintf("added: %v, removed: %v", added.List(), removed.List())
 }
 
+// waitForStopOrTimeout returns a stop channel that closes when the provided stop channel closes or when the specified timeout is reached
+func waitForStopOrTimeout(stopCh <-chan struct{}, timeout time.Duration) <-chan struct{} {
+	stopChWithTimeout := make(chan struct{})
+	go func() {
+		select {
+		case <-stopCh:
+		case <-time.After(timeout):
+		}
+		close(stopChWithTimeout)
+	}()
+	return stopChWithTimeout
+}
+
 // IsSynced returns true if dependencyGraphBuilder is synced.
-func (gc *GarbageCollector) IsSynced(logger klog.Logger) bool {
-	return gc.dependencyGraphBuilder.IsSynced(logger)
+func (gc *GarbageCollector) IsSynced() bool {
+	return gc.dependencyGraphBuilder.IsSynced()
 }
 
 func (gc *GarbageCollector) runAttemptToDeleteWorker(ctx context.Context) {
@@ -296,6 +310,8 @@ var namespacedOwnerOfClusterScopedObjectErr = goerrors.New("cluster-scoped objec
 
 func (gc *GarbageCollector) processAttemptToDeleteWorker(ctx context.Context) bool {
 	item, quit := gc.attemptToDelete.Get()
+	gc.workerLock.RLock()
+	defer gc.workerLock.RUnlock()
 	if quit {
 		return false
 	}
@@ -326,20 +342,18 @@ func (gc *GarbageCollector) attemptToDeleteWorker(ctx context.Context, item inte
 		return forgetItem
 	}
 
-	logger := klog.FromContext(ctx)
-
 	if !n.isObserved() {
 		nodeFromGraph, existsInGraph := gc.dependencyGraphBuilder.uidToNode.Read(n.identity.UID)
 		if !existsInGraph {
 			// this can happen if attemptToDelete loops on a requeued virtual node because attemptToDeleteItem returned an error,
 			// and in the meantime a deletion of the real object associated with that uid was observed
-			logger.V(5).Info("item no longer in the graph, skipping attemptToDeleteItem", "item", n.identity)
+			klog.V(5).Infof("item %s no longer in the graph, skipping attemptToDeleteItem", n)
 			return forgetItem
 		}
 		if nodeFromGraph.isObserved() {
 			// this can happen if attemptToDelete loops on a requeued virtual node because attemptToDeleteItem returned an error,
 			// and in the meantime the real object associated with that uid was observed
-			logger.V(5).Info("item no longer virtual in the graph, skipping attemptToDeleteItem on virtual node", "item", n.identity)
+			klog.V(5).Infof("item %s no longer virtual in the graph, skipping attemptToDeleteItem on virtual node", n)
 			return forgetItem
 		}
 	}
@@ -359,8 +373,8 @@ func (gc *GarbageCollector) attemptToDeleteWorker(ctx context.Context, item inte
 			// 2. The reference is to an invalid group/version. We don't currently
 			//    have a way to distinguish this from a valid type we will recognize
 			//    after the next discovery sync.
-			// For now, log the error and retry.
-			logger.V(5).Info("error syncing item", "item", n.identity, "err", err)
+			// For now, record the error and retry.
+			klog.V(5).Infof("error syncing item %s: %v", n, err)
 		} else {
 			utilruntime.HandleError(fmt.Errorf("error syncing item %s: %v", n, err))
 		}
@@ -370,7 +384,7 @@ func (gc *GarbageCollector) attemptToDeleteWorker(ctx context.Context, item inte
 		// requeue if item hasn't been observed via an informer event yet.
 		// otherwise a virtual node for an item added AND removed during watch reestablishment can get stuck in the graph and never removed.
 		// see https://issue.k8s.io/56121
-		logger.V(5).Info("item hasn't been observed via informer yet", "item", n.identity)
+		klog.V(5).Infof("item %s hasn't been observed via informer yet", n.identity)
 		return requeueItem
 	}
 
@@ -383,24 +397,16 @@ func (gc *GarbageCollector) attemptToDeleteWorker(ctx context.Context, item inte
 func (gc *GarbageCollector) isDangling(ctx context.Context, reference metav1.OwnerReference, item *node) (
 	dangling bool, owner *metav1.PartialObjectMetadata, err error) {
 
-	logger := klog.FromContext(ctx)
 	// check for recorded absent cluster-scoped parent
 	absentOwnerCacheKey := objectReference{OwnerReference: ownerReferenceCoordinates(reference)}
 	if gc.absentOwnerCache.Has(absentOwnerCacheKey) {
-		logger.V(5).Info("according to the absentOwnerCache, item's owner does not exist",
-			"item", item.identity,
-			"owner", reference,
-		)
+		klog.V(5).Infof("according to the absentOwnerCache, object %s's owner %s/%s, %s does not exist", item.identity.UID, reference.APIVersion, reference.Kind, reference.Name)
 		return true, nil, nil
 	}
-
 	// check for recorded absent namespaced parent
 	absentOwnerCacheKey.Namespace = item.identity.Namespace
 	if gc.absentOwnerCache.Has(absentOwnerCacheKey) {
-		logger.V(5).Info("according to the absentOwnerCache, item's owner does not exist in namespace",
-			"item", item.identity,
-			"owner", reference,
-		)
+		klog.V(5).Infof("according to the absentOwnerCache, object %s's owner %s/%s, %s does not exist in namespace %s", item.identity.UID, reference.APIVersion, reference.Kind, reference.Name, item.identity.Namespace)
 		return true, nil, nil
 	}
 
@@ -421,10 +427,7 @@ func (gc *GarbageCollector) isDangling(ctx context.Context, reference metav1.Own
 	if len(item.identity.Namespace) == 0 && namespaced {
 		// item is a cluster-scoped object referring to a namespace-scoped owner, which is not valid.
 		// return a marker error, rather than retrying on the lookup failure forever.
-		logger.V(2).Info("item is cluster-scoped, but refers to a namespaced owner",
-			"item", item.identity,
-			"owner", reference,
-		)
+		klog.V(2).Infof("object %s is cluster-scoped, but refers to a namespaced owner of type %s/%s", item.identity, reference.APIVersion, reference.Kind)
 		return false, nil, namespacedOwnerOfClusterScopedObjectErr
 	}
 
@@ -435,20 +438,14 @@ func (gc *GarbageCollector) isDangling(ctx context.Context, reference metav1.Own
 	switch {
 	case errors.IsNotFound(err):
 		gc.absentOwnerCache.Add(absentOwnerCacheKey)
-		logger.V(5).Info("item's owner is not found",
-			"item", item.identity,
-			"owner", reference,
-		)
+		klog.V(5).Infof("object %s's owner %s/%s, %s is not found", item.identity.UID, reference.APIVersion, reference.Kind, reference.Name)
 		return true, nil, nil
 	case err != nil:
 		return false, nil, err
 	}
 
 	if owner.GetUID() != reference.UID {
-		logger.V(5).Info("item's owner is not found, UID mismatch",
-			"item", item.identity,
-			"owner", reference,
-		)
+		klog.V(5).Infof("object %s's owner %s/%s, %s is not found, UID mismatch", item.identity.UID, reference.APIVersion, reference.Kind, reference.Name)
 		gc.absentOwnerCache.Add(absentOwnerCacheKey)
 		return true, nil, nil
 	}
@@ -501,18 +498,12 @@ func ownerRefsToUIDs(refs []metav1.OwnerReference) []types.UID {
 // if the API get request returns a NotFound error, or the retrieved item's uid does not match,
 // a virtual delete event for the node is enqueued and enqueuedVirtualDeleteEventErr is returned.
 func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node) error {
-	logger := klog.FromContext(ctx)
-
-	logger.V(2).Info("Processing item",
-		"item", item.identity,
-		"virtual", !item.isObserved(),
-	)
+	klog.V(2).InfoS("Processing object", "object", klog.KRef(item.identity.Namespace, item.identity.Name),
+		"objectUID", item.identity.UID, "kind", item.identity.Kind, "virtual", !item.isObserved())
 
 	// "being deleted" is an one-way trip to the final deletion. We'll just wait for the final deletion, and then process the object's dependents.
 	if item.isBeingDeleted() && !item.isDeletingDependents() {
-		logger.V(5).Info("processing item returned at once, because its DeletionTimestamp is non-nil",
-			"item", item.identity,
-		)
+		klog.V(5).Infof("processing item %s returned at once, because its DeletionTimestamp is non-nil", item.identity)
 		return nil
 	}
 	// TODO: It's only necessary to talk to the API server if this is a
@@ -524,9 +515,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 		// the GraphBuilder can add "virtual" node for an owner that doesn't
 		// exist yet, so we need to enqueue a virtual Delete event to remove
 		// the virtual node from GraphBuilder.uidToNode.
-		logger.V(5).Info("item not found, generating a virtual delete event",
-			"item", item.identity,
-		)
+		klog.V(5).Infof("item %v not found, generating a virtual delete event", item.identity)
 		gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
 		return enqueuedVirtualDeleteEventErr
 	case err != nil:
@@ -534,9 +523,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 	}
 
 	if latest.GetUID() != item.identity.UID {
-		logger.V(5).Info("UID doesn't match, item not found, generating a virtual delete event",
-			"item", item.identity,
-		)
+		klog.V(5).Infof("UID doesn't match, item %v not found, generating a virtual delete event", item.identity)
 		gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
 		return enqueuedVirtualDeleteEventErr
 	}
@@ -544,15 +531,13 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 	// TODO: attemptToOrphanWorker() routine is similar. Consider merging
 	// attemptToOrphanWorker() into attemptToDeleteItem() as well.
 	if item.isDeletingDependents() {
-		return gc.processDeletingDependentsItem(logger, item)
+		return gc.processDeletingDependentsItem(item)
 	}
 
 	// compute if we should delete the item
 	ownerReferences := latest.GetOwnerReferences()
 	if len(ownerReferences) == 0 {
-		logger.V(2).Info("item doesn't have an owner, continue on next item",
-			"item", item.identity,
-		)
+		klog.V(2).Infof("object %s's doesn't have an owner, continue on next item", item.identity)
 		return nil
 	}
 
@@ -560,27 +545,15 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 	if err != nil {
 		return err
 	}
-	logger.V(5).Info("classify item's references",
-		"item", item.identity,
-		"solid", solid,
-		"dangling", dangling,
-		"waitingForDependentsDeletion", waitingForDependentsDeletion,
-	)
+	klog.V(5).Infof("classify references of %s.\nsolid: %#v\ndangling: %#v\nwaitingForDependentsDeletion: %#v\n", item.identity, solid, dangling, waitingForDependentsDeletion)
 
 	switch {
 	case len(solid) != 0:
-		logger.V(2).Info("item has at least one existing owner, will not garbage collect",
-			"item", item.identity,
-			"owner", solid,
-		)
+		klog.V(2).Infof("object %#v has at least one existing owner: %#v, will not garbage collect", item.identity, solid)
 		if len(dangling) == 0 && len(waitingForDependentsDeletion) == 0 {
 			return nil
 		}
-		logger.V(2).Info("remove dangling references and waiting references for item",
-			"item", item.identity,
-			"dangling", dangling,
-			"waitingForDependentsDeletion", waitingForDependentsDeletion,
-		)
+		klog.V(2).Infof("remove dangling references %#v and waiting references %#v for object %s", dangling, waitingForDependentsDeletion, item.identity)
 		// waitingForDependentsDeletion needs to be deleted from the
 		// ownerReferences, otherwise the referenced objects will be stuck with
 		// the FinalizerDeletingDependents and never get deleted.
@@ -602,10 +575,7 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 				// problem.
 				// there are multiple workers run attemptToDeleteItem in
 				// parallel, the circle detection can fail in a race condition.
-				logger.V(2).Info("processing item, some of its owners and its dependent have FinalizerDeletingDependents, to prevent potential cycle, its ownerReferences are going to be modified to be non-blocking, then the item is going to be deleted with Foreground",
-					"item", item.identity,
-					"dependent", dep.identity,
-				)
+				klog.V(2).Infof("processing object %s, some of its owners and its dependent [%s] have FinalizerDeletingDependents, to prevent potential cycle, its ownerReferences are going to be modified to be non-blocking, then the object is going to be deleted with Foreground", item.identity, dep.identity)
 				patch, err := item.unblockOwnerReferencesStrategicMergePatch()
 				if err != nil {
 					return err
@@ -616,21 +586,14 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 				break
 			}
 		}
-		logger.V(2).Info("at least one owner of item has FinalizerDeletingDependents, and the item itself has dependents, so it is going to be deleted in Foreground",
-			"item", item.identity,
-		)
+		klog.V(2).Infof("at least one owner of object %s has FinalizerDeletingDependents, and the object itself has dependents, so it is going to be deleted in Foreground", item.identity)
 		// the deletion event will be observed by the graphBuilder, so the item
 		// will be processed again in processDeletingDependentsItem. If it
 		// doesn't have dependents, the function will remove the
 		// FinalizerDeletingDependents from the item, resulting in the final
 		// deletion of the item.
 		policy := metav1.DeletePropagationForeground
-		err := gc.deleteObject(item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
-		if errors.IsNotFound(err) {
-			gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
-			return enqueuedVirtualDeleteEventErr
-		}
-		return err
+		return gc.deleteObject(item.identity, &policy)
 	default:
 		// item doesn't have any solid owner, so it needs to be garbage
 		// collected. Also, none of item's owners is waiting for the deletion of
@@ -647,32 +610,22 @@ func (gc *GarbageCollector) attemptToDeleteItem(ctx context.Context, item *node)
 			// otherwise, default to background.
 			policy = metav1.DeletePropagationBackground
 		}
-		logger.V(2).Info("Deleting item",
-			"item", item.identity,
-			"propagationPolicy", policy,
-		)
-		err := gc.deleteObject(item.identity, latest.ResourceVersion, latest.OwnerReferences, &policy)
-		if errors.IsNotFound(err) {
-			gc.dependencyGraphBuilder.enqueueVirtualDeleteEvent(item.identity)
-			return enqueuedVirtualDeleteEventErr
-		}
-		return err
+		klog.V(2).InfoS("Deleting object", "object", klog.KRef(item.identity.Namespace, item.identity.Name),
+			"objectUID", item.identity.UID, "kind", item.identity.Kind, "propagationPolicy", policy)
+		return gc.deleteObject(item.identity, &policy)
 	}
 }
 
 // process item that's waiting for its dependents to be deleted
-func (gc *GarbageCollector) processDeletingDependentsItem(logger klog.Logger, item *node) error {
+func (gc *GarbageCollector) processDeletingDependentsItem(item *node) error {
 	blockingDependents := item.blockingDependents()
 	if len(blockingDependents) == 0 {
-		logger.V(2).Info("remove DeleteDependents finalizer for item", "item", item.identity)
-		return gc.removeFinalizer(logger, item, metav1.FinalizerDeleteDependents)
+		klog.V(2).Infof("remove DeleteDependents finalizer for item %s", item.identity)
+		return gc.removeFinalizer(item, metav1.FinalizerDeleteDependents)
 	}
 	for _, dep := range blockingDependents {
 		if !dep.isDeletingDependents() {
-			logger.V(2).Info("adding dependent to attemptToDelete, because its owner is deletingDependents",
-				"item", item.identity,
-				"dependent", dep.identity,
-			)
+			klog.V(2).Infof("adding %s to attemptToDelete, because its owner %s is deletingDependents", dep.identity, item.identity)
 			gc.attemptToDelete.Add(dep)
 		}
 	}
@@ -680,7 +633,7 @@ func (gc *GarbageCollector) processDeletingDependentsItem(logger klog.Logger, it
 }
 
 // dependents are copies of pointers to the owner's dependents, they don't need to be locked.
-func (gc *GarbageCollector) orphanDependents(logger klog.Logger, owner objectReference, dependents []*node) error {
+func (gc *GarbageCollector) orphanDependents(owner objectReference, dependents []*node) error {
 	errCh := make(chan error, len(dependents))
 	wg := sync.WaitGroup{}
 	wg.Add(len(dependents))
@@ -714,12 +667,12 @@ func (gc *GarbageCollector) orphanDependents(logger klog.Logger, owner objectRef
 	if len(errorsSlice) != 0 {
 		return fmt.Errorf("failed to orphan dependents of owner %s, got errors: %s", owner, utilerrors.NewAggregate(errorsSlice).Error())
 	}
-	logger.V(5).Info("successfully updated all dependents", "owner", owner)
+	klog.V(5).Infof("successfully updated all dependents of owner %s", owner)
 	return nil
 }
 
-func (gc *GarbageCollector) runAttemptToOrphanWorker(logger klog.Logger) {
-	for gc.processAttemptToOrphanWorker(logger) {
+func (gc *GarbageCollector) runAttemptToOrphanWorker() {
+	for gc.processAttemptToOrphanWorker() {
 	}
 }
 
@@ -728,14 +681,16 @@ func (gc *GarbageCollector) runAttemptToOrphanWorker(logger klog.Logger) {
 // OwnerReferences of its dependents, and finally updates the owner to remove
 // the "Orphan" finalizer. The node is added back into the attemptToOrphan if any of
 // these steps fail.
-func (gc *GarbageCollector) processAttemptToOrphanWorker(logger klog.Logger) bool {
+func (gc *GarbageCollector) processAttemptToOrphanWorker() bool {
 	item, quit := gc.attemptToOrphan.Get()
+	gc.workerLock.RLock()
+	defer gc.workerLock.RUnlock()
 	if quit {
 		return false
 	}
 	defer gc.attemptToOrphan.Done(item)
 
-	action := gc.attemptToOrphanWorker(logger, item)
+	action := gc.attemptToOrphanWorker(item)
 	switch action {
 	case forgetItem:
 		gc.attemptToOrphan.Forget(item)
@@ -746,7 +701,7 @@ func (gc *GarbageCollector) processAttemptToOrphanWorker(logger klog.Logger) boo
 	return true
 }
 
-func (gc *GarbageCollector) attemptToOrphanWorker(logger klog.Logger, item interface{}) workQueueItemAction {
+func (gc *GarbageCollector) attemptToOrphanWorker(item interface{}) workQueueItemAction {
 	owner, ok := item.(*node)
 	if !ok {
 		utilruntime.HandleError(fmt.Errorf("expect *node, got %#v", item))
@@ -760,13 +715,13 @@ func (gc *GarbageCollector) attemptToOrphanWorker(logger klog.Logger, item inter
 	}
 	owner.dependentsLock.RUnlock()
 
-	err := gc.orphanDependents(logger, owner.identity, dependents)
+	err := gc.orphanDependents(owner.identity, dependents)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("orphanDependents for %s failed with %v", owner.identity, err))
 		return requeueItem
 	}
 	// update the owner, remove "orphaningFinalizer" from its finalizers list
-	err = gc.removeFinalizer(logger, owner, metav1.FinalizerOrphanDependents)
+	err = gc.removeFinalizer(owner, metav1.FinalizerOrphanDependents)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("removeOrphanFinalizer for %s failed with %v", owner.identity, err))
 		return requeueItem
@@ -787,25 +742,20 @@ func (gc *GarbageCollector) GraphHasUID(u types.UID) bool {
 // garbage collector should recognize and work with. More specifically, all
 // preferred resources which support the 'delete', 'list', and 'watch' verbs.
 //
-// If an error was encountered fetching resources from the server,
-// it is included as well, along with any resources that were successfully resolved.
-//
 // All discovery errors are considered temporary. Upon encountering any error,
 // GetDeletableResources will log and return any discovered resources it was
 // able to process (which may be none).
-func GetDeletableResources(logger klog.Logger, discoveryClient discovery.ServerResourcesInterface) (map[schema.GroupVersionResource]struct{}, error) {
-	preferredResources, lookupErr := discoveryClient.ServerPreferredResources()
-	if lookupErr != nil {
-		if groupLookupFailures, isLookupFailure := discovery.GroupDiscoveryFailedErrorGroups(lookupErr); isLookupFailure {
-			// Serialize groupLookupFailures here as map[schema.GroupVersion]error is not json encodable, otherwise the
-			// logger would throw internal error.
-			logger.Info("failed to discover some groups", "groups", fmt.Sprintf("%q", groupLookupFailures))
+func GetDeletableResources(discoveryClient discovery.ServerResourcesInterface) map[schema.GroupVersionResource]struct{} {
+	preferredResources, err := discoveryClient.ServerPreferredResources()
+	if err != nil {
+		if discovery.IsGroupDiscoveryFailedError(err) {
+			klog.Warningf("failed to discover some groups: %v", err.(*discovery.ErrGroupDiscoveryFailed).Groups)
 		} else {
-			logger.Info("failed to discover preferred resources", "error", lookupErr)
+			klog.Warningf("failed to discover preferred resources: %v", err)
 		}
 	}
 	if preferredResources == nil {
-		return map[schema.GroupVersionResource]struct{}{}, lookupErr
+		return map[schema.GroupVersionResource]struct{}{}
 	}
 
 	// This is extracted from discovery.GroupVersionResources to allow tolerating
@@ -815,7 +765,7 @@ func GetDeletableResources(logger klog.Logger, discoveryClient discovery.ServerR
 	for _, rl := range deletableResources {
 		gv, err := schema.ParseGroupVersion(rl.GroupVersion)
 		if err != nil {
-			logger.Info("ignoring invalid discovered resource", "groupversion", rl.GroupVersion, "error", err)
+			klog.Warningf("ignoring invalid discovered resource %q: %v", rl.GroupVersion, err)
 			continue
 		}
 		for i := range rl.APIResources {
@@ -823,14 +773,9 @@ func GetDeletableResources(logger klog.Logger, discoveryClient discovery.ServerR
 		}
 	}
 
-	return deletableGroupVersionResources, lookupErr
+	return deletableGroupVersionResources
 }
 
 func (gc *GarbageCollector) Name() string {
 	return "garbagecollector"
-}
-
-// GetDependencyGraphBuilder return graph builder which is particularly helpful for testing where controllerContext is not available
-func (gc *GarbageCollector) GetDependencyGraphBuilder() *GraphBuilder {
-	return gc.dependencyGraphBuilder
 }

@@ -1,4 +1,5 @@
 //go:build !windows
+// +build !windows
 
 /*
 Copyright 2017 The Kubernetes Authors.
@@ -23,7 +24,7 @@ import (
 	"os/exec"
 	"strings"
 
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	"github.com/pkg/errors"
 )
 
 // OpenRCInitSystem defines openrc
@@ -124,7 +125,7 @@ func (sysd SystemdInitSystem) ServiceExists(service string) bool {
 	args := []string{"status", service}
 	outBytes, _ := exec.Command("systemctl", args...).Output()
 	output := string(outBytes)
-	return !strings.Contains(output, "Loaded: not-found") && !strings.Contains(output, "could not be found")
+	return !strings.Contains(output, "Loaded: not-found")
 }
 
 // ServiceIsEnabled ensures the service is enabled to start on each boot.
@@ -159,13 +160,6 @@ func GetInitSystem() (InitSystem, error) {
 	}
 	_, err = exec.LookPath("openrc")
 	if err == nil {
-		binaries := []string{"rc-service", "rc-update"}
-		for _, binary := range binaries {
-			_, err = exec.LookPath(binary)
-			if err != nil {
-				return nil, errors.Wrapf(err, "openrc detected, but missing required binary: %s", binary)
-			}
-		}
 		return &OpenRCInitSystem{}, nil
 	}
 

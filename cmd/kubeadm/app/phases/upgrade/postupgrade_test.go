@@ -17,29 +17,22 @@ limitations under the License.
 package upgrade
 
 import (
-	"io"
+	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/diff"
-	errorsutil "k8s.io/apimachinery/pkg/util/errors"
-	"k8s.io/client-go/kubernetes/fake"
+	"github.com/pkg/errors"
 
-	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
-	"k8s.io/kubernetes/cmd/kubeadm/app/componentconfigs"
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
-	kubeletphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/kubelet"
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	testutil "k8s.io/kubernetes/cmd/kubeadm/test"
 )
 
 func TestMoveFiles(t *testing.T) {
-	tmpdir := t.TempDir()
+	tmpdir := testutil.SetupTempDir(t)
+	defer os.RemoveAll(tmpdir)
+	os.Chmod(tmpdir, 0766)
 
 	certPath := filepath.Join(tmpdir, constants.APIServerCertName)
 	certFile, err := os.OpenFile(certPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0666)
@@ -71,7 +64,9 @@ func TestMoveFiles(t *testing.T) {
 }
 
 func TestRollbackFiles(t *testing.T) {
-	tmpdir := t.TempDir()
+	tmpdir := testutil.SetupTempDir(t)
+	defer os.RemoveAll(tmpdir)
+	os.Chmod(tmpdir, 0766)
 
 	subDir := filepath.Join(tmpdir, "expired")
 	if err := os.Mkdir(subDir, 0766); err != nil {
@@ -108,342 +103,49 @@ func TestRollbackFiles(t *testing.T) {
 	}
 }
 
-func TestWriteKubeletConfigFiles(t *testing.T) {
-	tempDir := t.TempDir()
-	testCases := []struct {
-		name          string
-		patchesDir    string
-		expectedError bool
-		cfg           *kubeadmapi.InitConfiguration
+func TestCleanupKubeletDynamicEnvFileContainerRuntime(t *testing.T) {
+	tcases := []struct {
+		name     string
+		input    string
+		expected string
 	}{
 		{
-			name: "write kubelet config file successfully",
-			cfg: &kubeadmapi.InitConfiguration{
-				ClusterConfiguration: kubeadmapi.ClusterConfiguration{
-					ComponentConfigs: kubeadmapi.ComponentConfigMap{
-						componentconfigs.KubeletGroup: &componentConfig{},
-					},
-				},
-			},
+			name:     "common flag",
+			input:    fmt.Sprintf("%s=\"--container-runtime=remote --container-runtime-endpoint=unix:///var/run/containerd/containerd.sock --pod-infra-container-image=registry.k8s.io/pause:3.8\"", constants.KubeletEnvFileVariableName),
+			expected: fmt.Sprintf("%s=\"--container-runtime-endpoint=unix:///var/run/containerd/containerd.sock --pod-infra-container-image=registry.k8s.io/pause:3.8\"", constants.KubeletEnvFileVariableName),
 		},
 		{
-			name:          "aggregate errs: no kubelet config file and cannot read config file",
-			expectedError: true,
-			cfg:           &kubeadmapi.InitConfiguration{},
+			name:     "missing flag of interest",
+			input:    fmt.Sprintf("%s=\"--foo=abc --bar=def --container-runtime-endpoint=unix:///var/run/containerd/containerd.sock\"", constants.KubeletEnvFileVariableName),
+			expected: fmt.Sprintf("%s=\"--foo=abc --bar=def --container-runtime-endpoint=unix:///var/run/containerd/containerd.sock\"", constants.KubeletEnvFileVariableName),
 		},
 		{
-			name:          "only one err: patch dir does not exist",
-			patchesDir:    "Bogus",
-			expectedError: true,
-			cfg: &kubeadmapi.InitConfiguration{
-				ClusterConfiguration: kubeadmapi.ClusterConfiguration{
-					ComponentConfigs: kubeadmapi.ComponentConfigMap{
-						componentconfigs.KubeletGroup: &componentConfig{},
-					},
-				},
-			},
+			name:     "add missing URL scheme",
+			input:    fmt.Sprintf("%s=\"--foo=abc --container-runtime=remote --bar=def\"", constants.KubeletEnvFileVariableName),
+			expected: fmt.Sprintf("%s=\"--foo=abc --bar=def\"", constants.KubeletEnvFileVariableName),
+		},
+		{
+			name:     "add missing URL scheme if there is no '=' after the flag name",
+			input:    fmt.Sprintf("%s=\"--foo=abc --container-runtime remote --container-runtime-endpoint=unix:///var/run/containerd/containerd.sock --bar=def\"", constants.KubeletEnvFileVariableName),
+			expected: fmt.Sprintf("%s=\"--foo=abc --container-runtime-endpoint=unix:///var/run/containerd/containerd.sock --bar=def\"", constants.KubeletEnvFileVariableName),
+		},
+		{
+			name:     "empty flag of interest value following '='",
+			input:    fmt.Sprintf("%s=\"--foo=abc --container-runtime= --container-runtime-endpoint unix:///var/run/containerd/containerd.sock --bar=def\"", constants.KubeletEnvFileVariableName),
+			expected: fmt.Sprintf("%s=\"--foo=abc --container-runtime-endpoint unix:///var/run/containerd/containerd.sock --bar=def\"", constants.KubeletEnvFileVariableName),
+		},
+		{
+			name:     "empty flag of interest value without '='",
+			input:    fmt.Sprintf("%s=\"--foo=abc --container-runtime --bar=def\"", constants.KubeletEnvFileVariableName),
+			expected: fmt.Sprintf("%s=\"--foo=abc --bar=def\"", constants.KubeletEnvFileVariableName),
 		},
 	}
-	for _, tc := range testCases {
-		err := WriteKubeletConfigFiles(tc.cfg, tempDir, tempDir, tc.patchesDir, true, os.Stdout)
-		if (err != nil) != tc.expectedError {
-			t.Fatalf("expected error: %v, got: %v, error: %v", tc.expectedError, err != nil, err)
-		}
-	}
-}
-
-func TestRemoveKubeletArgsFromFile(t *testing.T) {
-	testCases := []struct {
-		name            string
-		kubeletFlags    []kubeadmapi.Arg
-		unwantedFlags   []string
-		wantErr         bool
-		wantFileContent string
-	}{
-		{
-			name: "remove an existing flag",
-			kubeletFlags: []kubeadmapi.Arg{
-				{Name: "node-ip", Value: "172.18.0.2"},
-				{Name: "node-labels", Value: ""},
-				{Name: "pod-infra-container-image", Value: "registry.k8s.io/pause:ver"},
-				{Name: "provider-id", Value: "kind://docker/kind/kind-control-plane"},
-			},
-			unwantedFlags: []string{
-				"pod-infra-container-image",
-			},
-			wantErr: false,
-			wantFileContent: `KUBELET_KUBEADM_ARGS="--node-ip=172.18.0.2 --node-labels= --provider-id=kind://docker/kind/kind-control-plane"
-`,
-		},
-		{
-			name: "remove multiple existing flags",
-			kubeletFlags: []kubeadmapi.Arg{
-				{Name: "node-ip", Value: "172.18.0.2"},
-				{Name: "node-labels", Value: ""},
-				{Name: "pod-infra-container-image", Value: "registry.k8s.io/pause:ver"},
-				{Name: "provider-id", Value: "kind://docker/kind/kind-control-plane"},
-			},
-			unwantedFlags: []string{
-				"pod-infra-container-image",
-				"node-labels",
-			},
-			wantErr: false,
-			wantFileContent: `KUBELET_KUBEADM_ARGS="--node-ip=172.18.0.2 --provider-id=kind://docker/kind/kind-control-plane"
-`,
-		},
-		{
-			name: "remove non-existing flags",
-			kubeletFlags: []kubeadmapi.Arg{
-				{Name: "node-ip", Value: "172.18.0.2"},
-				{Name: "node-labels", Value: ""},
-				{Name: "pod-infra-container-image", Value: "registry.k8s.io/pause:ver"},
-				{Name: "provider-id", Value: "kind://docker/kind/kind-control-plane"},
-			},
-			unwantedFlags: []string{
-				"foo",
-			},
-			wantErr: false,
-			wantFileContent: `KUBELET_KUBEADM_ARGS="--node-ip=172.18.0.2 --node-labels= --pod-infra-container-image=registry.k8s.io/pause:ver --provider-id=kind://docker/kind/kind-control-plane"
-`,
-		},
-		{
-			name: "remove multiple flags mixed with non-existing and existing flags",
-			kubeletFlags: []kubeadmapi.Arg{
-				{Name: "node-ip", Value: "172.18.0.2"},
-				{Name: "node-labels", Value: ""},
-				{Name: "pod-infra-container-image", Value: "registry.k8s.io/pause:ver"},
-				{Name: "provider-id", Value: "kind://docker/kind/kind-control-plane"},
-			},
-			unwantedFlags: []string{
-				"pod-infra-container-image",
-				"foo",
-			},
-			wantErr: false,
-			wantFileContent: `KUBELET_KUBEADM_ARGS="--node-ip=172.18.0.2 --node-labels= --provider-id=kind://docker/kind/kind-control-plane"
-`,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tempDir := t.TempDir()
-
-			err := kubeletphase.WriteKubeletArgsToFile(tc.kubeletFlags, nil, tempDir)
-			if err != nil {
-				t.Fatalf("Failed to write kubeadm-flags.env file: %v", err)
-			}
-
-			err = RemoveKubeletArgsFromFile(tempDir, tempDir, tc.unwantedFlags, false, io.Discard)
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("expected error: %v, got: %v, error: %v", tc.wantErr, err != nil, err)
-			}
-
-			kubeletEnvFilePath := filepath.Join(tempDir, constants.KubeletEnvFileName)
-			fileContent, err := os.ReadFile(kubeletEnvFilePath)
-			if err != nil {
-				t.Fatalf("Failed to read kubelet.env file: %v", err)
-			}
-			if gotOut := string(fileContent); gotOut != tc.wantFileContent {
-				t.Fatalf("Actual modified content of RemoveKubeletArgsFromFile() does not match expected.\nActual:  %v\nExpected: %v\n, Diff: %v", gotOut, tc.wantFileContent, diff.Diff(gotOut, tc.wantFileContent))
+	for _, tt := range tcases {
+		t.Run(tt.name, func(t *testing.T) {
+			output := cleanupKubeletDynamicEnvFileContainerRuntime(tt.input)
+			if output != tt.expected {
+				t.Errorf("expected output: %q, got: %q", tt.expected, output)
 			}
 		})
 	}
-}
-
-func TestUnupgradedControlPlaneInstances(t *testing.T) {
-	testCases := []struct {
-		name          string
-		pods          []corev1.Pod
-		currentNode   string
-		expectedNodes []string
-		expectError   bool
-	}{
-		{
-			name: "two nodes, one needs upgrade",
-			pods: []corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-1",
-						Namespace: metav1.NamespaceSystem,
-						Labels: map[string]string{
-							"component": constants.KubeAPIServer,
-						},
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node-1",
-						Containers: []corev1.Container{
-							{Name: constants.KubeAPIServer, Image: "registry.kl8s.io/kube-apiserver:v2"},
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-2",
-						Namespace: metav1.NamespaceSystem,
-						Labels: map[string]string{
-							"component": constants.KubeAPIServer,
-						},
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node-2",
-						Containers: []corev1.Container{
-							{Name: constants.KubeAPIServer, Image: "registry.kl8s.io/kube-apiserver:v1"},
-						},
-					},
-				},
-			},
-			currentNode:   "node-1",
-			expectedNodes: []string{"node-2"},
-			expectError:   false,
-		},
-		{
-			name: "one node which is already upgraded",
-			pods: []corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-1",
-						Namespace: metav1.NamespaceSystem,
-						Labels: map[string]string{
-							"component": constants.KubeAPIServer,
-						},
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node-1",
-						Containers: []corev1.Container{
-							{Name: constants.KubeAPIServer, Image: "registry.kl8s.io/kube-apiserver:v2"},
-						},
-					},
-				},
-			},
-			currentNode:   "node-1",
-			expectedNodes: nil,
-			expectError:   false,
-		},
-		{
-			name: "two nodes, both already upgraded",
-			pods: []corev1.Pod{
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-1",
-						Namespace: metav1.NamespaceSystem,
-						Labels: map[string]string{
-							"component": constants.KubeAPIServer,
-						},
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node-1",
-						Containers: []corev1.Container{
-							{Name: constants.KubeAPIServer, Image: "registry.kl8s.io/kube-apiserver:v2"},
-						},
-					},
-				},
-				{
-					ObjectMeta: metav1.ObjectMeta{
-						Name:      "kube-apiserver-2",
-						Namespace: metav1.NamespaceSystem,
-						Labels: map[string]string{
-							"component": constants.KubeAPIServer,
-						},
-					},
-					Spec: corev1.PodSpec{
-						NodeName: "node-2",
-						Containers: []corev1.Container{
-							{Name: constants.KubeAPIServer, Image: "registry.kl8s.io/kube-apiserver:v2"},
-						},
-					},
-				},
-			},
-			currentNode:   "node-1",
-			expectedNodes: nil,
-			expectError:   false,
-		},
-		{
-			name:          "no kube-apiserver pods",
-			pods:          []corev1.Pod{},
-			currentNode:   "node-1",
-			expectedNodes: nil,
-			expectError:   true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			var runtimeObjs []runtime.Object
-			for _, pod := range tc.pods {
-				runtimeObjs = append(runtimeObjs, &pod) // Use pointer
-			}
-			client := fake.NewSimpleClientset(runtimeObjs...)
-
-			nodes, err := UnupgradedControlPlaneInstances(client, tc.currentNode)
-			if tc.expectError != (err != nil) {
-				t.Fatalf("expected error: %v, got: %v", tc.expectError, err)
-			}
-
-			if !reflect.DeepEqual(nodes, tc.expectedNodes) {
-				t.Fatalf("expected unupgraded control plane instances: %v, got: %v", tc.expectedNodes, nodes)
-			}
-		})
-	}
-}
-
-// Just some stub code, the code could be enriched when necessary.
-type componentConfig struct {
-	userSupplied bool
-}
-
-func (cc *componentConfig) DeepCopy() kubeadmapi.ComponentConfig {
-	result := &componentConfig{}
-	return result
-}
-
-func (cc *componentConfig) Marshal() ([]byte, error) {
-	return nil, nil
-}
-
-func (cc *componentConfig) Unmarshal(docmap kubeadmapi.DocumentMap) error {
-	return nil
-}
-
-func (cc *componentConfig) Get() interface{} {
-	return &cc
-}
-
-func (cc *componentConfig) Set(cfg interface{}) {
-}
-
-func (cc *componentConfig) Default(_ *kubeadmapi.ClusterConfiguration, _ *kubeadmapi.APIEndpoint, _ *kubeadmapi.NodeRegistrationOptions) {
-}
-
-func (cc *componentConfig) Mutate() error {
-	return nil
-}
-
-func (cc *componentConfig) IsUserSupplied() bool {
-	return false
-}
-func (cc *componentConfig) SetUserSupplied(userSupplied bool) {
-	cc.userSupplied = userSupplied
-}
-
-// moveFiles moves files from one directory to another.
-func moveFiles(files map[string]string) error {
-	filesToRecover := make(map[string]string, len(files))
-	for from, to := range files {
-		if err := os.Rename(from, to); err != nil {
-			return rollbackFiles(filesToRecover, err)
-		}
-		filesToRecover[to] = from
-	}
-	return nil
-}
-
-// rollbackFiles moves the files back to the original directory.
-func rollbackFiles(files map[string]string, originalErr error) error {
-	errs := []error{originalErr}
-	for from, to := range files {
-		if err := os.Rename(from, to); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Errorf("couldn't move these files: %v. Got errors: %v", files, errorsutil.NewAggregate(errs))
 }

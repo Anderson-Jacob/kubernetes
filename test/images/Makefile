@@ -12,11 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-REPO_ROOT:=${CURDIR}/../..
 REGISTRY ?= registry.k8s.io/e2e-test-images
+GOARM ?= 7
 DOCKER_CERT_BASE_PATH ?=
 QEMUVERSION=v5.1.0-2
-GOLANG_VERSION=$(shell cat $(REPO_ROOT)/.go-version)
+GOLANG_VERSION=1.19.3
 export
 
 ifndef WHAT
@@ -29,7 +29,7 @@ endif
 #   WHAT: Directory names to build.
 #
 # Example:
-#   make all WHAT=agnhost
+#   make all WHAT=httpd
 all: all-container
 
 all-container:

@@ -19,7 +19,7 @@ FROM $BASEIMAGE
 
 CROSS_BUILD_COPY qemu-QEMUARCH-static /usr/bin/
 
-RUN clean-install wget bash netcat-openbsd
+RUN clean-install wget bash netcat
 
 ADD on-start.sh /
 

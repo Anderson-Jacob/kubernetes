@@ -34,14 +34,10 @@ import (
 	"k8s.io/apiserver/pkg/admission"
 	genericadmissioninitializer "k8s.io/apiserver/pkg/admission/initializer"
 	admissiontesting "k8s.io/apiserver/pkg/admission/testing"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/kubernetes/pkg/features"
-
 	api "k8s.io/kubernetes/pkg/apis/core"
 	v1 "k8s.io/kubernetes/pkg/apis/core/v1"
 )
@@ -67,13 +63,6 @@ func getStorageResourceList(storage string) api.ResourceList {
 
 func getResourceRequirements(requests, limits api.ResourceList) api.ResourceRequirements {
 	res := api.ResourceRequirements{}
-	res.Requests = requests
-	res.Limits = limits
-	return res
-}
-
-func getVolumeResourceRequirements(requests, limits api.ResourceList) api.VolumeResourceRequirements {
-	res := api.VolumeResourceRequirements{}
 	res.Requests = requests
 	res.Limits = limits
 	return res
@@ -156,12 +145,6 @@ func validLimitRangeNoDefaults() corev1.LimitRange {
 	externalLimitRange := corev1.LimitRange{}
 	v1.Convert_core_LimitRange_To_v1_LimitRange(&internalLimitRange, &externalLimitRange, nil)
 	return externalLimitRange
-}
-
-func validPodWithPodLevelResources(name string, numContainers int, containerResources api.ResourceRequirements, podResources api.ResourceRequirements) api.Pod {
-	pod := validPod(name, numContainers, containerResources)
-	pod.Spec.Resources = &podResources
-	return pod
 }
 
 func validPod(name string, numContainers int, resources api.ResourceRequirements) api.Pod {
@@ -286,9 +269,8 @@ func TestMergePodResourceRequirements(t *testing.T) {
 
 func TestPodLimitFunc(t *testing.T) {
 	type testCase struct {
-		pod                      api.Pod
-		limitRange               corev1.LimitRange
-		podLevelResourcesEnabled bool
+		pod        api.Pod
+		limitRange corev1.LimitRange
 	}
 
 	successCases := []testCase{
@@ -460,42 +442,17 @@ func TestPodLimitFunc(t *testing.T) {
 			pod:        validPod("pod-max-local-ephemeral-storage-ratio", 3, getResourceRequirements(getLocalStorageResourceList("300Mi"), getLocalStorageResourceList("450Mi"))),
 			limitRange: createLimitRange(api.LimitTypePod, api.ResourceList{}, getLocalStorageResourceList("2Gi"), api.ResourceList{}, api.ResourceList{}, getLocalStorageResourceList("1.5")),
 		},
-		{
-			pod: validPodWithPodLevelResources("pod-level-resources-with-min-max", 3, getResourceRequirements(getComputeResourceList("100m", "60Mi"), getComputeResourceList("200m", "100Mi")),
-				getResourceRequirements(getComputeResourceList("200m", "180Mi"), getComputeResourceList("400m", "200Mi")),
-			),
-			limitRange:               createLimitRange(api.LimitTypePod, api.ResourceList{}, getComputeResourceList("400m", "200Mi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-			podLevelResourcesEnabled: true,
-		},
-		{
-			pod: validPodWithPodLevelResources("pod-level-requests-with-min", 3, getResourceRequirements(getComputeResourceList("50m", "60Mi"), getComputeResourceList("", "")),
-				getResourceRequirements(getComputeResourceList("160m", "200Mi"), getComputeResourceList("", "")),
-			),
-			limitRange:               createLimitRange(api.LimitTypePod, getComputeResourceList("160m", "200Mi"), getComputeResourceList("", ""), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-			podLevelResourcesEnabled: true,
-		},
-		{
-			pod: validPodWithPodLevelResources("pod-level-limits-with-max", 3, getResourceRequirements(getComputeResourceList("", ""), getComputeResourceList("50m", "60Mi")),
-				getResourceRequirements(getComputeResourceList("", ""), getComputeResourceList("160m", "200Mi")),
-			),
-			limitRange:               createLimitRange(api.LimitTypePod, getComputeResourceList("", ""), getComputeResourceList("160m", "200Mi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-			podLevelResourcesEnabled: true,
-		},
 	}
 	for i := range successCases {
 		test := successCases[i]
-		t.Run(test.pod.Name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, test.podLevelResourcesEnabled)
-			err := PodMutateLimitFunc(&test.limitRange, &test.pod)
-			if err != nil {
-				t.Errorf("Unexpected error for pod: %s, %v", test.pod.Name, err)
-			}
-
-			err = PodValidateLimitFunc(&test.limitRange, &test.pod)
-			if err != nil {
-				t.Errorf("Unexpected error for pod: %s, %v", test.pod.Name, err)
-			}
-		})
+		err := PodMutateLimitFunc(&test.limitRange, &test.pod)
+		if err != nil {
+			t.Errorf("Unexpected error for pod: %s, %v", test.pod.Name, err)
+		}
+		err = PodValidateLimitFunc(&test.limitRange, &test.pod)
+		if err != nil {
+			t.Errorf("Unexpected error for pod: %s, %v", test.pod.Name, err)
+		}
 	}
 
 	errorCases := []testCase{
@@ -669,58 +626,18 @@ func TestPodLimitFunc(t *testing.T) {
 			pod:        validPod("pod-max-local-ephemeral-storage-ratio", 3, getResourceRequirements(getLocalStorageResourceList("250Mi"), getLocalStorageResourceList("500Mi"))),
 			limitRange: createLimitRange(api.LimitTypePod, api.ResourceList{}, getLocalStorageResourceList("2Gi"), api.ResourceList{}, api.ResourceList{}, getLocalStorageResourceList("1.5")),
 		},
-		{
-			pod: withRestartableInitContainer(getComputeResourceList("1500m", ""), api.ResourceList{},
-				validPod("ctr-max-cpu-limit-restartable-init-container", 1, getResourceRequirements(getComputeResourceList("1000m", ""), getComputeResourceList("1500m", "")))),
-			limitRange: createLimitRange(api.LimitTypePod, api.ResourceList{}, getComputeResourceList("2", ""), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-		}, {
-			pod: validPodWithPodLevelResources("pod-level-resources-exceeding-max", 3, getResourceRequirements(getComputeResourceList("100m", "60Mi"), getComputeResourceList("200m", "100Mi")),
-				getResourceRequirements(getComputeResourceList("200m", "180Mi"), getComputeResourceList("500m", "280Mi")),
-			),
-			limitRange:               createLimitRange(api.LimitTypePod, api.ResourceList{}, getComputeResourceList("400m", "200Mi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-			podLevelResourcesEnabled: true,
-		},
-		{
-			pod: validPodWithPodLevelResources("pod-level-requests-less-than-min", 3, getResourceRequirements(getComputeResourceList("50m", "60Mi"), getComputeResourceList("", "")),
-				getResourceRequirements(getComputeResourceList("100m", "200Mi"), getComputeResourceList("", "")),
-			),
-			limitRange:               createLimitRange(api.LimitTypePod, getComputeResourceList("160m", "200Mi"), getComputeResourceList("", ""), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-			podLevelResourcesEnabled: true,
-		},
-		{
-			pod: validPodWithPodLevelResources("pod-level-limits-exceeding-max", 3, getResourceRequirements(getComputeResourceList("", ""), getComputeResourceList("50m", "60Mi")),
-				getResourceRequirements(getComputeResourceList("", ""), getComputeResourceList("160m", "300Mi")),
-			),
-			limitRange:               createLimitRange(api.LimitTypePod, getComputeResourceList("", ""), getComputeResourceList("160m", "200Mi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
-			podLevelResourcesEnabled: true,
-		},
 	}
 	for i := range errorCases {
 		test := errorCases[i]
-		t.Run(test.pod.Name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, test.podLevelResourcesEnabled)
-			err := PodMutateLimitFunc(&test.limitRange, &test.pod)
-			if err != nil {
-				t.Errorf("Unexpected error for pod: %s, %v", test.pod.Name, err)
-			}
-			err = PodValidateLimitFunc(&test.limitRange, &test.pod)
-			if err == nil {
-				t.Errorf("Expected error for pod: %s", test.pod.Name)
-			}
-		})
+		err := PodMutateLimitFunc(&test.limitRange, &test.pod)
+		if err != nil {
+			t.Errorf("Unexpected error for pod: %s, %v", test.pod.Name, err)
+		}
+		err = PodValidateLimitFunc(&test.limitRange, &test.pod)
+		if err == nil {
+			t.Errorf("Expected error for pod: %s", test.pod.Name)
+		}
 	}
-}
-
-func withRestartableInitContainer(requests, limits api.ResourceList, pod api.Pod) api.Pod {
-	policyAlways := api.ContainerRestartPolicyAlways
-	pod.Spec.InitContainers = append(pod.Spec.InitContainers,
-		api.Container{
-			RestartPolicy: &policyAlways,
-			Image:         "foo:V" + strconv.Itoa(len(pod.Spec.InitContainers)),
-			Resources:     getResourceRequirements(requests, limits),
-			Name:          "foo-" + strconv.Itoa(len(pod.Spec.InitContainers)),
-		})
-	return pod
 }
 
 func getLocalStorageResourceList(ephemeralStorage string) api.ResourceList {
@@ -809,23 +726,7 @@ func TestLimitRangerIgnoresSubresource(t *testing.T) {
 	if err != nil {
 		t.Errorf("Should have ignored calls to any subresource of pod %v", err)
 	}
-}
 
-func TestLimitRangerAllowPodResize(t *testing.T) {
-	limitRange := validLimitRangeNoDefaults()
-	mockClient := newMockClientForTest([]corev1.LimitRange{limitRange})
-	handler, informerFactory, err := newHandlerForTest(mockClient)
-	if err != nil {
-		t.Errorf("unexpected error initializing handler: %v", err)
-	}
-	informerFactory.Start(wait.NeverStop)
-
-	testPod := validPod("testPod", 1, api.ResourceRequirements{})
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
-	err = handler.Validate(context.TODO(), admission.NewAttributesRecord(&testPod, nil, api.Kind("Pod").WithVersion("version"), limitRange.Namespace, "testPod", api.Resource("pods").WithVersion("version"), "resize", admission.Update, &metav1.UpdateOptions{}, false, nil), nil)
-	if err == nil {
-		t.Errorf("expect error, but got nil")
-	}
 }
 
 func TestLimitRangerAdmitPod(t *testing.T) {
@@ -891,13 +792,13 @@ func newHandlerForTest(c clientset.Interface) (*LimitRanger, informers.SharedInf
 	if err != nil {
 		return nil, f, err
 	}
-	pluginInitializer := genericadmissioninitializer.New(c, nil, f, nil, nil, nil, nil, nil)
+	pluginInitializer := genericadmissioninitializer.New(c, f, nil, nil, nil)
 	pluginInitializer.Initialize(handler)
 	err = admission.ValidateInitialization(handler)
 	return handler, f, err
 }
 
-func validPersistentVolumeClaim(name string, resources api.VolumeResourceRequirements) api.PersistentVolumeClaim {
+func validPersistentVolumeClaim(name string, resources api.ResourceRequirements) api.PersistentVolumeClaim {
 	pvc := api.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test"},
 		Spec: api.PersistentVolumeClaimSpec{
@@ -915,19 +816,19 @@ func TestPersistentVolumeClaimLimitFunc(t *testing.T) {
 
 	successCases := []testCase{
 		{
-			pvc:        validPersistentVolumeClaim("pvc-is-min-storage-request", getVolumeResourceRequirements(getStorageResourceList("1Gi"), getStorageResourceList(""))),
+			pvc:        validPersistentVolumeClaim("pvc-is-min-storage-request", getResourceRequirements(getStorageResourceList("1Gi"), getStorageResourceList(""))),
 			limitRange: createLimitRange(api.LimitTypePersistentVolumeClaim, getStorageResourceList("1Gi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
 		},
 		{
-			pvc:        validPersistentVolumeClaim("pvc-is-max-storage-request", getVolumeResourceRequirements(getStorageResourceList("1Gi"), getStorageResourceList(""))),
+			pvc:        validPersistentVolumeClaim("pvc-is-max-storage-request", getResourceRequirements(getStorageResourceList("1Gi"), getStorageResourceList(""))),
 			limitRange: createLimitRange(api.LimitTypePersistentVolumeClaim, api.ResourceList{}, getStorageResourceList("1Gi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
 		},
 		{
-			pvc:        validPersistentVolumeClaim("pvc-no-minmax-storage-request", getVolumeResourceRequirements(getStorageResourceList("100Gi"), getStorageResourceList(""))),
+			pvc:        validPersistentVolumeClaim("pvc-no-minmax-storage-request", getResourceRequirements(getStorageResourceList("100Gi"), getStorageResourceList(""))),
 			limitRange: createLimitRange(api.LimitTypePersistentVolumeClaim, getStorageResourceList(""), getStorageResourceList(""), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
 		},
 		{
-			pvc:        validPersistentVolumeClaim("pvc-within-minmax-storage-request", getVolumeResourceRequirements(getStorageResourceList("5Gi"), getStorageResourceList(""))),
+			pvc:        validPersistentVolumeClaim("pvc-within-minmax-storage-request", getResourceRequirements(getStorageResourceList("5Gi"), getStorageResourceList(""))),
 			limitRange: createLimitRange(api.LimitTypePersistentVolumeClaim, getStorageResourceList("1Gi"), getStorageResourceList("10Gi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
 		},
 	}
@@ -941,11 +842,11 @@ func TestPersistentVolumeClaimLimitFunc(t *testing.T) {
 
 	errorCases := []testCase{
 		{
-			pvc:        validPersistentVolumeClaim("pvc-below-min-storage-request", getVolumeResourceRequirements(getStorageResourceList("500Mi"), getStorageResourceList(""))),
+			pvc:        validPersistentVolumeClaim("pvc-below-min-storage-request", getResourceRequirements(getStorageResourceList("500Mi"), getStorageResourceList(""))),
 			limitRange: createLimitRange(api.LimitTypePersistentVolumeClaim, getStorageResourceList("1Gi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
 		},
 		{
-			pvc:        validPersistentVolumeClaim("pvc-exceeds-max-storage-request", getVolumeResourceRequirements(getStorageResourceList("100Gi"), getStorageResourceList(""))),
+			pvc:        validPersistentVolumeClaim("pvc-exceeds-max-storage-request", getResourceRequirements(getStorageResourceList("100Gi"), getStorageResourceList(""))),
 			limitRange: createLimitRange(api.LimitTypePersistentVolumeClaim, getStorageResourceList("1Gi"), getStorageResourceList("1Gi"), api.ResourceList{}, api.ResourceList{}, api.ResourceList{}),
 		},
 	}
@@ -963,21 +864,12 @@ func TestLimitRanger_GetLimitRangesFixed22422(t *testing.T) {
 	limitRange := validLimitRangeNoDefaults()
 	limitRanges := []corev1.LimitRange{limitRange}
 
+	var count int64
 	mockClient := &fake.Clientset{}
 
-	var (
-		testCount  int64
-		test1Count int64
-	)
+	unhold := make(chan struct{})
 	mockClient.AddReactor("list", "limitranges", func(action core.Action) (bool, runtime.Object, error) {
-		switch action.GetNamespace() {
-		case "test":
-			atomic.AddInt64(&testCount, 1)
-		case "test1":
-			atomic.AddInt64(&test1Count, 1)
-		default:
-			t.Error("unexpected namespace")
-		}
+		atomic.AddInt64(&count, 1)
 
 		limitRangeList := &corev1.LimitRangeList{
 			ListMeta: metav1.ListMeta{
@@ -989,8 +881,8 @@ func TestLimitRanger_GetLimitRangesFixed22422(t *testing.T) {
 			value.Namespace = action.GetNamespace()
 			limitRangeList.Items = append(limitRangeList.Items, value)
 		}
-		// make the handler slow so concurrent calls exercise the singleflight
-		time.Sleep(time.Second)
+		// he always blocking before sending the signal
+		<-unhold
 		return true, limitRangeList, nil
 	})
 
@@ -1034,30 +926,34 @@ func TestLimitRanger_GetLimitRangesFixed22422(t *testing.T) {
 			}
 		}()
 	}
+	// unhold all the calls with the same namespace handler.GetLimitRanges(attributes) calls, that have to be aggregated
+	unhold <- struct{}{}
+	go func() {
+		unhold <- struct{}{}
+	}()
 
 	// and here we wait for all the goroutines
 	wg.Wait()
 	// since all the calls with the same namespace will be holded, they must be catched on the singleflight group,
 	// There are two different sets of namespace calls
 	// hence only 2
-	if testCount != 1 {
-		t.Errorf("Expected 1 limit range call, got %d", testCount)
-	}
-	if test1Count != 1 {
-		t.Errorf("Expected 1 limit range call, got %d", test1Count)
+	if count != 2 {
+		t.Errorf("Expected 1 limit range, got %d", count)
 	}
 
 	// invalidate the cache
 	handler.liveLookupCache.Remove(attributes.GetNamespace())
+	go func() {
+		// unhold it is blocking until GetLimitRanges is executed
+		unhold <- struct{}{}
+	}()
 	_, err = handler.GetLimitRanges(attributes)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
+	close(unhold)
 
-	if testCount != 2 {
-		t.Errorf("Expected 2 limit range call, got %d", testCount)
-	}
-	if test1Count != 1 {
-		t.Errorf("Expected 1 limit range call, got %d", test1Count)
+	if count != 3 {
+		t.Errorf("Expected 2 limit range, got %d", count)
 	}
 }

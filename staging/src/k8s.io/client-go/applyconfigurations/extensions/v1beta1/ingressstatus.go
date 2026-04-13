@@ -18,16 +18,13 @@ limitations under the License.
 
 package v1beta1
 
-// IngressStatusApplyConfiguration represents a declarative configuration of the IngressStatus type for use
+// IngressStatusApplyConfiguration represents an declarative configuration of the IngressStatus type for use
 // with apply.
-//
-// IngressStatus describe the current state of the Ingress.
 type IngressStatusApplyConfiguration struct {
-	// LoadBalancer contains the current status of the load-balancer.
 	LoadBalancer *IngressLoadBalancerStatusApplyConfiguration `json:"loadBalancer,omitempty"`
 }
 
-// IngressStatusApplyConfiguration constructs a declarative configuration of the IngressStatus type for use with
+// IngressStatusApplyConfiguration constructs an declarative configuration of the IngressStatus type for use with
 // apply.
 func IngressStatus() *IngressStatusApplyConfiguration {
 	return &IngressStatusApplyConfiguration{}

@@ -17,13 +17,36 @@ limitations under the License.
 package providers
 
 import (
-	"context"
 	"fmt"
+	"os"
 	"path"
 
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 )
+
+const etcdImage = "3.5.5-0"
+
+// EtcdUpgrade upgrades etcd on GCE.
+func EtcdUpgrade(targetStorage, targetVersion string) error {
+	switch framework.TestContext.Provider {
+	case "gce":
+		return etcdUpgradeGCE(targetStorage, targetVersion)
+	default:
+		return fmt.Errorf("EtcdUpgrade() is not implemented for provider %s", framework.TestContext.Provider)
+	}
+}
+
+func etcdUpgradeGCE(targetStorage, targetVersion string) error {
+	env := append(
+		os.Environ(),
+		"TEST_ETCD_VERSION="+targetVersion,
+		"STORAGE_BACKEND="+targetStorage,
+		"TEST_ETCD_IMAGE="+etcdImage)
+
+	_, _, err := framework.RunCmdEnv(env, GCEUpgradeScript(), "-l", "-M")
+	return err
+}
 
 // LocationParamGKE returns parameter related to location for gcloud command.
 func LocationParamGKE() string {
@@ -35,7 +58,7 @@ func LocationParamGKE() string {
 }
 
 // MasterUpgradeGKE upgrades master node to the specified version on GKE.
-func MasterUpgradeGKE(ctx context.Context, namespace string, v string) error {
+func MasterUpgradeGKE(namespace string, v string) error {
 	framework.Logf("Upgrading master to %q", v)
 	args := []string{
 		"container",
@@ -53,7 +76,7 @@ func MasterUpgradeGKE(ctx context.Context, namespace string, v string) error {
 		return err
 	}
 
-	e2enode.WaitForSSHTunnels(ctx, namespace)
+	e2enode.WaitForSSHTunnels(namespace)
 
 	return nil
 }

@@ -22,18 +22,17 @@ import (
 	"sync"
 	"time"
 
-	containersapi "github.com/containerd/containerd/api/services/containers/v1"
-	tasksapi "github.com/containerd/containerd/api/services/tasks/v1"
-	versionapi "github.com/containerd/containerd/api/services/version/v1"
-	tasktypes "github.com/containerd/containerd/api/types/task"
-	"github.com/containerd/errdefs/pkg/errgrpc"
+	ptypes "github.com/gogo/protobuf/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
-	"google.golang.org/grpc/credentials/insecure"
-	emptypb "google.golang.org/protobuf/types/known/emptypb"
 
 	"github.com/google/cadvisor/container/containerd/containers"
+	"github.com/google/cadvisor/container/containerd/errdefs"
 	"github.com/google/cadvisor/container/containerd/pkg/dialer"
+	containersapi "github.com/google/cadvisor/third_party/containerd/api/services/containers/v1"
+	tasksapi "github.com/google/cadvisor/third_party/containerd/api/services/tasks/v1"
+	versionapi "github.com/google/cadvisor/third_party/containerd/api/services/version/v1"
+	tasktypes "github.com/google/cadvisor/third_party/containerd/api/types/task"
 )
 
 type client struct {
@@ -45,8 +44,6 @@ type client struct {
 type ContainerdClient interface {
 	LoadContainer(ctx context.Context, id string) (*containers.Container, error)
 	TaskPid(ctx context.Context, id string) (uint32, error)
-	LoadTaskProcess(ctx context.Context, id string) (*tasktypes.Process, error)
-	TaskExitStatus(ctx context.Context, id string) (uint32, error)
 	Version(ctx context.Context) (string, error)
 }
 
@@ -56,21 +53,20 @@ var (
 
 var once sync.Once
 var ctrdClient ContainerdClient = nil
-var ctrdClientErr error = nil
 
 const (
 	maxBackoffDelay   = 3 * time.Second
 	baseBackoffDelay  = 100 * time.Millisecond
 	connectionTimeout = 2 * time.Second
-	maxMsgSize        = 16 * 1024 * 1024 // 16MB
 )
 
 // Client creates a containerd client
 func Client(address, namespace string) (ContainerdClient, error) {
+	var retErr error
 	once.Do(func() {
 		tryConn, err := net.DialTimeout("unix", address, connectionTimeout)
 		if err != nil {
-			ctrdClientErr = fmt.Errorf("containerd: cannot unix dial containerd api service: %v", err)
+			retErr = fmt.Errorf("containerd: cannot unix dial containerd api service: %v", err)
 			return
 		}
 		tryConn.Close()
@@ -80,13 +76,11 @@ func Client(address, namespace string) (ContainerdClient, error) {
 		}
 		connParams.Backoff.BaseDelay = baseBackoffDelay
 		connParams.Backoff.MaxDelay = maxBackoffDelay
-		//nolint:staticcheck // SA1019
 		gopts := []grpc.DialOption{
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithInsecure(),
 			grpc.WithContextDialer(dialer.ContextDialer),
 			grpc.WithBlock(),
 			grpc.WithConnectParams(connParams),
-			grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(maxMsgSize)),
 		}
 		unary, stream := newNSInterceptors(namespace)
 		gopts = append(gopts,
@@ -96,10 +90,9 @@ func Client(address, namespace string) (ContainerdClient, error) {
 
 		ctx, cancel := context.WithTimeout(context.Background(), connectionTimeout)
 		defer cancel()
-		//nolint:staticcheck // SA1019
 		conn, err := grpc.DialContext(ctx, dialer.DialAddress(address), gopts...)
 		if err != nil {
-			ctrdClientErr = err
+			retErr = err
 			return
 		}
 		ctrdClient = &client{
@@ -108,7 +101,7 @@ func Client(address, namespace string) (ContainerdClient, error) {
 			versionService:   versionapi.NewVersionClient(conn),
 		}
 	})
-	return ctrdClient, ctrdClientErr
+	return ctrdClient, retErr
 }
 
 func (c *client) LoadContainer(ctx context.Context, id string) (*containers.Container, error) {
@@ -116,7 +109,7 @@ func (c *client) LoadContainer(ctx context.Context, id string) (*containers.Cont
 		ID: id,
 	})
 	if err != nil {
-		return nil, errgrpc.ToNative(err)
+		return nil, errdefs.FromGRPC(err)
 	}
 	return containerFromProto(r.Container), nil
 }
@@ -126,49 +119,24 @@ func (c *client) TaskPid(ctx context.Context, id string) (uint32, error) {
 		ContainerID: id,
 	})
 	if err != nil {
-		return 0, errgrpc.ToNative(err)
+		return 0, errdefs.FromGRPC(err)
 	}
-	if response.Process.Status == tasktypes.Status_UNKNOWN {
+	if response.Process.Status == tasktypes.StatusUnknown {
 		return 0, ErrTaskIsInUnknownState
 	}
 	return response.Process.Pid, nil
 }
 
-func (c *client) LoadTaskProcess(ctx context.Context, id string) (*tasktypes.Process, error) {
-	response, err := c.taskService.Get(ctx, &tasksapi.GetRequest{
-		ContainerID: id,
-	})
-	if err != nil {
-		return nil, errgrpc.ToNative(err)
-	}
-
-	return response.Process, nil
-}
-
-func (c *client) TaskExitStatus(ctx context.Context, id string) (uint32, error) {
-	response, err := c.taskService.Get(ctx, &tasksapi.GetRequest{
-		ContainerID: id,
-	})
-	if err != nil {
-		return 0, errgrpc.ToNative(err)
-	}
-	if response.Process.Status != tasktypes.Status_STOPPED {
-		return 0, fmt.Errorf("container %s has not exited (status: %v)", id, response.Process.Status)
-	}
-	return response.Process.ExitStatus, nil
-}
-
 func (c *client) Version(ctx context.Context) (string, error) {
-	response, err := c.versionService.Version(ctx, &emptypb.Empty{})
+	response, err := c.versionService.Version(ctx, &ptypes.Empty{})
 	if err != nil {
-		return "", errgrpc.ToNative(err)
+		return "", errdefs.FromGRPC(err)
 	}
 	return response.Version, nil
 }
 
-func containerFromProto(containerpb *containersapi.Container) *containers.Container {
+func containerFromProto(containerpb containersapi.Container) *containers.Container {
 	var runtime containers.RuntimeInfo
-	// TODO: is nil check required for containerpb
 	if containerpb.Runtime != nil {
 		runtime = containers.RuntimeInfo{
 			Name:    containerpb.Runtime.Name,

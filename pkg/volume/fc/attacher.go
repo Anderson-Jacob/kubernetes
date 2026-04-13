@@ -30,7 +30,6 @@ import (
 	"k8s.io/kubernetes/pkg/volume"
 	volumeutil "k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/mount-utils"
-	"k8s.io/utils/exec"
 )
 
 type fcAttacher struct {
@@ -58,7 +57,7 @@ func (plugin *fcPlugin) NewDeviceMounter() (volume.DeviceMounter, error) {
 }
 
 func (plugin *fcPlugin) GetDeviceMountRefs(deviceMountPath string) ([]string, error) {
-	mounter := plugin.host.GetMounter()
+	mounter := plugin.host.GetMounter(plugin.GetPluginName())
 	return mounter.GetMountRefs(deviceMountPath)
 }
 
@@ -73,10 +72,6 @@ func (attacher *fcAttacher) VolumesAreAttached(specs []*volume.Spec, nodeName ty
 	}
 
 	return volumesAttachedCheck, nil
-}
-
-func (plugin *fcPlugin) VerifyExhaustedResource(spec *volume.Spec) bool {
-	return false
 }
 
 func (attacher *fcAttacher) WaitForAttach(spec *volume.Spec, devicePath string, _ *v1.Pod, timeout time.Duration) (string, error) {
@@ -100,7 +95,7 @@ func (attacher *fcAttacher) GetDeviceMountPath(
 }
 
 func (attacher *fcAttacher) MountDevice(spec *volume.Spec, devicePath string, deviceMountPath string, mountArgs volume.DeviceMounterArgs) error {
-	mounter := attacher.host.GetMounter()
+	mounter := attacher.host.GetMounter(fcPluginName)
 	notMnt, err := mounter.IsLikelyNotMountPoint(deviceMountPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -126,7 +121,7 @@ func (attacher *fcAttacher) MountDevice(spec *volume.Spec, devicePath string, de
 		options = volumeutil.AddSELinuxMountOption(options, mountArgs.SELinuxLabel)
 	}
 	if notMnt {
-		diskMounter := &mount.SafeFormatAndMount{Interface: mounter, Exec: exec.New()}
+		diskMounter := &mount.SafeFormatAndMount{Interface: mounter, Exec: attacher.host.GetExec(fcPluginName)}
 		mountOptions := volumeutil.MountOptionFromSpec(spec, options...)
 		err = diskMounter.FormatAndMount(devicePath, deviceMountPath, volumeSource.FSType, mountOptions)
 		if err != nil {
@@ -149,7 +144,7 @@ var _ volume.DeviceUnmounter = &fcDetacher{}
 
 func (plugin *fcPlugin) NewDetacher() (volume.Detacher, error) {
 	return &fcDetacher{
-		mounter: plugin.host.GetMounter(),
+		mounter: plugin.host.GetMounter(plugin.GetPluginName()),
 		manager: &fcUtil{},
 		host:    plugin.host,
 	}, nil
@@ -181,7 +176,7 @@ func (detacher *fcDetacher) UnmountDevice(deviceMountPath string) error {
 		return nil
 	}
 
-	unMounter := volumeSpecToUnmounter(detacher.mounter)
+	unMounter := volumeSpecToUnmounter(detacher.mounter, detacher.host)
 	// The device is unmounted now. If UnmountDevice was retried, GetDeviceNameFromMount
 	// won't find any mount and won't return DetachDisk below.
 	// Therefore implement our own retry mechanism here.
@@ -250,19 +245,19 @@ func volumeSpecToMounter(spec *volume.Spec, host volume.VolumeHost) (*fcDiskMoun
 		fsType:       fc.FSType,
 		volumeMode:   volumeMode,
 		readOnly:     readOnly,
-		mounter:      mount.NewSafeFormatAndMount(host.GetMounter(), exec.New()),
+		mounter:      volumeutil.NewSafeFormatAndMountFromHost(fcPluginName, host),
 		deviceUtil:   volumeutil.NewDeviceHandler(volumeutil.NewIOHandler()),
 		mountOptions: volumeutil.MountOptionFromSpec(spec),
 	}, nil
 }
 
-func volumeSpecToUnmounter(mounter mount.Interface) *fcDiskUnmounter {
+func volumeSpecToUnmounter(mounter mount.Interface, host volume.VolumeHost) *fcDiskUnmounter {
 	return &fcDiskUnmounter{
 		fcDisk: &fcDisk{
 			io: &osIOHandler{},
 		},
 		mounter:    mounter,
 		deviceUtil: volumeutil.NewDeviceHandler(volumeutil.NewIOHandler()),
-		exec:       exec.New(),
+		exec:       host.GetExec(fcPluginName),
 	}
 }

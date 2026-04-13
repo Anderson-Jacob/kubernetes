@@ -1,4 +1,5 @@
 //go:build !windows
+// +build !windows
 
 /*
 Copyright 2017 The Kubernetes Authors.
@@ -23,6 +24,7 @@ import (
 )
 
 // CopyDir copies the content of a folder
-func CopyDir(src string, dst string) ([]byte, error) {
-	return exec.Command("cp", "-r", src, dst).CombinedOutput()
+func CopyDir(src string, dst string) error {
+	cmd := exec.Command("cp", "-r", src, dst)
+	return cmd.Run()
 }

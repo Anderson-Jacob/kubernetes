@@ -24,14 +24,12 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/record"
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/operationexecutor"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 const (
@@ -65,14 +63,14 @@ func runReconciler(reconciler Reconciler) {
 func waitForRegistration(
 	t *testing.T,
 	socketPath string,
-	expectedUUID types.UID,
+	previousTimestamp time.Time,
 	asw cache.ActualStateOfWorld) {
 	err := retryWithExponentialBackOff(
 		time.Duration(500*time.Millisecond),
 		func() (bool, error) {
 			registeredPlugins := asw.GetRegisteredPlugins()
 			for _, plugin := range registeredPlugins {
-				if plugin.SocketPath == socketPath && plugin.UUID == expectedUUID {
+				if plugin.SocketPath == socketPath && plugin.Timestamp.After(previousTimestamp) {
 					return true, nil
 				}
 			}
@@ -128,12 +126,12 @@ func (d *DummyImpl) ValidatePlugin(pluginName string, endpoint string, versions 
 }
 
 // RegisterPlugin is a dummy implementation
-func (d *DummyImpl) RegisterPlugin(pluginName string, endpoint string, versions []string, pluginClientTimeout *time.Duration) error {
+func (d *DummyImpl) RegisterPlugin(pluginName string, endpoint string, versions []string) error {
 	return nil
 }
 
 // DeRegisterPlugin is a dummy implementation
-func (d *DummyImpl) DeRegisterPlugin(pluginName, endpoint string) {
+func (d *DummyImpl) DeRegisterPlugin(pluginName string) {
 }
 
 // Calls Run()
@@ -171,7 +169,6 @@ func Test_Run_Positive_DoNothing(t *testing.T) {
 func Test_Run_Positive_Register(t *testing.T) {
 	defer cleanup(t)
 
-	tCtx := ktesting.Init(t)
 	dsw := cache.NewDesiredStateOfWorld()
 	asw := cache.NewActualStateOfWorld()
 	di := NewDummyImpl()
@@ -194,14 +191,10 @@ func Test_Run_Positive_Register(t *testing.T) {
 	socketPath := filepath.Join(socketDir, "plugin.sock")
 	pluginName := fmt.Sprintf("example-plugin")
 	p := pluginwatcher.NewTestExamplePlugin(pluginName, registerapi.DevicePlugin, socketPath, supportedVersions...)
-	require.NoError(t, p.Serve(tCtx, "v1beta1", "v1beta2"))
-	defer func() {
-		require.NoError(t, p.Stop(tCtx))
-	}()
-	require.NoError(t, dsw.AddOrUpdatePlugin(tCtx, socketPath))
-
-	plugins := dsw.GetPluginsToRegister()
-	waitForRegistration(t, socketPath, plugins[0].UUID, asw)
+	require.NoError(t, p.Serve("v1beta1", "v1beta2"))
+	timestampBeforeRegistration := time.Now()
+	dsw.AddOrUpdatePlugin(socketPath)
+	waitForRegistration(t, socketPath, timestampBeforeRegistration, asw)
 
 	// Get asw plugins; it should contain the added plugin
 	aswPlugins := asw.GetRegisteredPlugins()
@@ -221,7 +214,6 @@ func Test_Run_Positive_Register(t *testing.T) {
 func Test_Run_Positive_RegisterThenUnregister(t *testing.T) {
 	defer cleanup(t)
 
-	tCtx := ktesting.Init(t)
 	dsw := cache.NewDesiredStateOfWorld()
 	asw := cache.NewActualStateOfWorld()
 	di := NewDummyImpl()
@@ -245,10 +237,10 @@ func Test_Run_Positive_RegisterThenUnregister(t *testing.T) {
 	socketPath := filepath.Join(socketDir, "plugin.sock")
 	pluginName := fmt.Sprintf("example-plugin")
 	p := pluginwatcher.NewTestExamplePlugin(pluginName, registerapi.DevicePlugin, socketPath, supportedVersions...)
-	require.NoError(t, p.Serve(tCtx, "v1beta1", "v1beta2"))
-	require.NoError(t, dsw.AddOrUpdatePlugin(tCtx, socketPath))
-	plugins := dsw.GetPluginsToRegister()
-	waitForRegistration(t, socketPath, plugins[0].UUID, asw)
+	require.NoError(t, p.Serve("v1beta1", "v1beta2"))
+	timestampBeforeRegistration := time.Now()
+	dsw.AddOrUpdatePlugin(socketPath)
+	waitForRegistration(t, socketPath, timestampBeforeRegistration, asw)
 
 	// Get asw plugins; it should contain the added plugin
 	aswPlugins := asw.GetRegisteredPlugins()
@@ -278,7 +270,6 @@ func Test_Run_Positive_RegisterThenUnregister(t *testing.T) {
 func Test_Run_Positive_ReRegister(t *testing.T) {
 	defer cleanup(t)
 
-	tCtx := ktesting.Init(t)
 	dsw := cache.NewDesiredStateOfWorld()
 	asw := cache.NewActualStateOfWorld()
 	di := NewDummyImpl()
@@ -302,19 +293,19 @@ func Test_Run_Positive_ReRegister(t *testing.T) {
 	socketPath := filepath.Join(socketDir, "plugin2.sock")
 	pluginName := fmt.Sprintf("example-plugin2")
 	p := pluginwatcher.NewTestExamplePlugin(pluginName, registerapi.DevicePlugin, socketPath, supportedVersions...)
-	require.NoError(t, p.Serve(tCtx, "v1beta1", "v1beta2"))
-	require.NoError(t, dsw.AddOrUpdatePlugin(tCtx, socketPath))
-	plugins := dsw.GetPluginsToRegister()
-	waitForRegistration(t, socketPath, plugins[0].UUID, asw)
+	require.NoError(t, p.Serve("v1beta1", "v1beta2"))
+	timestampBeforeRegistration := time.Now()
+	dsw.AddOrUpdatePlugin(socketPath)
+	waitForRegistration(t, socketPath, timestampBeforeRegistration, asw)
 
+	timeStampBeforeReRegistration := time.Now()
 	// Add the plugin again to update the timestamp
-	require.NoError(t, dsw.AddOrUpdatePlugin(tCtx, socketPath))
+	dsw.AddOrUpdatePlugin(socketPath)
 	// This should trigger a deregistration and a regitration
 	// The process of unregistration and reregistration can happen so fast that
 	// we are not able to catch it with waitForUnregistration, so here we are checking
 	// the plugin has an updated timestamp.
-	plugins = dsw.GetPluginsToRegister()
-	waitForRegistration(t, socketPath, plugins[0].UUID, asw)
+	waitForRegistration(t, socketPath, timeStampBeforeReRegistration, asw)
 
 	// Get asw plugins; it should contain the added plugin
 	aswPlugins := asw.GetRegisteredPlugins()

@@ -171,9 +171,11 @@ func TestValidate(t *testing.T) {
 						},
 					},
 					"additionalProperties": {
-						AdditionalProperties: &structuralschema.StructuralOrBool{
-							Structural: &structuralschema.Structural{
-								Extensions: structuralschema.Extensions{XEmbeddedResource: true},
+						Generic: structuralschema.Generic{
+							AdditionalProperties: &structuralschema.StructuralOrBool{
+								Structural: &structuralschema.Structural{
+									Extensions: structuralschema.Extensions{XEmbeddedResource: true},
+								},
 							},
 						},
 					},

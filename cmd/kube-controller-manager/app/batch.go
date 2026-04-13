@@ -23,78 +23,30 @@ import (
 	"context"
 	"fmt"
 
-	schedulinginformers "k8s.io/client-go/informers/scheduling/v1alpha2"
-
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
+	"k8s.io/controller-manager/controller"
 	"k8s.io/kubernetes/pkg/controller/cronjob"
 	"k8s.io/kubernetes/pkg/controller/job"
-	"k8s.io/kubernetes/pkg/features"
 )
 
-func newJobControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.JobController,
-		aliases:     []string{"job"},
-		constructor: newJobController,
-	}
-}
-
-func newJobController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("job-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	var workloadInformer schedulinginformers.WorkloadInformer
-	var podGroupInformer schedulinginformers.PodGroupInformer
-	if utilfeature.DefaultFeatureGate.Enabled(features.WorkloadWithJob) {
-		workloadInformer = controllerContext.InformerFactory.Scheduling().V1alpha2().Workloads()
-		podGroupInformer = controllerContext.InformerFactory.Scheduling().V1alpha2().PodGroups()
-	}
-
-	jc, err := job.NewController(
-		ctx,
-		client,
+func startJobController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go job.NewController(
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Batch().V1().Jobs(),
-		workloadInformer,
-		podGroupInformer,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("creating Job controller: %w", err)
-	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		jc.Run(ctx, int(controllerContext.ComponentConfig.JobController.ConcurrentJobSyncs))
-	}, controllerName), nil
+		controllerContext.ClientBuilder.ClientOrDie("job-controller"),
+	).Run(ctx, int(controllerContext.ComponentConfig.JobController.ConcurrentJobSyncs))
+	return nil, true, nil
 }
 
-func newCronJobControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.CronJobController,
-		aliases:     []string{"cronjob"},
-		constructor: newCronJobController,
-	}
-}
+func startCronJobController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 
-func newCronJobController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("cronjob-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	cj2c, err := cronjob.NewControllerV2(
-		ctx,
-		controllerContext.InformerFactory.Batch().V1().Jobs(),
+	cj2c, err := cronjob.NewControllerV2(controllerContext.InformerFactory.Batch().V1().Jobs(),
 		controllerContext.InformerFactory.Batch().V1().CronJobs(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("cronjob-controller"),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("creating CronJob controller V2: %w", err)
+		return nil, true, fmt.Errorf("error creating CronJob controller V2: %v", err)
 	}
 
-	return newControllerLoop(func(ctx context.Context) {
-		cj2c.Run(ctx, int(controllerContext.ComponentConfig.CronJobController.ConcurrentCronJobSyncs))
-	}, controllerName), nil
+	go cj2c.Run(ctx, int(controllerContext.ComponentConfig.CronJobController.ConcurrentCronJobSyncs))
+	return nil, true, nil
 }

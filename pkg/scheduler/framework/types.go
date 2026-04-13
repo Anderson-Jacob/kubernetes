@@ -19,535 +19,70 @@ package framework
 import (
 	"errors"
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
-	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
-
-	"k8s.io/apimachinery/pkg/api/resource"
-	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
-	resourcehelper "k8s.io/component-helpers/resource"
-	fwk "k8s.io/kube-scheduler/framework"
-	"k8s.io/kubernetes/pkg/features"
 	schedutil "k8s.io/kubernetes/pkg/scheduler/util"
 )
 
 var generation int64
 
-var (
-	// basicActionTypes is a list of basic ActionTypes.
-	basicActionTypes = []fwk.ActionType{fwk.Add, fwk.Delete, fwk.Update}
-	// podActionTypes is a list of ActionTypes that are only applicable for Pod events.
-	podActionTypes = []fwk.ActionType{fwk.UpdatePodLabel, fwk.UpdatePodScaleDown, fwk.UpdatePodToleration, fwk.UpdatePodSchedulingGatesEliminated, fwk.UpdatePodGeneratedResourceClaim}
-	// nodeActionTypes is a list of ActionTypes that are only applicable for Node events.
-	nodeActionTypes = []fwk.ActionType{fwk.UpdateNodeAllocatable, fwk.UpdateNodeLabel, fwk.UpdateNodeTaint, fwk.UpdateNodeCondition, fwk.UpdateNodeAnnotation}
+// ActionType is an integer to represent one type of resource change.
+// Different ActionTypes can be bit-wised to compose new semantics.
+type ActionType int64
+
+// Constants for ActionTypes.
+const (
+	Add    ActionType = 1 << iota // 1
+	Delete                        // 10
+	// UpdateNodeXYZ is only applicable for Node events.
+	UpdateNodeAllocatable // 100
+	UpdateNodeLabel       // 1000
+	UpdateNodeTaint       // 10000
+	UpdateNodeCondition   // 100000
+
+	All ActionType = 1<<iota - 1 // 111111
+
+	// Use the general Update type if you don't either know or care the specific sub-Update type to use.
+	Update = UpdateNodeAllocatable | UpdateNodeLabel | UpdateNodeTaint | UpdateNodeCondition
 )
+
+// GVK is short for group/version/kind, which can uniquely represent a particular API resource.
+type GVK string
 
 // Constants for GVKs.
 const (
-	// These assignedPod and unschedulablePod are internal resources that are used to represent the type of Pod.
-	// We don't expose them to the plugins deliberately because we don't publish Pod events with unschedulable Pods in the first place.
-	assignedPod      fwk.EventResource = "AssignedPod"
-	unschedulablePod fwk.EventResource = "UnschedulablePod"
+	Pod                   GVK = "Pod"
+	Node                  GVK = "Node"
+	PersistentVolume      GVK = "PersistentVolume"
+	PersistentVolumeClaim GVK = "PersistentVolumeClaim"
+	StorageClass          GVK = "storage.k8s.io/StorageClass"
+	CSINode               GVK = "storage.k8s.io/CSINode"
+	CSIDriver             GVK = "storage.k8s.io/CSIDriver"
+	CSIStorageCapacity    GVK = "storage.k8s.io/CSIStorageCapacity"
+	WildCard              GVK = "*"
 )
 
-var (
-	// allResources is a list of all resources.
-	allResources = []fwk.EventResource{
-		fwk.Pod,
-		assignedPod,
-		unschedulablePod,
-		fwk.Node,
-		fwk.PersistentVolume,
-		fwk.PersistentVolumeClaim,
-		fwk.CSINode,
-		fwk.CSIDriver,
-		fwk.CSIStorageCapacity,
-		fwk.StorageClass,
-		fwk.VolumeAttachment,
-		fwk.ResourceClaim,
-		fwk.ResourceSlice,
-		fwk.DeviceClass,
-		fwk.PodGroup,
-	}
-)
-
-// AllClusterEventLabels returns all possible cluster event labels given to the metrics.
-func AllClusterEventLabels() []string {
-	labels := []string{UnschedulableTimeout, ForceActivate}
-	for _, r := range allResources {
-		for _, a := range basicActionTypes {
-			labels = append(labels, fwk.ClusterEvent{Resource: r, ActionType: a}.Label())
-		}
-	}
-	for _, a := range podActionTypes {
-		labels = append(labels, fwk.ClusterEvent{Resource: fwk.Pod, ActionType: a}.Label())
-	}
-	for _, a := range nodeActionTypes {
-		labels = append(labels, fwk.ClusterEvent{Resource: fwk.Node, ActionType: a}.Label())
-	}
-	return labels
+// ClusterEvent abstracts how a system resource's state gets changed.
+// Resource represents the standard API resources such as Pod, Node, etc.
+// ActionType denotes the specific change such as Add, Update or Delete.
+type ClusterEvent struct {
+	Resource   GVK
+	ActionType ActionType
+	Label      string
 }
 
-// ClusterEventIsWildCard returns true if the given ClusterEvent follows WildCard semantics
-func ClusterEventIsWildCard(ce fwk.ClusterEvent) bool {
-	return ce.Resource == fwk.WildCard && ce.ActionType == fwk.All
-}
-
-// MatchClusterEvents returns true if ce is matched with incomingEvent.
-// "match" means that incomingEvent is the same or more specific than the ce.
-// e.g. when ce.ActionType is Update and incomingEvent.ActionType is UpdateNodeLabel, it will return true
-// because UpdateNodeLabel is more specific than Update.
-// On the other hand, when ce.ActionType is UpdateNodeLabel and incomingEvent.ActionType is Update, it returns false.
-// This is based on the fact that the scheduler interprets the incoming cluster event as specific event as possible;
-// meaning, if incomingEvent is Node/Update, it means that Node's update is not something that can be interpreted
-// as any of Node's specific Update events.
-//
-// If the ce.Resource is "*", there's no requirement for incomingEvent.Resource.
-// Contrarily, if incomingEvent.Resource is "*", the only accepted ce.Resource is "*" (which should never
-// happen in the current implementation of the scheduling queue).
-//
-// Note: we have a special case here when incomingEvent is a wildcard event, it will force all Pods to move
-// to activeQ/backoffQ, but we take it as an unmatched event unless ce is also a wildcard event.
-func MatchClusterEvents(ce, incomingEvent fwk.ClusterEvent) bool {
-	return ClusterEventIsWildCard(ce) ||
-		matchEventResources(ce.Resource, incomingEvent.Resource) && ce.ActionType&incomingEvent.ActionType != 0 && incomingEvent.ActionType <= ce.ActionType
-}
-
-// match returns true if the resource is matched with the coming resource.
-func matchEventResources(r, resource fwk.EventResource) bool {
-	// WildCard matches all resources
-	return r == fwk.WildCard ||
-		// Exact match
-		r == resource ||
-		// Pod matches assignedPod and unschedulablePod.
-		// (assignedPod and unschedulablePod aren't exposed and hence only used for incoming events and never used in EventsToRegister)
-		r == fwk.Pod && (resource == assignedPod || resource == unschedulablePod)
-}
-
-func MatchAnyClusterEvent(ce fwk.ClusterEvent, incomingEvents []fwk.ClusterEvent) bool {
-	for _, e := range incomingEvents {
-		if MatchClusterEvents(e, ce) {
-			return true
-		}
-	}
-	return false
-}
-
-func UnrollWildCardResource() []fwk.ClusterEventWithHint {
-	events := []fwk.ClusterEventWithHint{
-		{Event: fwk.ClusterEvent{Resource: fwk.Pod, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.Node, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.PersistentVolume, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.PersistentVolumeClaim, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.CSINode, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.CSIDriver, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.CSIStorageCapacity, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.StorageClass, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.ResourceClaim, ActionType: fwk.All}},
-		{Event: fwk.ClusterEvent{Resource: fwk.DeviceClass, ActionType: fwk.All}},
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
-		events = append(events, fwk.ClusterEventWithHint{Event: fwk.ClusterEvent{Resource: fwk.PodGroup, ActionType: fwk.All}})
-	}
-	return events
-}
-
-// NodeInfo is node level aggregated information.
-type NodeInfo struct {
-	// Overall node information.
-	node *v1.Node
-
-	// Pods running on the node.
-	Pods []fwk.PodInfo
-
-	// The subset of pods with affinity.
-	PodsWithAffinity []fwk.PodInfo
-
-	// The subset of pods with required anti-affinity.
-	PodsWithRequiredAntiAffinity []fwk.PodInfo
-
-	// Ports allocated on the node.
-	UsedPorts fwk.HostPortInfo
-
-	// Total requested resources of all pods on this node. This includes assumed
-	// pods, which scheduler has sent for binding, but may not be scheduled yet.
-	Requested *Resource
-	// Total requested resources of all pods on this node with a minimum value
-	// applied to each container's CPU and memory requests. This does not reflect
-	// the actual resource requests for this node, but is used to avoid scheduling
-	// many zero-request pods onto one node.
-	NonZeroRequested *Resource
-	// We store allocatedResources (which is Node.Status.Allocatable.*) explicitly
-	// as int64, to avoid conversions and accessing map.
-	Allocatable *Resource
-
-	// ImageStates holds the entry of an image if and only if this image is on the node. The entry can be used for
-	// checking an image's existence and advanced usage (e.g., image locality scheduling policy) based on the image
-	// state information.
-	ImageStates map[string]*fwk.ImageStateSummary
-
-	// PVCRefCounts contains a mapping of PVC names to the number of pods on the node using it.
-	// Keys are in the format "namespace/name".
-	PVCRefCounts map[string]int
-
-	// Whenever NodeInfo changes, generation is bumped.
-	// This is used to avoid cloning it if the object didn't change.
-	Generation int64
-
-	// DeclaredFeatures is a set of features published by the node
-	DeclaredFeatures ndf.FeatureSet
-
-	// NodeAllocatableDRAClaimStates tracks the state of claims requesting node-allocatable resources
-	// (resources published in Node.Status.Allocatable like cpu, memory. etc.).
-	// This is used to enforce sharing policies for these claims on the node.
-	NodeAllocatableDRAClaimStates map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState
-}
-
-func (n *NodeInfo) GetPods() []fwk.PodInfo {
-	return n.Pods
-}
-
-func (n *NodeInfo) GetPodsWithAffinity() []fwk.PodInfo {
-	return n.PodsWithAffinity
-}
-
-func (n *NodeInfo) GetPodsWithRequiredAntiAffinity() []fwk.PodInfo {
-	return n.PodsWithRequiredAntiAffinity
-}
-
-func (n *NodeInfo) GetUsedPorts() fwk.HostPortInfo {
-	return n.UsedPorts
-}
-
-func (n *NodeInfo) GetRequested() fwk.Resource {
-	return n.Requested
-}
-
-func (n *NodeInfo) GetNonZeroRequested() fwk.Resource {
-	return n.NonZeroRequested
-}
-
-func (n *NodeInfo) GetAllocatable() fwk.Resource {
-	return n.Allocatable
-}
-
-func (n *NodeInfo) GetImageStates() map[string]*fwk.ImageStateSummary {
-	return n.ImageStates
-}
-
-func (n *NodeInfo) GetPVCRefCounts() map[string]int {
-	return n.PVCRefCounts
-}
-
-func (n *NodeInfo) GetGeneration() int64 {
-	return n.Generation
-}
-
-// GetNodeDeclaredFeatures returns the declared feature set of the node
-func (n *NodeInfo) GetNodeDeclaredFeatures() ndf.FeatureSet {
-	return n.DeclaredFeatures
-}
-
-func (n *NodeInfo) GetNodeAllocatableDRAClaimState() map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState {
-	return n.NodeAllocatableDRAClaimStates
-}
-
-// NodeInfo implements KMetadata, so for example klog.KObjSlice(nodes) works
-// when nodes is a []*NodeInfo.
-var _ klog.KMetadata = &NodeInfo{}
-
-// GetName returns the name of the node wrapped by this NodeInfo object, or a meaningful nil representation if node or node name is nil.
-// This method is a part of interface KMetadata.
-func (n *NodeInfo) GetName() string {
-	if n == nil {
-		return "<nil>"
-	}
-	if n.node == nil {
-		return "<no node>"
-	}
-	return n.node.Name
-}
-
-// GetNamespace is a part of interface KMetadata. For NodeInfo it should always return an empty string, since Node is not a namespaced resource.
-func (n *NodeInfo) GetNamespace() string {
-	return ""
-}
-
-// Node returns overall information about this node.
-func (n *NodeInfo) Node() *v1.Node {
-	if n == nil {
-		return nil
-	}
-	return n.node
-}
-
-// Snapshot returns a copy of this node, same as SnapshotConcrete, but with returned type fwk.NodeInfo
-// (the purpose is to have NodeInfo implement interface fwk.NodeInfo).
-func (n *NodeInfo) Snapshot() fwk.NodeInfo {
-	return n.SnapshotConcrete()
-}
-
-// SnapshotConcrete returns a copy of this node, Except that ImageStates is copied without the Nodes field.
-func (n *NodeInfo) SnapshotConcrete() *NodeInfo {
-	clone := &NodeInfo{
-		node:                          n.node,
-		Requested:                     n.Requested.Clone(),
-		NonZeroRequested:              n.NonZeroRequested.Clone(),
-		Allocatable:                   n.Allocatable.Clone(),
-		UsedPorts:                     make(fwk.HostPortInfo),
-		ImageStates:                   make(map[string]*fwk.ImageStateSummary),
-		PVCRefCounts:                  make(map[string]int),
-		Generation:                    n.Generation,
-		DeclaredFeatures:              n.DeclaredFeatures.Clone(),
-		NodeAllocatableDRAClaimStates: make(map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState),
-	}
-	if len(n.Pods) > 0 {
-		clone.Pods = append([]fwk.PodInfo(nil), n.Pods...)
-	}
-	if len(n.UsedPorts) > 0 {
-		// HostPortInfo is a map-in-map struct
-		// make sure it's deep copied
-		for ip, portMap := range n.UsedPorts {
-			clone.UsedPorts[ip] = make(map[fwk.ProtocolPort]struct{})
-			for protocolPort, v := range portMap {
-				clone.UsedPorts[ip][protocolPort] = v
-			}
-		}
-	}
-	if len(n.PodsWithAffinity) > 0 {
-		clone.PodsWithAffinity = append([]fwk.PodInfo(nil), n.PodsWithAffinity...)
-	}
-	if len(n.PodsWithRequiredAntiAffinity) > 0 {
-		clone.PodsWithRequiredAntiAffinity = append([]fwk.PodInfo(nil), n.PodsWithRequiredAntiAffinity...)
-	}
-	if len(n.ImageStates) > 0 {
-		state := make(map[string]*fwk.ImageStateSummary, len(n.ImageStates))
-		for imageName, imageState := range n.ImageStates {
-			state[imageName] = imageState.Snapshot()
-		}
-		clone.ImageStates = state
-	}
-	for key, value := range n.PVCRefCounts {
-		clone.PVCRefCounts[key] = value
-	}
-	for key, value := range n.NodeAllocatableDRAClaimStates {
-		clone.NodeAllocatableDRAClaimStates[key] = value.Snapshot()
-	}
-	return clone
-}
-
-// String returns representation of human readable format of this NodeInfo.
-func (n *NodeInfo) String() string {
-	podKeys := make([]string, len(n.Pods))
-	for i, p := range n.Pods {
-		podKeys[i] = p.GetPod().Name
-	}
-	return fmt.Sprintf("&NodeInfo{Pods:%v, RequestedResource:%#v, NonZeroRequest: %#v, UsedPort: %#v, AllocatableResource:%#v}",
-		podKeys, n.Requested, n.NonZeroRequested, n.UsedPorts, n.Allocatable)
-}
-
-// AddPodInfo adds pod information to this NodeInfo.
-// Consider using this instead of AddPod if a PodInfo is already computed.
-func (n *NodeInfo) AddPodInfo(podInfo fwk.PodInfo) {
-	n.Pods = append(n.Pods, podInfo)
-	if podWithAffinity(podInfo.GetPod()) {
-		n.PodsWithAffinity = append(n.PodsWithAffinity, podInfo)
-	}
-	if podWithRequiredAntiAffinity(podInfo.GetPod()) {
-		n.PodsWithRequiredAntiAffinity = append(n.PodsWithRequiredAntiAffinity, podInfo)
-	}
-	n.update(podInfo, 1)
-}
-
-// AddPod is a wrapper around AddPodInfo.
-func (n *NodeInfo) AddPod(pod *v1.Pod) {
-	// ignore this err since apiserver doesn't properly validate affinity terms
-	// and we can't fix the validation for backwards compatibility.
-	podInfo, _ := NewPodInfo(pod)
-	n.AddPodInfo(podInfo)
-}
-
-func podWithAffinity(p *v1.Pod) bool {
-	affinity := p.Spec.Affinity
-	return affinity != nil && (affinity.PodAffinity != nil || affinity.PodAntiAffinity != nil)
-}
-
-func podWithRequiredAntiAffinity(p *v1.Pod) bool {
-	affinity := p.Spec.Affinity
-	return affinity != nil && affinity.PodAntiAffinity != nil &&
-		len(affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0
-}
-
-func removeFromSlice(logger klog.Logger, s []fwk.PodInfo, k string) ([]fwk.PodInfo, fwk.PodInfo) {
-	var removedPod fwk.PodInfo
-	for i := range s {
-		tmpKey, err := GetPodKey(s[i].GetPod())
-		if err != nil {
-			utilruntime.HandleErrorWithLogger(logger, err, "Cannot get pod key", "pod", klog.KObj(s[i].GetPod()))
-			continue
-		}
-		if k == tmpKey {
-			removedPod = s[i]
-			// delete the element
-			s[i] = s[len(s)-1]
-			// clear the reference to prevent potential memory leak
-			s[len(s)-1] = nil
-			s = s[:len(s)-1]
-			break
-		}
-	}
-	// resets the slices to nil so that we can do DeepEqual in unit tests.
-	if len(s) == 0 {
-		return nil, removedPod
-	}
-	return s, removedPod
-}
-
-// RemovePod subtracts pod information from this NodeInfo.
-func (n *NodeInfo) RemovePod(logger klog.Logger, pod *v1.Pod) error {
-	k, err := GetPodKey(pod)
-	if err != nil {
-		return err
-	}
-	if podWithAffinity(pod) {
-		n.PodsWithAffinity, _ = removeFromSlice(logger, n.PodsWithAffinity, k)
-	}
-	if podWithRequiredAntiAffinity(pod) {
-		n.PodsWithRequiredAntiAffinity, _ = removeFromSlice(logger, n.PodsWithRequiredAntiAffinity, k)
-	}
-
-	var removedPod fwk.PodInfo
-	if n.Pods, removedPod = removeFromSlice(logger, n.Pods, k); removedPod != nil {
-		n.update(removedPod, -1)
-		return nil
-	}
-	return fmt.Errorf("no corresponding pod %s in pods of node %s", pod.Name, n.node.Name)
-}
-
-// update node info based on the pod, and sign.
-// The sign will be set to `+1` when AddPod and to `-1` when RemovePod.
-func (n *NodeInfo) update(podInfo fwk.PodInfo, sign int64) {
-	podResource := podInfo.CalculateResource()
-	n.Requested.MilliCPU += sign * podResource.Resource.GetMilliCPU()
-	n.Requested.Memory += sign * podResource.Resource.GetMemory()
-	n.Requested.EphemeralStorage += sign * podResource.Resource.GetEphemeralStorage()
-	if n.Requested.ScalarResources == nil && len(podResource.Resource.GetScalarResources()) > 0 {
-		n.Requested.ScalarResources = map[v1.ResourceName]int64{}
-	}
-	for rName, rQuant := range podResource.Resource.GetScalarResources() {
-		n.Requested.ScalarResources[rName] += sign * rQuant
-	}
-	n.NonZeroRequested.MilliCPU += sign * podResource.Non0CPU
-	n.NonZeroRequested.Memory += sign * podResource.Non0Mem
-
-	// Consume ports when pod added or release ports when pod removed.
-	n.updateUsedPorts(podInfo.GetPod(), sign > 0)
-	n.updatePVCRefCounts(podInfo.GetPod(), sign > 0)
-
-	n.Generation = nextGeneration()
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources) {
-		n.updateNodeAllocatableDRAClaimState(podInfo, sign)
-	}
-}
-
-// updateNodeAllocatableDRAClaimState updates the NodeInfo based on DRA node allocatable resource claims in the pod.
-func (n *NodeInfo) updateNodeAllocatableDRAClaimState(podInfo fwk.PodInfo, sign int64) {
-	pod := podInfo.GetPod()
-
-	if n.NodeAllocatableDRAClaimStates == nil && len(pod.Status.NodeAllocatableResourceClaimStatuses) > 0 {
-		n.NodeAllocatableDRAClaimStates = make(map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState, len(pod.Status.NodeAllocatableResourceClaimStatuses))
-	}
-
-	for _, claimStatus := range pod.Status.NodeAllocatableResourceClaimStatuses {
-		resourceClaimNamespacedName := types.NamespacedName{
-			Namespace: pod.Namespace,
-			Name:      claimStatus.ResourceClaimName,
-		}
-
-		if _, exists := n.NodeAllocatableDRAClaimStates[resourceClaimNamespacedName]; !exists {
-			n.NodeAllocatableDRAClaimStates[resourceClaimNamespacedName] = &fwk.NodeAllocatableDRAClaimState{
-				ConsumerPods: sets.New[types.UID](),
-			}
-		}
-		state := n.NodeAllocatableDRAClaimStates[resourceClaimNamespacedName]
-
-		if sign > 0 {
-			state.ConsumerPods.Insert(pod.UID)
-		} else {
-			state.ConsumerPods.Delete(pod.UID)
-			if state.ConsumerPods.Len() == 0 {
-				delete(n.NodeAllocatableDRAClaimStates, resourceClaimNamespacedName)
-			}
-		}
-	}
-}
-
-// updateUsedPorts updates the UsedPorts of NodeInfo.
-func (n *NodeInfo) updateUsedPorts(pod *v1.Pod, add bool) {
-	for _, port := range schedutil.GetHostPorts(pod) {
-		if add {
-			n.UsedPorts.Add(port.HostIP, string(port.Protocol), port.HostPort)
-		} else {
-			n.UsedPorts.Remove(port.HostIP, string(port.Protocol), port.HostPort)
-		}
-	}
-}
-
-// updatePVCRefCounts updates the PVCRefCounts of NodeInfo.
-func (n *NodeInfo) updatePVCRefCounts(pod *v1.Pod, add bool) {
-	for _, v := range pod.Spec.Volumes {
-		if v.PersistentVolumeClaim == nil {
-			continue
-		}
-
-		key := GetNamespacedName(pod.Namespace, v.PersistentVolumeClaim.ClaimName)
-		if add {
-			n.PVCRefCounts[key] += 1
-		} else {
-			n.PVCRefCounts[key] -= 1
-			if n.PVCRefCounts[key] <= 0 {
-				delete(n.PVCRefCounts, key)
-			}
-		}
-	}
-}
-
-// SetNode sets the overall node information.
-func (n *NodeInfo) SetNode(node *v1.Node) {
-	n.node = node
-	n.Allocatable = NewResource(node.Status.Allocatable)
-	if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) {
-		// Use TryMap rather than Map here in case the node has unknown features. Since we're only
-		// concerned with matching known features to the node, there is no risk to discarding
-		// unknown features.
-		n.DeclaredFeatures = ndf.DefaultFramework.TryMap(node.Status.DeclaredFeatures)
-	}
-	n.Generation = nextGeneration()
-}
-
-// RemoveNode removes the node object, leaving all other tracking information.
-func (n *NodeInfo) RemoveNode() {
-	n.node = nil
-	n.Generation = nextGeneration()
-}
-
-// nextGeneration: Let's make sure history never forgets the name...
-// Increments the generation number monotonically ensuring that generation numbers never collide.
-// Collision of the generation numbers would be particularly problematic if a node was deleted and
-// added back with the same name. See issue#63262.
-func nextGeneration() int64 {
-	return atomic.AddInt64(&generation, 1)
+// IsWildCard returns true if ClusterEvent follows WildCard semantics
+func (ce ClusterEvent) IsWildCard() bool {
+	return ce.Resource == WildCard && ce.ActionType == All
 }
 
 // QueuedPodInfo is a Pod wrapper with additional information related to
@@ -557,106 +92,16 @@ type QueuedPodInfo struct {
 	*PodInfo
 	// The time pod added to the scheduling queue.
 	Timestamp time.Time
-	// Number of all schedule attempts before successfully scheduled.
+	// Number of schedule attempts before successfully scheduled.
 	// It's used to record the # attempts metric.
 	Attempts int
-	// BackoffExpiration is the time when the Pod will complete its backoff.
-	// If the SchedulerPopFromBackoffQ feature is enabled, the value is aligned to the backoff ordering window.
-	// Then, two Pods with the same BackoffExpiration (time bucket) are ordered by priority and eventually the timestamp,
-	// to make sure popping from the backoffQ considers priority of pods that are close to the expiration time.
-	BackoffExpiration time.Time
-	// The total number of the scheduling attempts that this Pod gets unschedulable.
-	// Basically it equals Attempts, but when the Pod fails with the Error status (e.g., the network error),
-	// this count won't be incremented.
-	// It's used to calculate the backoff time this Pod is obliged to get before retrying.
-	UnschedulableCount int
-	// The number of the error status that this Pod gets sequentially.
-	// This count is reset when the Pod gets another status than Error.
-	//
-	// If the error status is returned (e.g., kube-apiserver is unstable), we don't want to immediately retry the Pod and hence need a backoff retry mechanism
-	// because that might push more burden to the kube-apiserver.
-	// But, we don't want to calculate the backoff time in the same way as the normal unschedulable reason
-	// since the purpose is different; the backoff for a unschedulable status etc is for the punishment of wasting the scheduling cycles,
-	// whereas the backoff for the error status is for the protection of the kube-apiserver.
-	// That's why we need to distinguish ConsecutiveErrorsCount for the error status and UnschedulableCount for the unschedulable status.
-	// See https://github.com/kubernetes/kubernetes/issues/128744 for the discussion.
-	ConsecutiveErrorsCount int
-	// WasFlushedFromUnschedulable tracks whether this pod was most recently moved to activeQ
-	// by the periodic flush from unschedulablePods due to timeout (rather than by an event).
-	// This is used to detect if the pod becomes schedulable soon after flush, which may
-	// indicate queueing hint misconfigurations or event handling bugs.
-	// This flag is cleared when the pod returns to the queue for any reason.
-	WasFlushedFromUnschedulable bool
 	// The time when the pod is added to the queue for the first time. The pod may be added
 	// back to the queue multiple times before it's successfully scheduled.
 	// It shouldn't be updated once initialized. It's used to record the e2e scheduling
 	// latency for a pod.
-	InitialAttemptTimestamp *time.Time
-	// UnschedulablePlugins records the plugin names that the Pod failed with Unschedulable or UnschedulableAndUnresolvable status
-	// at specific extension points: PreFilter, Filter, Reserve, or Permit (WaitOnPermit).
-	// If Pods are rejected at other extension points,
-	// they're assumed to be unexpected errors (e.g., temporal network issue, plugin implementation issue, etc)
-	// and retried soon after a backoff period.
-	// That is because such failures could be solved regardless of incoming cluster events (registered in EventsToRegister).
-	UnschedulablePlugins sets.Set[string]
-	// PendingPlugins records the plugin names that the Pod failed with Pending status.
-	PendingPlugins sets.Set[string]
-	// GatingPlugin records the plugin name that gated the Pod at PreEnqueue.
-	GatingPlugin string
-	// GatingPluginEvents records the events registered by the plugin that gated the Pod at PreEnqueue.
-	// We have it as a cache purpose to avoid re-computing which event(s) might ungate the Pod.
-	GatingPluginEvents []fwk.ClusterEvent
-	// PodSignature for opportunistic batching
-	PodSignature fwk.PodSignature
-}
-
-func (pqi *QueuedPodInfo) GetPodInfo() fwk.PodInfo {
-	return pqi.PodInfo
-}
-
-func (pqi *QueuedPodInfo) GetTimestamp() time.Time {
-	return pqi.Timestamp
-}
-
-func (pqi *QueuedPodInfo) GetAttempts() int {
-	return pqi.Attempts
-}
-
-func (pqi *QueuedPodInfo) GetBackoffExpiration() time.Time {
-	return pqi.BackoffExpiration
-}
-
-func (pqi *QueuedPodInfo) GetUnschedulableCount() int {
-	return pqi.UnschedulableCount
-}
-
-func (pqi *QueuedPodInfo) GetConsecutiveErrorsCount() int {
-	return pqi.ConsecutiveErrorsCount
-}
-
-func (pqi *QueuedPodInfo) GetInitialAttemptTimestamp() *time.Time {
-	return pqi.InitialAttemptTimestamp
-}
-
-func (pqi *QueuedPodInfo) GetUnschedulablePlugins() sets.Set[string] {
-	return pqi.UnschedulablePlugins
-}
-
-func (pqi *QueuedPodInfo) GetPendingPlugins() sets.Set[string] {
-	return pqi.PendingPlugins
-}
-
-func (pqi *QueuedPodInfo) GetGatingPlugin() string {
-	return pqi.GatingPlugin
-}
-
-func (pqi *QueuedPodInfo) GetGatingPluginEvents() []fwk.ClusterEvent {
-	return pqi.GatingPluginEvents
-}
-
-// Gated returns true if the pod is gated by any plugin.
-func (pqi *QueuedPodInfo) Gated() bool {
-	return pqi.GatingPlugin != ""
+	InitialAttemptTimestamp time.Time
+	// If a Pod failed in a scheduling cycle, record the plugin names it failed by.
+	UnschedulablePlugins sets.String
 }
 
 // DeepCopy returns a deep copy of the QueuedPodInfo object.
@@ -665,67 +110,8 @@ func (pqi *QueuedPodInfo) DeepCopy() *QueuedPodInfo {
 		PodInfo:                 pqi.PodInfo.DeepCopy(),
 		Timestamp:               pqi.Timestamp,
 		Attempts:                pqi.Attempts,
-		UnschedulableCount:      pqi.UnschedulableCount,
 		InitialAttemptTimestamp: pqi.InitialAttemptTimestamp,
-		UnschedulablePlugins:    pqi.UnschedulablePlugins.Clone(),
-		BackoffExpiration:       pqi.BackoffExpiration,
-		GatingPlugin:            pqi.GatingPlugin,
-		GatingPluginEvents:      slices.Clone(pqi.GatingPluginEvents),
-		PendingPlugins:          pqi.PendingPlugins.Clone(),
-		ConsecutiveErrorsCount:  pqi.ConsecutiveErrorsCount,
-		PodSignature:            pqi.PodSignature,
 	}
-}
-
-// Update updates the pod in QueuedPodInfo and clears the cached PodSignature,
-// since the updated pod may no longer match the signature computed for the previous version.
-func (pqi *QueuedPodInfo) Update(pod *v1.Pod) error {
-	pqi.PodSignature = nil
-	return pqi.PodInfo.Update(pod)
-}
-
-// ClearRejectorPlugins clears the plugin-related fields that track why a pod
-// was rejected in a previous scheduling attempt.
-func (pqi *QueuedPodInfo) ClearRejectorPlugins() {
-	pqi.UnschedulablePlugins.Clear()
-	pqi.PendingPlugins.Clear()
-	pqi.GatingPlugin = ""
-	pqi.GatingPluginEvents = nil
-}
-
-// QueuedPodGroupInfo is a PodGroupInfo wrapper with additional information related to
-// the pod group's status in the scheduling queue and stores all queued pods from that pod group.
-type QueuedPodGroupInfo struct {
-	*PodGroupInfo
-	// QueuedPodInfos are the pod group's pods that are currently queued.
-	// The order of the pods is deterministic and based on the priority and InitialAttemptTimestamp.
-	QueuedPodInfos []*QueuedPodInfo
-}
-
-// PodGroupInfo is a wrapper around the PodGroup API object together with a list of pods that belong to the pod group.
-// Typically used as an input to pod group scheduling cycle plugins.
-type PodGroupInfo struct {
-	// Namespace is a namespace of this pod group.
-	Namespace string
-	// Name is a name of this pod group.
-	Name string
-	// UnscheduledPods are pods that are currently being considered for scheduling.
-	// It can be useful to also retrieve the scheduled (assumed or assigned) pods.
-	// PodGroupManager.PodGroupState can be used for that.
-	// The order of the pods is deterministic and based on signature, priority and timestamp.
-	UnscheduledPods []*v1.Pod
-}
-
-func (pgi *PodGroupInfo) GetName() string {
-	return pgi.Name
-}
-
-func (pgi *PodGroupInfo) GetNamespace() string {
-	return pgi.Namespace
-}
-
-func (pgi *PodGroupInfo) GetUnscheduledPods() []*v1.Pod {
-	return pgi.UnscheduledPods
 }
 
 // PodInfo is a wrapper to a Pod with additional pre-computed information to
@@ -733,39 +119,10 @@ func (pgi *PodGroupInfo) GetUnscheduledPods() []*v1.Pod {
 // inter-pod affinity selectors).
 type PodInfo struct {
 	Pod                        *v1.Pod
-	RequiredAffinityTerms      []fwk.AffinityTerm
-	RequiredAntiAffinityTerms  []fwk.AffinityTerm
-	PreferredAffinityTerms     []fwk.WeightedAffinityTerm
-	PreferredAntiAffinityTerms []fwk.WeightedAffinityTerm
-	// cachedResource contains precomputed resources for Pod (podResource).
-	// The value can change only if InPlacePodVerticalScaling is enabled.
-	// In that case, the whole PodInfo object is recreated (for assigned pods in cache).
-	// cachedResource contains a podResource, computed when adding a scheduled pod to NodeInfo.
-	// When removing a pod from a NodeInfo, i.e. finding victims for preemption or removing a pod from a cluster,
-	// cachedResource is used instead, what provides a noticeable performance boost.
-	// Note: cachedResource field shouldn't be accessed directly.
-	// Use calculateResource method to obtain it instead.
-	cachedResource *fwk.PodResource
-}
-
-func (pi *PodInfo) GetPod() *v1.Pod {
-	return pi.Pod
-}
-
-func (pi *PodInfo) GetRequiredAffinityTerms() []fwk.AffinityTerm {
-	return pi.RequiredAffinityTerms
-}
-
-func (pi *PodInfo) GetRequiredAntiAffinityTerms() []fwk.AffinityTerm {
-	return pi.RequiredAntiAffinityTerms
-}
-
-func (pi *PodInfo) GetPreferredAffinityTerms() []fwk.WeightedAffinityTerm {
-	return pi.PreferredAffinityTerms
-}
-
-func (pi *PodInfo) GetPreferredAntiAffinityTerms() []fwk.WeightedAffinityTerm {
-	return pi.PreferredAntiAffinityTerms
+	RequiredAffinityTerms      []AffinityTerm
+	RequiredAntiAffinityTerms  []AffinityTerm
+	PreferredAffinityTerms     []WeightedAffinityTerm
+	PreferredAntiAffinityTerms []WeightedAffinityTerm
 }
 
 // DeepCopy returns a deep copy of the PodInfo object.
@@ -776,7 +133,6 @@ func (pi *PodInfo) DeepCopy() *PodInfo {
 		RequiredAntiAffinityTerms:  pi.RequiredAntiAffinityTerms,
 		PreferredAffinityTerms:     pi.PreferredAffinityTerms,
 		PreferredAntiAffinityTerms: pi.PreferredAntiAffinityTerms,
-		cachedResource:             pi.cachedResource,
 	}
 }
 
@@ -802,20 +158,20 @@ func (pi *PodInfo) Update(pod *v1.Pod) error {
 
 	// Attempt to parse the affinity terms
 	var parseErrs []error
-	requiredAffinityTerms, err := fwk.GetAffinityTerms(pod, fwk.GetPodAffinityTerms(pod.Spec.Affinity))
+	requiredAffinityTerms, err := getAffinityTerms(pod, getPodAffinityTerms(pod.Spec.Affinity))
 	if err != nil {
 		parseErrs = append(parseErrs, fmt.Errorf("requiredAffinityTerms: %w", err))
 	}
-	requiredAntiAffinityTerms, err := fwk.GetAffinityTerms(pod,
-		fwk.GetPodAntiAffinityTerms(pod.Spec.Affinity))
+	requiredAntiAffinityTerms, err := getAffinityTerms(pod,
+		getPodAntiAffinityTerms(pod.Spec.Affinity))
 	if err != nil {
 		parseErrs = append(parseErrs, fmt.Errorf("requiredAntiAffinityTerms: %w", err))
 	}
-	weightedAffinityTerms, err := fwk.GetWeightedAffinityTerms(pod, preferredAffinityTerms)
+	weightedAffinityTerms, err := getWeightedAffinityTerms(pod, preferredAffinityTerms)
 	if err != nil {
 		parseErrs = append(parseErrs, fmt.Errorf("preferredAffinityTerms: %w", err))
 	}
-	weightedAntiAffinityTerms, err := fwk.GetWeightedAffinityTerms(pod, preferredAntiAffinityTerms)
+	weightedAntiAffinityTerms, err := getWeightedAffinityTerms(pod, preferredAntiAffinityTerms)
 	if err != nil {
 		parseErrs = append(parseErrs, fmt.Errorf("preferredAntiAffinityTerms: %w", err))
 	}
@@ -825,66 +181,35 @@ func (pi *PodInfo) Update(pod *v1.Pod) error {
 	pi.RequiredAntiAffinityTerms = requiredAntiAffinityTerms
 	pi.PreferredAffinityTerms = weightedAffinityTerms
 	pi.PreferredAntiAffinityTerms = weightedAntiAffinityTerms
-	pi.cachedResource = nil
 	return utilerrors.NewAggregate(parseErrs)
 }
 
-func (pi *PodInfo) CalculateResource() fwk.PodResource {
-	if pi.cachedResource != nil {
-		return *pi.cachedResource
-	}
-	inPlacePodVerticalScalingEnabled := utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling)
-	podLevelResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources)
-	inPlacePodLevelResourcesVerticalScalingEnabled := utilfeature.DefaultMutableFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling)
-	nodeAllocatableResourcesDRAEnabled := utilfeature.DefaultFeatureGate.Enabled(features.DRANodeAllocatableResources)
-
-	requests := resourcehelper.PodRequests(pi.Pod, resourcehelper.PodResourcesOptions{
-		UseStatusResources: inPlacePodVerticalScalingEnabled,
-		InPlacePodLevelResourcesVerticalScalingEnabled: inPlacePodLevelResourcesVerticalScalingEnabled,
-		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
-		SkipPodLevelResources:                    !podLevelResourcesEnabled,
-		UseDRANodeAllocatableResourceClaimStatus: nodeAllocatableResourcesDRAEnabled,
-	})
-	isPodLevelResourcesSet := podLevelResourcesEnabled && resourcehelper.IsPodLevelRequestsSet(pi.Pod)
-	nonMissingContainerRequests := getNonMissingContainerRequests(requests, isPodLevelResourcesSet)
-	non0Requests := requests
-	if len(nonMissingContainerRequests) > 0 {
-		non0Requests = resourcehelper.PodRequests(pi.Pod, resourcehelper.PodResourcesOptions{
-			UseStatusResources: inPlacePodVerticalScalingEnabled,
-			InPlacePodLevelResourcesVerticalScalingEnabled: inPlacePodLevelResourcesVerticalScalingEnabled,
-			// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
-			SkipPodLevelResources:                    !podLevelResourcesEnabled,
-			NonMissingContainerRequests:              nonMissingContainerRequests,
-			UseDRANodeAllocatableResourceClaimStatus: nodeAllocatableResourcesDRAEnabled,
-		})
-	}
-	non0CPU := non0Requests[v1.ResourceCPU]
-	non0Mem := non0Requests[v1.ResourceMemory]
-
-	var res Resource
-	res.Add(requests)
-	podResource := fwk.PodResource{
-		Resource: &res,
-		Non0CPU:  non0CPU.MilliValue(),
-		Non0Mem:  non0Mem.Value(),
-	}
-	pi.cachedResource = &podResource
-	return podResource
+// AffinityTerm is a processed version of v1.PodAffinityTerm.
+type AffinityTerm struct {
+	Namespaces        sets.String
+	Selector          labels.Selector
+	TopologyKey       string
+	NamespaceSelector labels.Selector
 }
 
-// ExtenderName is a fake plugin name put in UnschedulablePlugins when Extender rejected some Nodes.
-const ExtenderName = "Extender"
+// Matches returns true if the pod matches the label selector and namespaces or namespace selector.
+func (at *AffinityTerm) Matches(pod *v1.Pod, nsLabels labels.Set) bool {
+	if at.Namespaces.Has(pod.Namespace) || at.NamespaceSelector.Matches(nsLabels) {
+		return at.Selector.Matches(labels.Set(pod.Labels))
+	}
+	return false
+}
+
+// WeightedAffinityTerm is a "processed" representation of v1.WeightedAffinityTerm.
+type WeightedAffinityTerm struct {
+	AffinityTerm
+	Weight int32
+}
 
 // Diagnosis records the details to diagnose a scheduling failure.
 type Diagnosis struct {
-	// NodeToStatus records the status of nodes and generic status for absent ones.
-	// if they're rejected in PreFilter (via PreFilterResult) or Filter plugins.
-	// Nodes that pass PreFilter/Filter plugins are not included in this map.
-	NodeToStatus *NodeToStatus
-	// UnschedulablePlugins are plugins that returns Unschedulable or UnschedulableAndUnresolvable.
-	UnschedulablePlugins sets.Set[string]
-	// UnschedulablePlugins are plugins that returns Pending.
-	PendingPlugins sets.Set[string]
+	NodeToStatusMap      NodeToStatusMap
+	UnschedulablePlugins sets.String
 	// PreFilterMsg records the messages returned from PreFilter plugins.
 	PreFilterMsg string
 	// PostFilterMsg records the messages returned from PostFilter plugins.
@@ -901,79 +226,96 @@ type FitError struct {
 const (
 	// NoNodeAvailableMsg is used to format message when no nodes available.
 	NoNodeAvailableMsg = "0/%v nodes are available"
+	// SeparatorFormat is used to separate PreFilterMsg, FilterMsg and PostFilterMsg.
+	SeparatorFormat = " %v."
 )
-
-func (d *Diagnosis) AddPluginStatus(sts *fwk.Status) {
-	if sts.Plugin() == "" {
-		return
-	}
-	if sts.IsRejected() {
-		if d.UnschedulablePlugins == nil {
-			d.UnschedulablePlugins = sets.New[string]()
-		}
-		d.UnschedulablePlugins.Insert(sts.Plugin())
-	}
-	if sts.Code() == fwk.Pending {
-		if d.PendingPlugins == nil {
-			d.PendingPlugins = sets.New[string]()
-		}
-		d.PendingPlugins.Insert(sts.Plugin())
-	}
-}
 
 // Error returns detailed information of why the pod failed to fit on each node.
 // A message format is "0/X nodes are available: <PreFilterMsg>. <FilterMsg>. <PostFilterMsg>."
 func (f *FitError) Error() string {
+	reasons := make(map[string]int)
+	for _, status := range f.Diagnosis.NodeToStatusMap {
+		for _, reason := range status.Reasons() {
+			reasons[reason]++
+		}
+	}
+
 	reasonMsg := fmt.Sprintf(NoNodeAvailableMsg+":", f.NumAllNodes)
+	// Add the messages from PreFilter plugins to reasonMsg.
 	preFilterMsg := f.Diagnosis.PreFilterMsg
 	if preFilterMsg != "" {
-		// PreFilter plugin returns unschedulable.
-		// Add the messages from PreFilter plugins to reasonMsg.
-		reasonMsg += fmt.Sprintf(" %v.", preFilterMsg)
+		reasonMsg += fmt.Sprintf(SeparatorFormat, preFilterMsg)
 	}
-
-	if preFilterMsg == "" {
-		// the scheduling cycle went through PreFilter extension point successfully.
-		//
-		// When the prefilter plugin returns unschedulable,
-		// the scheduling framework inserts the same unschedulable status to all nodes in NodeToStatusReader.
-		// So, we shouldn't add the message from NodeToStatusReader when the PreFilter failed.
-		// Otherwise, we will have duplicated reasons in the error message.
-		reasons := make(map[string]int)
-		f.Diagnosis.NodeToStatus.ForEachExplicitNode(func(_ string, status *fwk.Status) {
-			for _, reason := range status.Reasons() {
-				reasons[reason]++
-			}
-		})
-		if f.Diagnosis.NodeToStatus.Len() < f.NumAllNodes {
-			// Adding predefined reasons for nodes that are absent in NodeToStatusReader
-			for _, reason := range f.Diagnosis.NodeToStatus.AbsentNodesStatus().Reasons() {
-				reasons[reason] += f.NumAllNodes - f.Diagnosis.NodeToStatus.Len()
-			}
+	sortReasonsHistogram := func() []string {
+		var reasonStrings []string
+		for k, v := range reasons {
+			reasonStrings = append(reasonStrings, fmt.Sprintf("%v %v", v, k))
 		}
-
-		sortReasonsHistogram := func() []string {
-			var reasonStrings []string
-			for k, v := range reasons {
-				reasonStrings = append(reasonStrings, fmt.Sprintf("%v %v", v, k))
-			}
-			sort.Strings(reasonStrings)
-			return reasonStrings
-		}
-		sortedFilterMsg := sortReasonsHistogram()
-		if len(sortedFilterMsg) != 0 {
-			reasonMsg += fmt.Sprintf(" %v.", strings.Join(sortedFilterMsg, ", "))
-		}
+		sort.Strings(reasonStrings)
+		return reasonStrings
 	}
-
+	sortedFilterMsg := sortReasonsHistogram()
+	if len(sortedFilterMsg) != 0 {
+		reasonMsg += fmt.Sprintf(SeparatorFormat, strings.Join(sortedFilterMsg, ", "))
+	}
 	// Add the messages from PostFilter plugins to reasonMsg.
-	// We can add this message regardless of whether the scheduling cycle fails at PreFilter or Filter
-	// since we may run PostFilter (if enabled) in both cases.
 	postFilterMsg := f.Diagnosis.PostFilterMsg
 	if postFilterMsg != "" {
-		reasonMsg += fmt.Sprintf(" %v", postFilterMsg)
+		reasonMsg += fmt.Sprintf(SeparatorFormat, postFilterMsg)
 	}
 	return reasonMsg
+}
+
+func newAffinityTerm(pod *v1.Pod, term *v1.PodAffinityTerm) (*AffinityTerm, error) {
+	selector, err := metav1.LabelSelectorAsSelector(term.LabelSelector)
+	if err != nil {
+		return nil, err
+	}
+
+	namespaces := getNamespacesFromPodAffinityTerm(pod, term)
+	nsSelector, err := metav1.LabelSelectorAsSelector(term.NamespaceSelector)
+	if err != nil {
+		return nil, err
+	}
+
+	return &AffinityTerm{Namespaces: namespaces, Selector: selector, TopologyKey: term.TopologyKey, NamespaceSelector: nsSelector}, nil
+}
+
+// getAffinityTerms receives a Pod and affinity terms and returns the namespaces and
+// selectors of the terms.
+func getAffinityTerms(pod *v1.Pod, v1Terms []v1.PodAffinityTerm) ([]AffinityTerm, error) {
+	if v1Terms == nil {
+		return nil, nil
+	}
+
+	var terms []AffinityTerm
+	for i := range v1Terms {
+		t, err := newAffinityTerm(pod, &v1Terms[i])
+		if err != nil {
+			// We get here if the label selector failed to process
+			return nil, err
+		}
+		terms = append(terms, *t)
+	}
+	return terms, nil
+}
+
+// getWeightedAffinityTerms returns the list of processed affinity terms.
+func getWeightedAffinityTerms(pod *v1.Pod, v1Terms []v1.WeightedPodAffinityTerm) ([]WeightedAffinityTerm, error) {
+	if v1Terms == nil {
+		return nil, nil
+	}
+
+	var terms []WeightedAffinityTerm
+	for i := range v1Terms {
+		t, err := newAffinityTerm(pod, &v1Terms[i].PodAffinityTerm)
+		if err != nil {
+			// We get here if the label selector failed to process
+			return nil, err
+		}
+		terms = append(terms, WeightedAffinityTerm{AffinityTerm: *t, Weight: v1Terms[i].Weight})
+	}
+	return terms, nil
 }
 
 // NewPodInfo returns a new PodInfo.
@@ -983,9 +325,104 @@ func NewPodInfo(pod *v1.Pod) (*PodInfo, error) {
 	return pInfo, err
 }
 
+func getPodAffinityTerms(affinity *v1.Affinity) (terms []v1.PodAffinityTerm) {
+	if affinity != nil && affinity.PodAffinity != nil {
+		if len(affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
+			terms = affinity.PodAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		}
+		// TODO: Uncomment this block when implement RequiredDuringSchedulingRequiredDuringExecution.
+		//if len(affinity.PodAffinity.RequiredDuringSchedulingRequiredDuringExecution) != 0 {
+		//	terms = append(terms, affinity.PodAffinity.RequiredDuringSchedulingRequiredDuringExecution...)
+		//}
+	}
+	return terms
+}
+
+func getPodAntiAffinityTerms(affinity *v1.Affinity) (terms []v1.PodAffinityTerm) {
+	if affinity != nil && affinity.PodAntiAffinity != nil {
+		if len(affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0 {
+			terms = affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
+		}
+		// TODO: Uncomment this block when implement RequiredDuringSchedulingRequiredDuringExecution.
+		//if len(affinity.PodAntiAffinity.RequiredDuringSchedulingRequiredDuringExecution) != 0 {
+		//	terms = append(terms, affinity.PodAntiAffinity.RequiredDuringSchedulingRequiredDuringExecution...)
+		//}
+	}
+	return terms
+}
+
+// returns a set of names according to the namespaces indicated in podAffinityTerm.
+// If namespaces is empty it considers the given pod's namespace.
+func getNamespacesFromPodAffinityTerm(pod *v1.Pod, podAffinityTerm *v1.PodAffinityTerm) sets.String {
+	names := sets.String{}
+	if len(podAffinityTerm.Namespaces) == 0 && podAffinityTerm.NamespaceSelector == nil {
+		names.Insert(pod.Namespace)
+	} else {
+		names.Insert(podAffinityTerm.Namespaces...)
+	}
+	return names
+}
+
+// ImageStateSummary provides summarized information about the state of an image.
+type ImageStateSummary struct {
+	// Size of the image
+	Size int64
+	// Used to track how many nodes have this image
+	NumNodes int
+}
+
+// NodeInfo is node level aggregated information.
+type NodeInfo struct {
+	// Overall node information.
+	node *v1.Node
+
+	// Pods running on the node.
+	Pods []*PodInfo
+
+	// The subset of pods with affinity.
+	PodsWithAffinity []*PodInfo
+
+	// The subset of pods with required anti-affinity.
+	PodsWithRequiredAntiAffinity []*PodInfo
+
+	// Ports allocated on the node.
+	UsedPorts HostPortInfo
+
+	// Total requested resources of all pods on this node. This includes assumed
+	// pods, which scheduler has sent for binding, but may not be scheduled yet.
+	Requested *Resource
+	// Total requested resources of all pods on this node with a minimum value
+	// applied to each container's CPU and memory requests. This does not reflect
+	// the actual resource requests for this node, but is used to avoid scheduling
+	// many zero-request pods onto one node.
+	NonZeroRequested *Resource
+	// We store allocatedResources (which is Node.Status.Allocatable.*) explicitly
+	// as int64, to avoid conversions and accessing map.
+	Allocatable *Resource
+
+	// ImageStates holds the entry of an image if and only if this image is on the node. The entry can be used for
+	// checking an image's existence and advanced usage (e.g., image locality scheduling policy) based on the image
+	// state information.
+	ImageStates map[string]*ImageStateSummary
+
+	// PVCRefCounts contains a mapping of PVC names to the number of pods on the node using it.
+	// Keys are in the format "namespace/name".
+	PVCRefCounts map[string]int
+
+	// Whenever NodeInfo changes, generation is bumped.
+	// This is used to avoid cloning it if the object didn't change.
+	Generation int64
+}
+
+// nextGeneration: Let's make sure history never forgets the name...
+// Increments the generation number monotonically ensuring that generation numbers never collide.
+// Collision of the generation numbers would be particularly problematic if a node was deleted and
+// added back with the same name. See issue#63262.
+func nextGeneration() int64 {
+	return atomic.AddInt64(&generation, 1)
+}
+
 // Resource is a collection of compute resource.
-// Implementation is separate from interface fwk.Resource, because implementation of functions Add and SetMaxResource
-// depends on internal scheduler util functions.
 type Resource struct {
 	MilliCPU         int64
 	Memory           int64
@@ -995,26 +432,6 @@ type Resource struct {
 	AllowedPodNumber int
 	// ScalarResources
 	ScalarResources map[v1.ResourceName]int64
-}
-
-func (r *Resource) GetMilliCPU() int64 {
-	return r.MilliCPU
-}
-
-func (r *Resource) GetMemory() int64 {
-	return r.Memory
-}
-
-func (r *Resource) GetEphemeralStorage() int64 {
-	return r.EphemeralStorage
-}
-
-func (r *Resource) GetAllowedPodNumber() int {
-	return r.AllowedPodNumber
-}
-
-func (r *Resource) GetScalarResources() map[v1.ResourceName]int64 {
-	return r.ScalarResources
 }
 
 // NewResource creates a Resource from ResourceList
@@ -1057,7 +474,7 @@ func (r *Resource) Clone() *Resource {
 		EphemeralStorage: r.EphemeralStorage,
 	}
 	if r.ScalarResources != nil {
-		res.ScalarResources = make(map[v1.ResourceName]int64, len(r.ScalarResources))
+		res.ScalarResources = make(map[v1.ResourceName]int64)
 		for k, v := range r.ScalarResources {
 			res.ScalarResources[k] = v
 		}
@@ -1106,14 +523,13 @@ func (r *Resource) SetMaxResource(rl v1.ResourceList) {
 // the returned object.
 func NewNodeInfo(pods ...*v1.Pod) *NodeInfo {
 	ni := &NodeInfo{
-		Requested:                     &Resource{},
-		NonZeroRequested:              &Resource{},
-		Allocatable:                   &Resource{},
-		Generation:                    nextGeneration(),
-		UsedPorts:                     make(fwk.HostPortInfo),
-		ImageStates:                   make(map[string]*fwk.ImageStateSummary),
-		PVCRefCounts:                  make(map[string]int),
-		NodeAllocatableDRAClaimStates: make(map[types.NamespacedName]*fwk.NodeAllocatableDRAClaimState),
+		Requested:        &Resource{},
+		NonZeroRequested: &Resource{},
+		Allocatable:      &Resource{},
+		Generation:       nextGeneration(),
+		UsedPorts:        make(HostPortInfo),
+		ImageStates:      make(map[string]*ImageStateSummary),
+		PVCRefCounts:     make(map[string]int),
 	}
 	for _, pod := range pods {
 		ni.AddPod(pod)
@@ -1121,55 +537,261 @@ func NewNodeInfo(pods ...*v1.Pod) *NodeInfo {
 	return ni
 }
 
-// getNonMissingContainerRequests returns the default non-zero CPU and memory
-// requests for a container that the scheduler uses when container-level and
-// pod-level requests are not set for a resource. It returns a ResourceList that
-// includes these default non-zero requests, which are essential for the
-// scheduler to function correctly.
-// The method's behavior depends on whether pod-level resources are set or not:
-// 1. When the pod level resources are not set, the method returns a ResourceList
-// with the following defaults:
-//   - CPU: schedutil.DefaultMilliCPURequest
-//   - Memory: schedutil.DefaultMemoryRequest
-//
-// These defaults ensure that each container has a minimum resource request,
-// allowing the scheduler to aggregate these requests and find a suitable node
-// for the pod.
-//
-// 2. When the pod level resources are set, if a CPU or memory request is
-// missing at the container-level *and* at the pod-level, the corresponding
-// default value (schedutil.DefaultMilliCPURequest or schedutil.DefaultMemoryRequest)
-// is included in the returned ResourceList.
-// Note that these default values are not set in the Pod object itself, they are only used
-// by the scheduler during node selection.
-func getNonMissingContainerRequests(requests v1.ResourceList, podLevelResourcesSet bool) v1.ResourceList {
-	if !podLevelResourcesSet {
-		return v1.ResourceList{
-			v1.ResourceCPU:    *resource.NewMilliQuantity(schedutil.DefaultMilliCPURequest, resource.DecimalSI),
-			v1.ResourceMemory: *resource.NewQuantity(schedutil.DefaultMemoryRequest, resource.DecimalSI),
+// Node returns overall information about this node.
+func (n *NodeInfo) Node() *v1.Node {
+	if n == nil {
+		return nil
+	}
+	return n.node
+}
+
+// Clone returns a copy of this node.
+func (n *NodeInfo) Clone() *NodeInfo {
+	clone := &NodeInfo{
+		node:             n.node,
+		Requested:        n.Requested.Clone(),
+		NonZeroRequested: n.NonZeroRequested.Clone(),
+		Allocatable:      n.Allocatable.Clone(),
+		UsedPorts:        make(HostPortInfo),
+		ImageStates:      n.ImageStates,
+		PVCRefCounts:     make(map[string]int),
+		Generation:       n.Generation,
+	}
+	if len(n.Pods) > 0 {
+		clone.Pods = append([]*PodInfo(nil), n.Pods...)
+	}
+	if len(n.UsedPorts) > 0 {
+		// HostPortInfo is a map-in-map struct
+		// make sure it's deep copied
+		for ip, portMap := range n.UsedPorts {
+			clone.UsedPorts[ip] = make(map[ProtocolPort]struct{})
+			for protocolPort, v := range portMap {
+				clone.UsedPorts[ip][protocolPort] = v
+			}
+		}
+	}
+	if len(n.PodsWithAffinity) > 0 {
+		clone.PodsWithAffinity = append([]*PodInfo(nil), n.PodsWithAffinity...)
+	}
+	if len(n.PodsWithRequiredAntiAffinity) > 0 {
+		clone.PodsWithRequiredAntiAffinity = append([]*PodInfo(nil), n.PodsWithRequiredAntiAffinity...)
+	}
+	for key, value := range n.PVCRefCounts {
+		clone.PVCRefCounts[key] = value
+	}
+	return clone
+}
+
+// String returns representation of human readable format of this NodeInfo.
+func (n *NodeInfo) String() string {
+	podKeys := make([]string, len(n.Pods))
+	for i, p := range n.Pods {
+		podKeys[i] = p.Pod.Name
+	}
+	return fmt.Sprintf("&NodeInfo{Pods:%v, RequestedResource:%#v, NonZeroRequest: %#v, UsedPort: %#v, AllocatableResource:%#v}",
+		podKeys, n.Requested, n.NonZeroRequested, n.UsedPorts, n.Allocatable)
+}
+
+// AddPodInfo adds pod information to this NodeInfo.
+// Consider using this instead of AddPod if a PodInfo is already computed.
+func (n *NodeInfo) AddPodInfo(podInfo *PodInfo) {
+	n.Pods = append(n.Pods, podInfo)
+	if podWithAffinity(podInfo.Pod) {
+		n.PodsWithAffinity = append(n.PodsWithAffinity, podInfo)
+	}
+	if podWithRequiredAntiAffinity(podInfo.Pod) {
+		n.PodsWithRequiredAntiAffinity = append(n.PodsWithRequiredAntiAffinity, podInfo)
+	}
+	n.update(podInfo.Pod, 1)
+}
+
+// AddPod is a wrapper around AddPodInfo.
+func (n *NodeInfo) AddPod(pod *v1.Pod) {
+	// ignore this err since apiserver doesn't properly validate affinity terms
+	// and we can't fix the validation for backwards compatibility.
+	podInfo, _ := NewPodInfo(pod)
+	n.AddPodInfo(podInfo)
+}
+
+func podWithAffinity(p *v1.Pod) bool {
+	affinity := p.Spec.Affinity
+	return affinity != nil && (affinity.PodAffinity != nil || affinity.PodAntiAffinity != nil)
+}
+
+func podWithRequiredAntiAffinity(p *v1.Pod) bool {
+	affinity := p.Spec.Affinity
+	return affinity != nil && affinity.PodAntiAffinity != nil &&
+		len(affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution) != 0
+}
+
+func removeFromSlice(s []*PodInfo, k string) []*PodInfo {
+	for i := range s {
+		k2, err := GetPodKey(s[i].Pod)
+		if err != nil {
+			klog.ErrorS(err, "Cannot get pod key", "pod", klog.KObj(s[i].Pod))
+			continue
+		}
+		if k == k2 {
+			// delete the element
+			s[i] = s[len(s)-1]
+			s = s[:len(s)-1]
+			break
+		}
+	}
+	return s
+}
+
+// RemovePod subtracts pod information from this NodeInfo.
+func (n *NodeInfo) RemovePod(pod *v1.Pod) error {
+	k, err := GetPodKey(pod)
+	if err != nil {
+		return err
+	}
+	if podWithAffinity(pod) {
+		n.PodsWithAffinity = removeFromSlice(n.PodsWithAffinity, k)
+	}
+	if podWithRequiredAntiAffinity(pod) {
+		n.PodsWithRequiredAntiAffinity = removeFromSlice(n.PodsWithRequiredAntiAffinity, k)
+	}
+
+	for i := range n.Pods {
+		k2, err := GetPodKey(n.Pods[i].Pod)
+		if err != nil {
+			klog.ErrorS(err, "Cannot get pod key", "pod", klog.KObj(n.Pods[i].Pod))
+			continue
+		}
+		if k == k2 {
+			// delete the element
+			n.Pods[i] = n.Pods[len(n.Pods)-1]
+			n.Pods = n.Pods[:len(n.Pods)-1]
+
+			n.update(pod, -1)
+			n.resetSlicesIfEmpty()
+			return nil
+		}
+	}
+	return fmt.Errorf("no corresponding pod %s in pods of node %s", pod.Name, n.node.Name)
+}
+
+// update node info based on the pod and sign.
+// The sign will be set to `+1` when AddPod and to `-1` when RemovePod.
+func (n *NodeInfo) update(pod *v1.Pod, sign int64) {
+	res, non0CPU, non0Mem := calculateResource(pod)
+	n.Requested.MilliCPU += sign * res.MilliCPU
+	n.Requested.Memory += sign * res.Memory
+	n.Requested.EphemeralStorage += sign * res.EphemeralStorage
+	if n.Requested.ScalarResources == nil && len(res.ScalarResources) > 0 {
+		n.Requested.ScalarResources = map[v1.ResourceName]int64{}
+	}
+	for rName, rQuant := range res.ScalarResources {
+		n.Requested.ScalarResources[rName] += sign * rQuant
+	}
+	n.NonZeroRequested.MilliCPU += sign * non0CPU
+	n.NonZeroRequested.Memory += sign * non0Mem
+
+	// Consume ports when pod added or release ports when pod removed.
+	n.updateUsedPorts(pod, sign > 0)
+	n.updatePVCRefCounts(pod, sign > 0)
+
+	n.Generation = nextGeneration()
+}
+
+// resets the slices to nil so that we can do DeepEqual in unit tests.
+func (n *NodeInfo) resetSlicesIfEmpty() {
+	if len(n.PodsWithAffinity) == 0 {
+		n.PodsWithAffinity = nil
+	}
+	if len(n.PodsWithRequiredAntiAffinity) == 0 {
+		n.PodsWithRequiredAntiAffinity = nil
+	}
+	if len(n.Pods) == 0 {
+		n.Pods = nil
+	}
+}
+
+func max(a, b int64) int64 {
+	if a >= b {
+		return a
+	}
+	return b
+}
+
+// resourceRequest = max(sum(podSpec.Containers), podSpec.InitContainers) + overHead
+func calculateResource(pod *v1.Pod) (res Resource, non0CPU int64, non0Mem int64) {
+	resPtr := &res
+	for _, c := range pod.Spec.Containers {
+		resPtr.Add(c.Resources.Requests)
+		non0CPUReq, non0MemReq := schedutil.GetNonzeroRequests(&c.Resources.Requests)
+		non0CPU += non0CPUReq
+		non0Mem += non0MemReq
+		// No non-zero resources for GPUs or opaque resources.
+	}
+
+	for _, ic := range pod.Spec.InitContainers {
+		resPtr.SetMaxResource(ic.Resources.Requests)
+		non0CPUReq, non0MemReq := schedutil.GetNonzeroRequests(&ic.Resources.Requests)
+		non0CPU = max(non0CPU, non0CPUReq)
+		non0Mem = max(non0Mem, non0MemReq)
+	}
+
+	// If Overhead is being utilized, add to the total requests for the pod
+	if pod.Spec.Overhead != nil {
+		resPtr.Add(pod.Spec.Overhead)
+		if _, found := pod.Spec.Overhead[v1.ResourceCPU]; found {
+			non0CPU += pod.Spec.Overhead.Cpu().MilliValue()
+		}
+
+		if _, found := pod.Spec.Overhead[v1.ResourceMemory]; found {
+			non0Mem += pod.Spec.Overhead.Memory().Value()
 		}
 	}
 
-	nonMissingContainerRequests := make(v1.ResourceList, 2)
-	// DefaultMilliCPURequest serves as the fallback value when both
-	// pod-level and container-level CPU requests are not set.
-	// Note that the apiserver defaulting logic will propagate a non-zero
-	// container-level CPU request to the pod level if a pod-level request
-	// is not explicitly set.
-	if _, exists := requests[v1.ResourceCPU]; !exists {
-		nonMissingContainerRequests[v1.ResourceCPU] = *resource.NewMilliQuantity(schedutil.DefaultMilliCPURequest, resource.DecimalSI)
-	}
+	return
+}
 
-	// DefaultMemoryRequest serves as the fallback value when both
-	// pod-level and container-level CPU requests are unspecified.
-	// Note that the apiserver defaulting logic will propagate a non-zero
-	// container-level memory request to the pod level if a pod-level request
-	// is not explicitly set.
-	if _, exists := requests[v1.ResourceMemory]; !exists {
-		nonMissingContainerRequests[v1.ResourceMemory] = *resource.NewQuantity(schedutil.DefaultMemoryRequest, resource.DecimalSI)
+// updateUsedPorts updates the UsedPorts of NodeInfo.
+func (n *NodeInfo) updateUsedPorts(pod *v1.Pod, add bool) {
+	for _, container := range pod.Spec.Containers {
+		for _, podPort := range container.Ports {
+			if add {
+				n.UsedPorts.Add(podPort.HostIP, string(podPort.Protocol), podPort.HostPort)
+			} else {
+				n.UsedPorts.Remove(podPort.HostIP, string(podPort.Protocol), podPort.HostPort)
+			}
+		}
 	}
-	return nonMissingContainerRequests
+}
 
+// updatePVCRefCounts updates the PVCRefCounts of NodeInfo.
+func (n *NodeInfo) updatePVCRefCounts(pod *v1.Pod, add bool) {
+	for _, v := range pod.Spec.Volumes {
+		if v.PersistentVolumeClaim == nil {
+			continue
+		}
+
+		key := GetNamespacedName(pod.Namespace, v.PersistentVolumeClaim.ClaimName)
+		if add {
+			n.PVCRefCounts[key] += 1
+		} else {
+			n.PVCRefCounts[key] -= 1
+			if n.PVCRefCounts[key] <= 0 {
+				delete(n.PVCRefCounts, key)
+			}
+		}
+	}
+}
+
+// SetNode sets the overall node information.
+func (n *NodeInfo) SetNode(node *v1.Node) {
+	n.node = node
+	n.Allocatable = NewResource(node.Status.Allocatable)
+	n.Generation = nextGeneration()
+}
+
+// RemoveNode removes the node object, leaving all other tracking information.
+func (n *NodeInfo) RemoveNode() {
+	n.node = nil
+	n.Generation = nextGeneration()
 }
 
 // GetPodKey returns the string key of a pod.
@@ -1184,4 +806,118 @@ func GetPodKey(pod *v1.Pod) (string, error) {
 // GetNamespacedName returns the string format of a namespaced resource name.
 func GetNamespacedName(namespace, name string) string {
 	return fmt.Sprintf("%s/%s", namespace, name)
+}
+
+// DefaultBindAllHostIP defines the default ip address used to bind to all host.
+const DefaultBindAllHostIP = "0.0.0.0"
+
+// ProtocolPort represents a protocol port pair, e.g. tcp:80.
+type ProtocolPort struct {
+	Protocol string
+	Port     int32
+}
+
+// NewProtocolPort creates a ProtocolPort instance.
+func NewProtocolPort(protocol string, port int32) *ProtocolPort {
+	pp := &ProtocolPort{
+		Protocol: protocol,
+		Port:     port,
+	}
+
+	if len(pp.Protocol) == 0 {
+		pp.Protocol = string(v1.ProtocolTCP)
+	}
+
+	return pp
+}
+
+// HostPortInfo stores mapping from ip to a set of ProtocolPort
+type HostPortInfo map[string]map[ProtocolPort]struct{}
+
+// Add adds (ip, protocol, port) to HostPortInfo
+func (h HostPortInfo) Add(ip, protocol string, port int32) {
+	if port <= 0 {
+		return
+	}
+
+	h.sanitize(&ip, &protocol)
+
+	pp := NewProtocolPort(protocol, port)
+	if _, ok := h[ip]; !ok {
+		h[ip] = map[ProtocolPort]struct{}{
+			*pp: {},
+		}
+		return
+	}
+
+	h[ip][*pp] = struct{}{}
+}
+
+// Remove removes (ip, protocol, port) from HostPortInfo
+func (h HostPortInfo) Remove(ip, protocol string, port int32) {
+	if port <= 0 {
+		return
+	}
+
+	h.sanitize(&ip, &protocol)
+
+	pp := NewProtocolPort(protocol, port)
+	if m, ok := h[ip]; ok {
+		delete(m, *pp)
+		if len(h[ip]) == 0 {
+			delete(h, ip)
+		}
+	}
+}
+
+// Len returns the total number of (ip, protocol, port) tuple in HostPortInfo
+func (h HostPortInfo) Len() int {
+	length := 0
+	for _, m := range h {
+		length += len(m)
+	}
+	return length
+}
+
+// CheckConflict checks if the input (ip, protocol, port) conflicts with the existing
+// ones in HostPortInfo.
+func (h HostPortInfo) CheckConflict(ip, protocol string, port int32) bool {
+	if port <= 0 {
+		return false
+	}
+
+	h.sanitize(&ip, &protocol)
+
+	pp := NewProtocolPort(protocol, port)
+
+	// If ip is 0.0.0.0 check all IP's (protocol, port) pair
+	if ip == DefaultBindAllHostIP {
+		for _, m := range h {
+			if _, ok := m[*pp]; ok {
+				return true
+			}
+		}
+		return false
+	}
+
+	// If ip isn't 0.0.0.0, only check IP and 0.0.0.0's (protocol, port) pair
+	for _, key := range []string{DefaultBindAllHostIP, ip} {
+		if m, ok := h[key]; ok {
+			if _, ok2 := m[*pp]; ok2 {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+// sanitize the parameters
+func (h HostPortInfo) sanitize(ip, protocol *string) {
+	if len(*ip) == 0 {
+		*ip = DefaultBindAllHostIP
+	}
+	if len(*protocol) == 0 {
+		*protocol = string(v1.ProtocolTCP)
+	}
 }

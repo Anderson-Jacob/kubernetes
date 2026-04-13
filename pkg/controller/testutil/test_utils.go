@@ -48,7 +48,7 @@ import (
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
 
-	jsonpatch "gopkg.in/evanphx/json-patch.v4"
+	jsonpatch "github.com/evanphx/json-patch"
 )
 
 var (
@@ -91,7 +91,9 @@ func (m *FakeNodeHandler) GetUpdatedNodesCopy() []*v1.Node {
 	m.lock.Lock()
 	defer m.lock.Unlock()
 	updatedNodesCopy := make([]*v1.Node, len(m.UpdatedNodes), len(m.UpdatedNodes))
-	copy(updatedNodesCopy, m.UpdatedNodes)
+	for i, ptr := range m.UpdatedNodes {
+		updatedNodesCopy[i] = ptr
+	}
 	return updatedNodesCopy
 }
 
@@ -150,7 +152,7 @@ func (m *FakeNodeHandler) Get(ctx context.Context, name string, opts metav1.GetO
 			return &nodeCopy, nil
 		}
 	}
-	return nil, apierrors.NewNotFound(schema.GroupResource{Resource: "nodes"}, name)
+	return nil, nil
 }
 
 func (m *FakeNodeHandler) runAsyncCalls() {
@@ -280,13 +282,12 @@ func (m *FakeNodeHandler) PatchStatus(ctx context.Context, nodeName string, data
 }
 
 // Watch watches Nodes in a fake store.
-func (m *FakeNodeHandler) Watch(ctx context.Context, opts metav1.ListOptions) (watch.Interface, error) {
-	logger := klog.FromContext(ctx)
-	return watch.NewFakeWithOptions(watch.FakeOptions{Logger: &logger}), nil
+func (m *FakeNodeHandler) Watch(_ context.Context, opts metav1.ListOptions) (watch.Interface, error) {
+	return watch.NewFake(), nil
 }
 
 // Patch patches a Node in the fake store.
-func (m *FakeNodeHandler) Patch(ctx context.Context, name string, pt types.PatchType, data []byte, _ metav1.PatchOptions, subresources ...string) (*v1.Node, error) {
+func (m *FakeNodeHandler) Patch(_ context.Context, name string, pt types.PatchType, data []byte, _ metav1.PatchOptions, subresources ...string) (*v1.Node, error) {
 	m.lock.Lock()
 	defer func() {
 		m.RequestCount++
@@ -311,12 +312,12 @@ func (m *FakeNodeHandler) Patch(ctx context.Context, name string, pt types.Patch
 
 	originalObjJS, err := json.Marshal(nodeCopy)
 	if err != nil {
-		klog.FromContext(ctx).Error(nil, "Failed to marshal", "node", klog.KObj(&nodeCopy))
+		klog.Errorf("Failed to marshal %v", nodeCopy)
 		return nil, nil
 	}
 	var originalNode v1.Node
 	if err = json.Unmarshal(originalObjJS, &originalNode); err != nil {
-		klog.FromContext(ctx).Error(err, "Failed to unmarshal original object")
+		klog.Errorf("Failed to unmarshal original object: %v", err)
 		return nil, nil
 	}
 
@@ -325,31 +326,31 @@ func (m *FakeNodeHandler) Patch(ctx context.Context, name string, pt types.Patch
 	case types.JSONPatchType:
 		patchObj, err := jsonpatch.DecodePatch(data)
 		if err != nil {
-			klog.FromContext(ctx).Error(err, "")
+			klog.Error(err.Error())
 			return nil, nil
 		}
 		if patchedObjJS, err = patchObj.Apply(originalObjJS); err != nil {
-			klog.FromContext(ctx).Error(err, "")
+			klog.Error(err.Error())
 			return nil, nil
 		}
 	case types.MergePatchType:
 		if patchedObjJS, err = jsonpatch.MergePatch(originalObjJS, data); err != nil {
-			klog.FromContext(ctx).Error(err, "")
+			klog.Error(err.Error())
 			return nil, nil
 		}
 	case types.StrategicMergePatchType:
 		if patchedObjJS, err = strategicpatch.StrategicMergePatch(originalObjJS, data, originalNode); err != nil {
-			klog.FromContext(ctx).Error(err, "")
+			klog.Error(err.Error())
 			return nil, nil
 		}
 	default:
-		klog.FromContext(ctx).Error(nil, "Unknown Content-Type header", "patch", pt)
+		klog.Errorf("unknown Content-Type header for patch: %v", pt)
 		return nil, nil
 	}
 
 	var updatedNode v1.Node
 	if err = json.Unmarshal(patchedObjJS, &updatedNode); err != nil {
-		klog.FromContext(ctx).Error(err, "Failed to unmarshal patched object")
+		klog.Errorf("Failed to unmarshal patched object: %v", err)
 		return nil, nil
 	}
 
@@ -421,10 +422,9 @@ func (f *FakeRecorder) AnnotatedEventf(obj runtime.Object, annotations map[strin
 func (f *FakeRecorder) generateEvent(obj runtime.Object, timestamp metav1.Time, eventtype, reason, message string) {
 	f.Lock()
 	defer f.Unlock()
-	ctx := context.TODO()
 	ref, err := ref.GetReference(legacyscheme.Scheme, obj)
 	if err != nil {
-		klog.FromContext(ctx).Error(err, "Encountered error while getting reference")
+		klog.Errorf("Encountered error while getting reference: %v", err)
 		return
 	}
 	event := f.makeEvent(ref, eventtype, reason, message)
@@ -538,7 +538,6 @@ func CreateZoneID(region, zone string) string {
 // GetKey is a helper function used by controllers unit tests to get the
 // key for a given kubernetes resource.
 func GetKey(obj interface{}, t *testing.T) string {
-	t.Helper()
 	tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 	if ok {
 		// if tombstone , try getting the value from tombstone.Obj

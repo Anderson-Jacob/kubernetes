@@ -16,40 +16,39 @@ package embed
 
 import (
 	"context"
-	"errors"
+	"crypto/tls"
 	"fmt"
-	"io"
+	"io/ioutil"
 	defaultLog "log"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
-
-	"github.com/soheilhy/cmux"
-	"go.uber.org/zap"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/keepalive"
 
 	"go.etcd.io/etcd/api/v3/version"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
 	"go.etcd.io/etcd/client/pkg/v3/types"
-	"go.etcd.io/etcd/client/v3/credentials"
 	"go.etcd.io/etcd/pkg/v3/debugutil"
 	runtimeutil "go.etcd.io/etcd/pkg/v3/runtime"
 	"go.etcd.io/etcd/server/v3/config"
 	"go.etcd.io/etcd/server/v3/etcdserver"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/etcdhttp"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/rafthttp"
-	"go.etcd.io/etcd/server/v3/features"
-	"go.etcd.io/etcd/server/v3/storage"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v2http"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v2v3"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3client"
+	"go.etcd.io/etcd/server/v3/etcdserver/api/v3rpc"
 	"go.etcd.io/etcd/server/v3/verify"
+
+	grpc_prometheus "github.com/grpc-ecosystem/go-grpc-prometheus"
+	"github.com/soheilhy/cmux"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 )
 
 const (
@@ -78,24 +77,11 @@ type Etcd struct {
 
 	Server *etcdserver.EtcdServer
 
-	cfg Config
-
-	// closeOnce is to ensure `stopc` is closed only once, no matter
-	// how many times the Close() method is called.
-	closeOnce sync.Once
-	// stopc is used to notify the sub goroutines not to send
-	// any errors to `errc`.
+	cfg   Config
 	stopc chan struct{}
-	// errc is used to receive error from sub goroutines (including
-	// client handler, peer handler and metrics handler). It's closed
-	// after all these sub goroutines exit (checked via `wg`). Writers
-	// should avoid writing after `stopc` is closed by selecting on
-	// reading from `stopc`.
-	errc chan error
+	errc  chan error
 
-	// wg is used to track the lifecycle of all sub goroutines which
-	// need to send error back to the `errc`.
-	wg sync.WaitGroup
+	closeOnce sync.Once
 }
 
 type peerListener struct {
@@ -121,7 +107,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 		if !serving {
 			// errored before starting gRPC server for serveCtx.serversC
 			for _, sctx := range e.sctxs {
-				sctx.close()
+				close(sctx.serversC)
 			}
 		}
 		e.Close()
@@ -137,7 +123,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 	}
 	e.cfg.logger.Info(
 		"configuring peer listeners",
-		zap.Strings("listen-peer-urls", e.cfg.getListenPeerURLs()),
+		zap.Strings("listen-peer-urls", e.cfg.getLPURLs()),
 	)
 	if e.Peers, err = configurePeerListeners(cfg); err != nil {
 		return e, err
@@ -145,7 +131,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 
 	e.cfg.logger.Info(
 		"configuring client listeners",
-		zap.Strings("listen-client-urls", e.cfg.getListenClientURLs()),
+		zap.Strings("listen-client-urls", e.cfg.getLCURLs()),
 	)
 	if e.sctxs, err = configureClientListeners(cfg); err != nil {
 		return e, err
@@ -164,7 +150,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 		memberInitialized = false
 		urlsmap, token, err = cfg.PeerURLsMapAndToken("etcd")
 		if err != nil {
-			return e, fmt.Errorf("error setting up initial cluster: %w", err)
+			return e, fmt.Errorf("error setting up initial cluster: %v", err)
 		}
 	}
 
@@ -180,82 +166,77 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 	backendFreelistType := parseBackendFreelistType(cfg.BackendFreelistType)
 
 	srvcfg := config.ServerConfig{
-		Name:                              cfg.Name,
-		ClientURLs:                        cfg.AdvertiseClientUrls,
-		PeerURLs:                          cfg.AdvertisePeerUrls,
-		DataDir:                           cfg.Dir,
-		DedicatedWALDir:                   cfg.WalDir,
-		SnapshotCount:                     cfg.SnapshotCount,
-		SnapshotCatchUpEntries:            cfg.SnapshotCatchUpEntries,
-		MaxSnapFiles:                      cfg.MaxSnapFiles,
-		MaxWALFiles:                       cfg.MaxWalFiles,
-		InitialPeerURLsMap:                urlsmap,
-		InitialClusterToken:               token,
-		DiscoveryURL:                      cfg.Durl,
-		DiscoveryProxy:                    cfg.Dproxy,
-		DiscoveryCfg:                      cfg.DiscoveryCfg,
-		NewCluster:                        cfg.IsNewCluster(),
-		PeerTLSInfo:                       cfg.PeerTLSInfo,
-		TickMs:                            cfg.TickMs,
-		ElectionTicks:                     cfg.ElectionTicks(),
-		InitialElectionTickAdvance:        cfg.InitialElectionTickAdvance,
-		AutoCompactionRetention:           autoCompactionRetention,
-		AutoCompactionMode:                cfg.AutoCompactionMode,
-		QuotaBackendBytes:                 cfg.QuotaBackendBytes,
-		BackendBatchLimit:                 cfg.BackendBatchLimit,
-		BackendFreelistType:               backendFreelistType,
-		BackendBatchInterval:              cfg.BackendBatchInterval,
-		MaxTxnOps:                         cfg.MaxTxnOps,
-		MaxRequestBytes:                   cfg.MaxRequestBytes,
-		MaxConcurrentStreams:              cfg.MaxConcurrentStreams,
-		SocketOpts:                        cfg.SocketOpts,
-		StrictReconfigCheck:               cfg.StrictReconfigCheck,
-		ClientCertAuthEnabled:             cfg.ClientTLSInfo.ClientCertAuth,
-		AuthToken:                         cfg.AuthToken,
-		BcryptCost:                        cfg.BcryptCost,
-		TokenTTL:                          cfg.AuthTokenTTL,
-		CORS:                              cfg.CORS,
-		HostWhitelist:                     cfg.HostWhitelist,
-		CorruptCheckTime:                  cfg.CorruptCheckTime,
-		CompactHashCheckTime:              cfg.CompactHashCheckTime,
-		PreVote:                           cfg.PreVote,
-		Logger:                            cfg.logger,
-		ForceNewCluster:                   cfg.ForceNewCluster,
-		EnableGRPCGateway:                 cfg.EnableGRPCGateway,
-		EnableDistributedTracing:          cfg.EnableDistributedTracing,
-		UnsafeNoFsync:                     cfg.UnsafeNoFsync,
-		CompactionBatchLimit:              cfg.CompactionBatchLimit,
-		CompactionSleepInterval:           cfg.CompactionSleepInterval,
-		WatchProgressNotifyInterval:       cfg.WatchProgressNotifyInterval,
-		DowngradeCheckTime:                cfg.DowngradeCheckTime,
-		WarningApplyDuration:              cfg.WarningApplyDuration,
-		WarningUnaryRequestDuration:       cfg.WarningUnaryRequestDuration,
-		MemoryMlock:                       cfg.MemoryMlock,
-		BootstrapDefragThresholdMegabytes: cfg.BootstrapDefragThresholdMegabytes,
-		MaxLearners:                       cfg.MaxLearners,
-		V2Deprecation:                     cfg.V2DeprecationEffective(),
-		ExperimentalLocalAddress:          cfg.InferLocalAddr(),
-		ServerFeatureGate:                 cfg.ServerFeatureGate,
-		Metrics:                           cfg.Metrics,
+		Name:                                     cfg.Name,
+		ClientURLs:                               cfg.ACUrls,
+		PeerURLs:                                 cfg.APUrls,
+		DataDir:                                  cfg.Dir,
+		DedicatedWALDir:                          cfg.WalDir,
+		SnapshotCount:                            cfg.SnapshotCount,
+		SnapshotCatchUpEntries:                   cfg.SnapshotCatchUpEntries,
+		MaxSnapFiles:                             cfg.MaxSnapFiles,
+		MaxWALFiles:                              cfg.MaxWalFiles,
+		InitialPeerURLsMap:                       urlsmap,
+		InitialClusterToken:                      token,
+		DiscoveryURL:                             cfg.Durl,
+		DiscoveryProxy:                           cfg.Dproxy,
+		NewCluster:                               cfg.IsNewCluster(),
+		PeerTLSInfo:                              cfg.PeerTLSInfo,
+		TickMs:                                   cfg.TickMs,
+		ElectionTicks:                            cfg.ElectionTicks(),
+		InitialElectionTickAdvance:               cfg.InitialElectionTickAdvance,
+		AutoCompactionRetention:                  autoCompactionRetention,
+		AutoCompactionMode:                       cfg.AutoCompactionMode,
+		QuotaBackendBytes:                        cfg.QuotaBackendBytes,
+		BackendBatchLimit:                        cfg.BackendBatchLimit,
+		BackendFreelistType:                      backendFreelistType,
+		BackendBatchInterval:                     cfg.BackendBatchInterval,
+		MaxTxnOps:                                cfg.MaxTxnOps,
+		MaxRequestBytes:                          cfg.MaxRequestBytes,
+		MaxConcurrentStreams:                     cfg.MaxConcurrentStreams,
+		SocketOpts:                               cfg.SocketOpts,
+		StrictReconfigCheck:                      cfg.StrictReconfigCheck,
+		ClientCertAuthEnabled:                    cfg.ClientTLSInfo.ClientCertAuth,
+		AuthToken:                                cfg.AuthToken,
+		BcryptCost:                               cfg.BcryptCost,
+		TokenTTL:                                 cfg.AuthTokenTTL,
+		CORS:                                     cfg.CORS,
+		HostWhitelist:                            cfg.HostWhitelist,
+		InitialCorruptCheck:                      cfg.ExperimentalInitialCorruptCheck,
+		CorruptCheckTime:                         cfg.ExperimentalCorruptCheckTime,
+		CompactHashCheckEnabled:                  cfg.ExperimentalCompactHashCheckEnabled,
+		CompactHashCheckTime:                     cfg.ExperimentalCompactHashCheckTime,
+		PreVote:                                  cfg.PreVote,
+		Logger:                                   cfg.logger,
+		ForceNewCluster:                          cfg.ForceNewCluster,
+		EnableGRPCGateway:                        cfg.EnableGRPCGateway,
+		ExperimentalEnableDistributedTracing:     cfg.ExperimentalEnableDistributedTracing,
+		UnsafeNoFsync:                            cfg.UnsafeNoFsync,
+		EnableLeaseCheckpoint:                    cfg.ExperimentalEnableLeaseCheckpoint,
+		LeaseCheckpointPersist:                   cfg.ExperimentalEnableLeaseCheckpointPersist,
+		CompactionBatchLimit:                     cfg.ExperimentalCompactionBatchLimit,
+		WatchProgressNotifyInterval:              cfg.ExperimentalWatchProgressNotifyInterval,
+		DowngradeCheckTime:                       cfg.ExperimentalDowngradeCheckTime,
+		WarningApplyDuration:                     cfg.ExperimentalWarningApplyDuration,
+		ExperimentalMemoryMlock:                  cfg.ExperimentalMemoryMlock,
+		ExperimentalTxnModeWriteWithSharedBuffer: cfg.ExperimentalTxnModeWriteWithSharedBuffer,
+		ExperimentalBootstrapDefragThresholdMegabytes: cfg.ExperimentalBootstrapDefragThresholdMegabytes,
+		V2Deprecation: cfg.V2DeprecationEffective(),
 	}
 
-	if srvcfg.EnableDistributedTracing {
+	if srvcfg.ExperimentalEnableDistributedTracing {
 		tctx := context.Background()
-		tracingExporter, terr := newTracingExporter(tctx, cfg)
-		if terr != nil {
-			return e, terr
+		tracingExporter, opts, err := setupTracingExporter(tctx, cfg)
+		if err != nil {
+			return e, err
 		}
-		e.tracingExporterShutdown = func() {
-			tracingExporter.Close(tctx)
+		if tracingExporter == nil || len(opts) == 0 {
+			return e, fmt.Errorf("error setting up distributed tracing")
 		}
-		srvcfg.TracerOptions = tracingExporter.opts
+		e.tracingExporterShutdown = func() { tracingExporter.Shutdown(tctx) }
+		srvcfg.ExperimentalTracerOptions = opts
 
-		e.cfg.logger.Info(
-			"distributed tracing setup enabled",
-		)
+		e.cfg.logger.Info("distributed tracing setup enabled")
 	}
-
-	srvcfg.PeerTLSInfo.LocalAddr = srvcfg.ExperimentalLocalAddress
 
 	print(e.cfg.logger, *cfg, srvcfg, memberInitialized)
 
@@ -268,7 +249,7 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 
 	// newly started member ("memberInitialized==false")
 	// does not need corruption check
-	if memberInitialized && srvcfg.ServerFeatureGate.Enabled(features.InitialCorruptCheck) {
+	if memberInitialized && srvcfg.InitialCorruptCheck {
 		if err = e.Server.CorruptionChecker().InitialCheck(); err != nil {
 			// set "EtcdServer" to nil, so that it does not block on "EtcdServer.Close()"
 			// (nothing to close since rafthttp transports have not been started)
@@ -281,21 +262,23 @@ func StartEtcd(inCfg *Config) (e *Etcd, err error) {
 	}
 	e.Server.Start()
 
-	e.servePeers()
-
-	e.serveClients()
-
+	if err = e.servePeers(); err != nil {
+		return e, err
+	}
+	if err = e.serveClients(); err != nil {
+		return e, err
+	}
 	if err = e.serveMetrics(); err != nil {
 		return e, err
 	}
 
 	e.cfg.logger.Info(
 		"now serving peer/client/metrics",
-		zap.String("local-member-id", e.Server.MemberID().String()),
-		zap.Strings("initial-advertise-peer-urls", e.cfg.getAdvertisePeerURLs()),
-		zap.Strings("listen-peer-urls", e.cfg.getListenPeerURLs()),
-		zap.Strings("advertise-client-urls", e.cfg.getAdvertiseClientURLs()),
-		zap.Strings("listen-client-urls", e.cfg.getListenClientURLs()),
+		zap.String("local-member-id", e.Server.ID().String()),
+		zap.Strings("initial-advertise-peer-urls", e.cfg.getAPURLs()),
+		zap.Strings("listen-peer-urls", e.cfg.getLPURLs()),
+		zap.Strings("advertise-client-urls", e.cfg.getACURLs()),
+		zap.Strings("listen-client-urls", e.cfg.getLCURLs()),
 		zap.Strings("listen-metrics-urls", e.cfg.getMetricsURLs()),
 	)
 	serving = true
@@ -317,7 +300,7 @@ func print(lg *zap.Logger, ec Config, sc config.ServerConfig, memberInitialized 
 
 	quota := ec.QuotaBackendBytes
 	if quota == 0 {
-		quota = storage.DefaultQuotaBytes
+		quota = etcdserver.DefaultQuotaBytes
 	}
 
 	lg.Info(
@@ -340,15 +323,12 @@ func print(lg *zap.Logger, ec Config, sc config.ServerConfig, memberInitialized 
 		zap.String("election-timeout", fmt.Sprintf("%v", time.Duration(sc.ElectionTicks*int(sc.TickMs))*time.Millisecond)),
 		zap.Bool("initial-election-tick-advance", sc.InitialElectionTickAdvance),
 		zap.Uint64("snapshot-count", sc.SnapshotCount),
-		zap.Uint("max-wals", sc.MaxWALFiles),
-		zap.Uint("max-snapshots", sc.MaxSnapFiles),
 		zap.Uint64("snapshot-catchup-entries", sc.SnapshotCatchUpEntries),
-		zap.Strings("initial-advertise-peer-urls", ec.getAdvertisePeerURLs()),
-		zap.Strings("listen-peer-urls", ec.getListenPeerURLs()),
-		zap.Strings("advertise-client-urls", ec.getAdvertiseClientURLs()),
-		zap.Strings("listen-client-urls", ec.getListenClientURLs()),
+		zap.Strings("initial-advertise-peer-urls", ec.getAPURLs()),
+		zap.Strings("listen-peer-urls", ec.getLPURLs()),
+		zap.Strings("advertise-client-urls", ec.getACURLs()),
+		zap.Strings("listen-client-urls", ec.getLCURLs()),
 		zap.Strings("listen-metrics-urls", ec.getMetricsURLs()),
-		zap.String("experimental-local-address", sc.ExperimentalLocalAddress),
 		zap.Strings("cors", cors),
 		zap.Strings("host-whitelist", hss),
 		zap.String("initial-cluster", sc.InitialPeerURLsMap.String()),
@@ -359,33 +339,16 @@ func print(lg *zap.Logger, ec Config, sc config.ServerConfig, memberInitialized 
 		zap.Uint32("max-concurrent-streams", sc.MaxConcurrentStreams),
 
 		zap.Bool("pre-vote", sc.PreVote),
-		zap.String(ServerFeatureGateFlagName, sc.ServerFeatureGate.String()),
 		zap.Bool("initial-corrupt-check", sc.InitialCorruptCheck),
 		zap.String("corrupt-check-time-interval", sc.CorruptCheckTime.String()),
+		zap.Bool("compact-check-time-enabled", sc.CompactHashCheckEnabled),
 		zap.Duration("compact-check-time-interval", sc.CompactHashCheckTime),
 		zap.String("auto-compaction-mode", sc.AutoCompactionMode),
 		zap.Duration("auto-compaction-retention", sc.AutoCompactionRetention),
 		zap.String("auto-compaction-interval", sc.AutoCompactionRetention.String()),
 		zap.String("discovery-url", sc.DiscoveryURL),
 		zap.String("discovery-proxy", sc.DiscoveryProxy),
-
-		zap.String("discovery-token", sc.DiscoveryCfg.Token),
-		zap.String("discovery-endpoints", strings.Join(sc.DiscoveryCfg.Endpoints, ",")),
-		zap.String("discovery-dial-timeout", sc.DiscoveryCfg.DialTimeout.String()),
-		zap.String("discovery-request-timeout", sc.DiscoveryCfg.RequestTimeout.String()),
-		zap.String("discovery-keepalive-time", sc.DiscoveryCfg.KeepAliveTime.String()),
-		zap.String("discovery-keepalive-timeout", sc.DiscoveryCfg.KeepAliveTimeout.String()),
-		zap.Bool("discovery-insecure-transport", sc.DiscoveryCfg.Secure.InsecureTransport),
-		zap.Bool("discovery-insecure-skip-tls-verify", sc.DiscoveryCfg.Secure.InsecureSkipVerify),
-		zap.String("discovery-cert", sc.DiscoveryCfg.Secure.Cert),
-		zap.String("discovery-key", sc.DiscoveryCfg.Secure.Key),
-		zap.String("discovery-cacert", sc.DiscoveryCfg.Secure.Cacert),
-		zap.String("discovery-user", sc.DiscoveryCfg.Auth.Username),
-
 		zap.String("downgrade-check-interval", sc.DowngradeCheckTime.String()),
-		zap.Int("max-learners", sc.MaxLearners),
-
-		zap.String("v2-deprecation", string(ec.V2Deprecation)),
 	)
 }
 
@@ -397,30 +360,12 @@ func (e *Etcd) Config() Config {
 // Close gracefully shuts down all servers/listeners.
 // Client requests will be terminated with request timeout.
 // After timeout, enforce remaning requests be closed immediately.
-//
-// The rough workflow to shut down etcd:
-//  1. close the `stopc` channel, so that all error handlers (child
-//     goroutines) won't send back any errors anymore;
-//  2. stop the http and grpc servers gracefully, within request timeout;
-//  3. close all client and metrics listeners, so that etcd server
-//     stops receiving any new connection;
-//  4. call the cancel function to close the gateway context, so that
-//     all gateway connections are closed.
-//  5. stop etcd server gracefully, and ensure the main raft loop
-//     goroutine is stopped;
-//  6. stop all peer listeners, so that it stops receiving peer connections
-//     and messages (wait up to 1-second);
-//  7. wait for all child goroutines (i.e. client handlers, peer handlers
-//     and metrics handlers) to exit;
-//  8. close the `errc` channel to release the resource. Note that it's only
-//     safe to close the `errc` after step 7 above is done, otherwise the
-//     child goroutines may send errors back to already closed `errc` channel.
 func (e *Etcd) Close() {
 	fields := []zap.Field{
 		zap.String("name", e.cfg.Name),
 		zap.String("data-dir", e.cfg.Dir),
-		zap.Strings("advertise-peer-urls", e.cfg.getAdvertisePeerURLs()),
-		zap.Strings("advertise-client-urls", e.cfg.getAdvertiseClientURLs()),
+		zap.Strings("advertise-peer-urls", e.cfg.getAPURLs()),
+		zap.Strings("advertise-client-urls", e.cfg.getACURLs()),
 	}
 	lg := e.GetLogger()
 	lg.Info("closing etcd server", fields...)
@@ -484,23 +429,17 @@ func (e *Etcd) Close() {
 		}
 	}
 	if e.errc != nil {
-		e.wg.Wait()
 		close(e.errc)
 	}
 }
 
 func stopServers(ctx context.Context, ss *servers) {
 	// first, close the http.Server
-	if ss.http != nil {
-		ss.http.Shutdown(ctx)
-	}
-	if ss.grpc == nil {
-		return
-	}
-	// do not grpc.Server.GracefulStop when grpc runs under http server
+	ss.http.Shutdown(ctx)
+	// do not grpc.Server.GracefulStop with TLS enabled etcd server
 	// See https://github.com/grpc/grpc-go/issues/1384#issuecomment-317124531
 	// and https://github.com/etcd-io/etcd/issues/8916
-	if ss.secure && ss.http != nil {
+	if ss.secure {
 		ss.grpc.Stop()
 		return
 	}
@@ -539,7 +478,6 @@ func configurePeerListeners(cfg *Config) (peers []*peerListener, err error) {
 	if err = cfg.PeerSelfCert(); err != nil {
 		cfg.logger.Fatal("failed to get peer self-signed certs", zap.Error(err))
 	}
-	updateMinMaxVersions(&cfg.PeerTLSInfo, cfg.TlsMinVersion, cfg.TlsMaxVersion)
 	if !cfg.PeerTLSInfo.Empty() {
 		cfg.logger.Info(
 			"starting with peer TLS",
@@ -548,7 +486,7 @@ func configurePeerListeners(cfg *Config) (peers []*peerListener, err error) {
 		)
 	}
 
-	peers = make([]*peerListener, len(cfg.ListenPeerUrls))
+	peers = make([]*peerListener, len(cfg.LPUrls))
 	defer func() {
 		if err == nil {
 			return
@@ -557,7 +495,7 @@ func configurePeerListeners(cfg *Config) (peers []*peerListener, err error) {
 			if peers[i] != nil && peers[i].close != nil {
 				cfg.logger.Warn(
 					"closing peer listener",
-					zap.String("address", cfg.ListenPeerUrls[i].String()),
+					zap.String("address", cfg.LPUrls[i].String()),
 					zap.Error(err),
 				)
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -567,7 +505,7 @@ func configurePeerListeners(cfg *Config) (peers []*peerListener, err error) {
 		}
 	}()
 
-	for i, u := range cfg.ListenPeerUrls {
+	for i, u := range cfg.LPUrls {
 		if u.Scheme == "http" {
 			if !cfg.PeerTLSInfo.Empty() {
 				cfg.logger.Warn("scheme is HTTP while key and cert files are present; ignoring key and cert files", zap.String("peer-url", u.String()))
@@ -583,7 +521,6 @@ func configurePeerListeners(cfg *Config) (peers []*peerListener, err error) {
 			transport.WithTimeout(rafthttp.ConnReadTimeout, rafthttp.ConnWriteTimeout),
 		)
 		if err != nil {
-			cfg.logger.Error("creating peer listener failed", zap.Error(err))
 			return nil, err
 		}
 		// once serve, overwrite with 'http.Server.Shutdown'
@@ -595,16 +532,24 @@ func configurePeerListeners(cfg *Config) (peers []*peerListener, err error) {
 }
 
 // configure peer handlers after rafthttp.Transport started
-func (e *Etcd) servePeers() {
+func (e *Etcd) servePeers() (err error) {
 	ph := etcdhttp.NewPeerHandler(e.GetLogger(), e.Server)
+	var peerTLScfg *tls.Config
+	if !e.cfg.PeerTLSInfo.Empty() {
+		if peerTLScfg, err = e.cfg.PeerTLSInfo.ServerConfig(); err != nil {
+			return err
+		}
+	}
 
 	for _, p := range e.Peers {
 		u := p.Listener.Addr().String()
+		gs := v3rpc.Server(e.Server, peerTLScfg, nil)
 		m := cmux.New(p.Listener)
+		go gs.Serve(m.Match(cmux.HTTP2()))
 		srv := &http.Server{
-			Handler:     ph,
+			Handler:     grpcHandlerFunc(gs, ph),
 			ReadTimeout: 5 * time.Minute,
-			ErrorLog:    defaultLog.New(io.Discard, "", 0), // do not log user error
+			ErrorLog:    defaultLog.New(ioutil.Discard, "", 0), // do not log user error
 		}
 		go srv.Serve(m.Match(cmux.Any()))
 		p.serve = func() error {
@@ -622,7 +567,7 @@ func (e *Etcd) servePeers() {
 				"stopping serving peer traffic",
 				zap.String("address", u),
 			)
-			srv.Shutdown(ctx)
+			stopServers(ctx, &servers{secure: peerTLScfg != nil, grpc: gs, http: srv})
 			e.cfg.logger.Info(
 				"stopped serving peer traffic",
 				zap.String("address", u),
@@ -634,16 +579,16 @@ func (e *Etcd) servePeers() {
 
 	// start peer servers in a goroutine
 	for _, pl := range e.Peers {
-		l := pl
-		e.startHandler(func() error {
+		go func(l *peerListener) {
 			u := l.Addr().String()
 			e.cfg.logger.Info(
 				"serving peer traffic",
 				zap.String("address", u),
 			)
-			return l.serve()
-		})
+			e.errHandler(l.serve())
+		}(pl)
 	}
+	return nil
 }
 
 func configureClientListeners(cfg *Config) (sctxs map[string]*serveCtx, err error) {
@@ -653,59 +598,42 @@ func configureClientListeners(cfg *Config) (sctxs map[string]*serveCtx, err erro
 	if err = cfg.ClientSelfCert(); err != nil {
 		cfg.logger.Fatal("failed to get client self-signed certs", zap.Error(err))
 	}
-	updateMinMaxVersions(&cfg.ClientTLSInfo, cfg.TlsMinVersion, cfg.TlsMaxVersion)
 	if cfg.EnablePprof {
 		cfg.logger.Info("pprof is enabled", zap.String("path", debugutil.HTTPPrefixPProf))
 	}
 
 	sctxs = make(map[string]*serveCtx)
-	for _, u := range append(cfg.ListenClientUrls, cfg.ListenClientHttpUrls...) {
+	for _, u := range cfg.LCUrls {
+		sctx := newServeCtx(cfg.logger)
 		if u.Scheme == "http" || u.Scheme == "unix" {
 			if !cfg.ClientTLSInfo.Empty() {
-				cfg.logger.Warn("scheme is http or unix while key and cert files are present; ignoring key and cert files", zap.String("client-url", u.String()))
+				cfg.logger.Warn("scheme is HTTP while key and cert files are present; ignoring key and cert files", zap.String("client-url", u.String()))
 			}
 			if cfg.ClientTLSInfo.ClientCertAuth {
-				cfg.logger.Warn("scheme is http or unix while --client-cert-auth is enabled; ignoring client cert auth for this URL", zap.String("client-url", u.String()))
+				cfg.logger.Warn("scheme is HTTP while --client-cert-auth is enabled; ignoring client cert auth for this URL", zap.String("client-url", u.String()))
 			}
 		}
 		if (u.Scheme == "https" || u.Scheme == "unixs") && cfg.ClientTLSInfo.Empty() {
 			return nil, fmt.Errorf("TLS key/cert (--cert-file, --key-file) must be provided for client url %s with HTTPS scheme", u.String())
 		}
-	}
 
-	for _, u := range cfg.ListenClientUrls {
-		addr, secure, network := resolveURL(u)
-		sctx := sctxs[addr]
-		if sctx == nil {
-			sctx = newServeCtx(cfg.logger)
-			sctxs[addr] = sctx
+		network := "tcp"
+		addr := u.Host
+		if u.Scheme == "unix" || u.Scheme == "unixs" {
+			network = "unix"
+			addr = u.Host + u.Path
 		}
-		sctx.secure = sctx.secure || secure
-		sctx.insecure = sctx.insecure || !secure
-		sctx.scheme = u.Scheme
-		sctx.addr = addr
 		sctx.network = network
-	}
-	for _, u := range cfg.ListenClientHttpUrls {
-		addr, secure, network := resolveURL(u)
 
-		sctx := sctxs[addr]
-		if sctx == nil {
-			sctx = newServeCtx(cfg.logger)
-			sctxs[addr] = sctx
-		} else if !sctx.httpOnly {
-			return nil, fmt.Errorf("cannot bind both --listen-client-urls and --listen-client-http-urls on the same url %s", u.String())
+		sctx.secure = u.Scheme == "https" || u.Scheme == "unixs"
+		sctx.insecure = !sctx.secure
+		if oldctx := sctxs[addr]; oldctx != nil {
+			oldctx.secure = oldctx.secure || sctx.secure
+			oldctx.insecure = oldctx.insecure || sctx.insecure
+			continue
 		}
-		sctx.secure = sctx.secure || secure
-		sctx.insecure = sctx.insecure || !secure
-		sctx.scheme = u.Scheme
-		sctx.addr = addr
-		sctx.network = network
-		sctx.httpOnly = true
-	}
 
-	for _, sctx := range sctxs {
-		if sctx.l, err = transport.NewListenerWithOpts(sctx.addr, sctx.scheme,
+		if sctx.l, err = transport.NewListenerWithOpts(addr, u.Scheme,
 			transport.WithSocketOpts(&cfg.SocketOpts),
 			transport.WithSkipTLSInfoCheck(true),
 		); err != nil {
@@ -713,6 +641,7 @@ func configureClientListeners(cfg *Config) (sctxs map[string]*serveCtx, err erro
 		}
 		// net.Listener will rewrite ipv4 0.0.0.0 to ipv6 [::], breaking
 		// hosts that disable ipv6. So, use the address given by the user.
+		sctx.addr = addr
 
 		if fdLimit, fderr := runtimeutil.FDLimit(); fderr == nil {
 			if fdLimit <= reservedInternalFDNum {
@@ -725,17 +654,17 @@ func configureClientListeners(cfg *Config) (sctxs map[string]*serveCtx, err erro
 			sctx.l = transport.LimitListener(sctx.l, int(fdLimit-reservedInternalFDNum))
 		}
 
-		defer func(sctx *serveCtx) {
-			if err == nil || sctx.l == nil {
+		defer func(u url.URL) {
+			if err == nil {
 				return
 			}
 			sctx.l.Close()
 			cfg.logger.Warn(
 				"closing peer listener",
-				zap.String("address", sctx.addr),
+				zap.String("address", u.Host),
 				zap.Error(err),
 			)
-		}(sctx)
+		}(u)
 		for k := range cfg.UserHandlers {
 			sctx.userHandlers[k] = cfg.UserHandlers[k]
 		}
@@ -746,22 +675,12 @@ func configureClientListeners(cfg *Config) (sctxs map[string]*serveCtx, err erro
 		if cfg.LogLevel == "debug" {
 			sctx.registerTrace()
 		}
+		sctxs[addr] = sctx
 	}
 	return sctxs, nil
 }
 
-func resolveURL(u url.URL) (addr string, secure bool, network string) {
-	addr = u.Host
-	network = "tcp"
-	if u.Scheme == "unix" || u.Scheme == "unixs" {
-		addr = u.Host + u.Path
-		network = "unix"
-	}
-	secure = u.Scheme == "https" || u.Scheme == "unixs"
-	return addr, secure, network
-}
-
-func (e *Etcd) serveClients() {
+func (e *Etcd) serveClients() (err error) {
 	if !e.cfg.ClientTLSInfo.Empty() {
 		e.cfg.logger.Info(
 			"starting with client TLS",
@@ -771,13 +690,27 @@ func (e *Etcd) serveClients() {
 	}
 
 	// Start a client server goroutine for each listen address
-	mux := http.NewServeMux()
-	etcdhttp.HandleDebug(mux)
-	etcdhttp.HandleVersion(mux, e.Server)
-	etcdhttp.HandleMetrics(mux)
-	etcdhttp.HandleHealth(e.cfg.logger, mux, e.Server)
+	var h http.Handler
+	if e.Config().EnableV2 {
+		if e.Config().V2DeprecationEffective().IsAtLeast(config.V2_DEPR_1_WRITE_ONLY) {
+			return fmt.Errorf("--enable-v2 and --v2-deprecation=%s are mutually exclusive", e.Config().V2DeprecationEffective())
+		}
+		e.cfg.logger.Warn("Flag `enable-v2` is deprecated and will get removed in etcd 3.6.")
+		if len(e.Config().ExperimentalEnableV2V3) > 0 {
+			e.cfg.logger.Warn("Flag `experimental-enable-v2v3` is deprecated and will get removed in etcd 3.6.")
+			srv := v2v3.NewServer(e.cfg.logger, v3client.New(e.Server), e.cfg.ExperimentalEnableV2V3)
+			h = v2http.NewClientHandler(e.GetLogger(), srv, e.Server.Cfg.ReqTimeout())
+		} else {
+			h = v2http.NewClientHandler(e.GetLogger(), e.Server, e.Server.Cfg.ReqTimeout())
+		}
+	} else {
+		mux := http.NewServeMux()
+		etcdhttp.HandleBasic(e.cfg.logger, mux, e.Server)
+		etcdhttp.HandleMetricsHealthForV3(e.cfg.logger, mux, e.Server)
+		h = mux
+	}
 
-	var gopts []grpc.ServerOption
+	gopts := []grpc.ServerOption{}
 	if e.cfg.GRPCKeepAliveMinTime > time.Duration(0) {
 		gopts = append(gopts, grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			MinTime:             e.cfg.GRPCKeepAliveMinTime,
@@ -791,126 +724,51 @@ func (e *Etcd) serveClients() {
 			Timeout: e.cfg.GRPCKeepAliveTimeout,
 		}))
 	}
-	gopts = append(gopts, e.cfg.GRPCAdditionalServerOptions...)
-
-	splitHTTP := false
-	for _, sctx := range e.sctxs {
-		if sctx.httpOnly {
-			splitHTTP = true
-		}
-	}
 
 	// start client servers in each goroutine
 	for _, sctx := range e.sctxs {
-		s := sctx
-		e.startHandler(func() error {
-			return s.serve(e.Server, &e.cfg.ClientTLSInfo, mux, e.errHandler, e.grpcGatewayDial(splitHTTP), splitHTTP, gopts...)
-		})
+		go func(s *serveCtx) {
+			e.errHandler(s.serve(e.Server, &e.cfg.ClientTLSInfo, h, e.errHandler, gopts...))
+		}(sctx)
 	}
-}
-
-func (e *Etcd) grpcGatewayDial(splitHTTP bool) (grpcDial func(ctx context.Context) (*grpc.ClientConn, error)) {
-	if !e.cfg.EnableGRPCGateway {
-		return nil
-	}
-	sctx := e.pickGRPCGatewayServeContext(splitHTTP)
-	addr := sctx.addr
-	if network := sctx.network; network == "unix" {
-		// explicitly define unix network for gRPC socket support
-		addr = fmt.Sprintf("%s:%s", network, addr)
-	}
-	opts := []grpc.DialOption{grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(math.MaxInt32))}
-	if sctx.secure {
-		tlscfg, tlsErr := e.cfg.ClientTLSInfo.ServerConfig()
-		if tlsErr != nil {
-			return func(ctx context.Context) (*grpc.ClientConn, error) {
-				return nil, tlsErr
-			}
-		}
-		dtls := tlscfg.Clone()
-		// trust local server
-		dtls.InsecureSkipVerify = true
-		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTransportCredential(dtls)))
-	} else {
-		opts = append(opts, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	}
-
-	return func(ctx context.Context) (*grpc.ClientConn, error) {
-		conn, err := grpc.DialContext(ctx, addr, opts...)
-		if err != nil {
-			sctx.lg.Error("grpc gateway failed to dial", zap.String("addr", addr), zap.Error(err))
-			return nil, err
-		}
-		return conn, err
-	}
-}
-
-func (e *Etcd) pickGRPCGatewayServeContext(splitHTTP bool) *serveCtx {
-	for _, sctx := range e.sctxs {
-		if !splitHTTP || !sctx.httpOnly {
-			return sctx
-		}
-	}
-	panic("Expect at least one context able to serve grpc")
-}
-
-var ErrMissingClientTLSInfoForMetricsURL = errors.New("client TLS key/cert (--cert-file, --key-file) must be provided for metrics secure url")
-
-func (e *Etcd) createMetricsListener(murl url.URL) (net.Listener, error) {
-	tlsInfo := &e.cfg.ClientTLSInfo
-	switch murl.Scheme {
-	case "http":
-		tlsInfo = nil
-	case "https", "unixs":
-		if e.cfg.ClientTLSInfo.Empty() {
-			return nil, ErrMissingClientTLSInfoForMetricsURL
-		}
-	}
-	return transport.NewListenerWithOpts(murl.Host, murl.Scheme,
-		transport.WithTLSInfo(tlsInfo),
-		transport.WithSocketOpts(&e.cfg.SocketOpts),
-	)
+	return nil
 }
 
 func (e *Etcd) serveMetrics() (err error) {
+	if e.cfg.Metrics == "extensive" {
+		grpc_prometheus.EnableHandlingTimeHistogram()
+	}
+
 	if len(e.cfg.ListenMetricsUrls) > 0 {
 		metricsMux := http.NewServeMux()
-		etcdhttp.HandleMetrics(metricsMux)
-		etcdhttp.HandleHealth(e.cfg.logger, metricsMux, e.Server)
+		etcdhttp.HandleMetricsHealthForV3(e.cfg.logger, metricsMux, e.Server)
 
 		for _, murl := range e.cfg.ListenMetricsUrls {
-			u := murl
-			ml, err := e.createMetricsListener(murl)
+			tlsInfo := &e.cfg.ClientTLSInfo
+			if murl.Scheme == "http" {
+				tlsInfo = nil
+			}
+			ml, err := transport.NewListenerWithOpts(murl.Host, murl.Scheme,
+				transport.WithTLSInfo(tlsInfo),
+				transport.WithSocketOpts(&e.cfg.SocketOpts),
+			)
 			if err != nil {
 				return err
 			}
 			e.metricsListeners = append(e.metricsListeners, ml)
-
-			e.startHandler(func() error {
+			go func(u url.URL, ln net.Listener) {
 				e.cfg.logger.Info(
 					"serving metrics",
 					zap.String("address", u.String()),
 				)
-				return http.Serve(ml, metricsMux)
-			})
+				e.errHandler(http.Serve(ln, metricsMux))
+			}(murl, ml)
 		}
 	}
 	return nil
 }
 
-func (e *Etcd) startHandler(handler func() error) {
-	// start each handler in a separate goroutine
-	e.wg.Add(1)
-	go func() {
-		defer e.wg.Done()
-		e.errHandler(handler())
-	}()
-}
-
 func (e *Etcd) errHandler(err error) {
-	if err != nil {
-		e.GetLogger().Error("setting up serving from embedded etcd failed.", zap.Error(err))
-	}
 	select {
 	case <-e.stopc:
 		return
@@ -938,14 +796,12 @@ func parseCompactionRetention(mode, retention string) (ret time.Duration, err er
 			ret = time.Duration(int64(h))
 		case CompactorModePeriodic:
 			ret = time.Duration(int64(h)) * time.Hour
-		case "":
-			return 0, errors.New("--auto-compaction-mode is undefined")
 		}
 	} else {
 		// periodic compaction
 		ret, err = time.ParseDuration(retention)
 		if err != nil {
-			return 0, fmt.Errorf("error parsing CompactionRetention: %w", err)
+			return 0, fmt.Errorf("error parsing CompactionRetention: %v", err)
 		}
 	}
 	return ret, nil

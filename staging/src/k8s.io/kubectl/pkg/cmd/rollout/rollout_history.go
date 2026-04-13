@@ -18,12 +18,11 @@ package rollout
 
 import (
 	"fmt"
-	"slices"
+	"sort"
 
 	"github.com/spf13/cobra"
 
 	"k8s.io/cli-runtime/pkg/genericclioptions"
-	"k8s.io/cli-runtime/pkg/genericiooptions"
 	"k8s.io/cli-runtime/pkg/printers"
 	"k8s.io/cli-runtime/pkg/resource"
 	cmdutil "k8s.io/kubectl/pkg/cmd/util"
@@ -63,11 +62,11 @@ type RolloutHistoryOptions struct {
 	RESTClientGetter genericclioptions.RESTClientGetter
 
 	resource.FilenameOptions
-	genericiooptions.IOStreams
+	genericclioptions.IOStreams
 }
 
 // NewRolloutHistoryOptions returns an initialized RolloutHistoryOptions instance
-func NewRolloutHistoryOptions(streams genericiooptions.IOStreams) *RolloutHistoryOptions {
+func NewRolloutHistoryOptions(streams genericclioptions.IOStreams) *RolloutHistoryOptions {
 	return &RolloutHistoryOptions{
 		PrintFlags: genericclioptions.NewPrintFlags("").WithTypeSetter(scheme.Scheme),
 		IOStreams:  streams,
@@ -75,7 +74,7 @@ func NewRolloutHistoryOptions(streams genericiooptions.IOStreams) *RolloutHistor
 }
 
 // NewCmdRolloutHistory returns a Command instance for RolloutHistory sub command
-func NewCmdRolloutHistory(f cmdutil.Factory, streams genericiooptions.IOStreams) *cobra.Command {
+func NewCmdRolloutHistory(f cmdutil.Factory, streams genericclioptions.IOStreams) *cobra.Command {
 	o := NewRolloutHistoryOptions(streams)
 
 	validArgs := []string{"deployment", "daemonset", "statefulset"}
@@ -105,7 +104,7 @@ func NewCmdRolloutHistory(f cmdutil.Factory, streams genericiooptions.IOStreams)
 	return cmd
 }
 
-// Complete completes all the required options
+// Complete completes al the required options
 func (o *RolloutHistoryOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []string) error {
 	o.Resources = args
 
@@ -177,21 +176,13 @@ func (o *RolloutHistoryOptions) Run() error {
 			}
 
 			if o.Revision > 0 {
-				// Ensure the specified revision exists before printing
-				revision, exists := historyInfo[o.Revision]
-				if !exists {
-					return fmt.Errorf("unable to find the specified revision")
-				}
-
-				if err := printer.PrintObj(revision, o.Out); err != nil {
-					return err
-				}
+				printer.PrintObj(historyInfo[o.Revision], o.Out)
 			} else {
 				sortedKeys := make([]int64, 0, len(historyInfo))
 				for k := range historyInfo {
 					sortedKeys = append(sortedKeys, k)
 				}
-				slices.Sort(sortedKeys)
+				sort.Slice(sortedKeys, func(i, j int) bool { return sortedKeys[i] < sortedKeys[j] })
 				for _, k := range sortedKeys {
 					printer.PrintObj(historyInfo[k], o.Out)
 				}

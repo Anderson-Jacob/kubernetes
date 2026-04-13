@@ -17,19 +17,21 @@ limitations under the License.
 package collectors
 
 import (
-	"context"
 	"strings"
 	"testing"
 
+	"github.com/golang/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/component-base/metrics/testutil"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
 	statstest "k8s.io/kubernetes/pkg/kubelet/server/stats/testing"
-	"k8s.io/utils/ptr"
 )
 
+func newUint64Pointer(i uint64) *uint64 {
+	return &i
+}
+
 func TestVolumeStatsCollector(t *testing.T) {
-	ctx := context.TODO()
 	// Fixed metadata on type and help text. We prepend this to every expected
 	// output so we only have to modify a single place when doing adjustments.
 	const metadata = `
@@ -58,12 +60,12 @@ func TestVolumeStatsCollector(t *testing.T) {
 					{
 						FsStats: statsapi.FsStats{
 							Time:           metav1.Now(),
-							AvailableBytes: ptr.To[uint64](5.663154176e+09),
-							CapacityBytes:  ptr.To[uint64](1.0434699264e+10),
-							UsedBytes:      ptr.To[uint64](4.21789696e+09),
-							InodesFree:     ptr.To[uint64](655344),
-							Inodes:         ptr.To[uint64](655360),
-							InodesUsed:     ptr.To[uint64](16),
+							AvailableBytes: newUint64Pointer(5.663154176e+09),
+							CapacityBytes:  newUint64Pointer(1.0434699264e+10),
+							UsedBytes:      newUint64Pointer(4.21789696e+09),
+							InodesFree:     newUint64Pointer(655344),
+							Inodes:         newUint64Pointer(655360),
+							InodesUsed:     newUint64Pointer(16),
 						},
 						Name:   "test",
 						PVCRef: nil,
@@ -71,12 +73,12 @@ func TestVolumeStatsCollector(t *testing.T) {
 					{
 						FsStats: statsapi.FsStats{
 							Time:           metav1.Now(),
-							AvailableBytes: ptr.To[uint64](5.663154176e+09),
-							CapacityBytes:  ptr.To[uint64](1.0434699264e+10),
-							UsedBytes:      ptr.To[uint64](4.21789696e+09),
-							InodesFree:     ptr.To[uint64](655344),
-							Inodes:         ptr.To[uint64](655360),
-							InodesUsed:     ptr.To[uint64](16),
+							AvailableBytes: newUint64Pointer(5.663154176e+09),
+							CapacityBytes:  newUint64Pointer(1.0434699264e+10),
+							UsedBytes:      newUint64Pointer(4.21789696e+09),
+							InodesFree:     newUint64Pointer(655344),
+							Inodes:         newUint64Pointer(655360),
+							InodesUsed:     newUint64Pointer(16),
 						},
 						Name: "test",
 						PVCRef: &statsapi.PVCReference{
@@ -97,12 +99,12 @@ func TestVolumeStatsCollector(t *testing.T) {
 					{
 						FsStats: statsapi.FsStats{
 							Time:           metav1.Now(),
-							AvailableBytes: ptr.To[uint64](5.663154176e+09),
-							CapacityBytes:  ptr.To[uint64](1.0434699264e+10),
-							UsedBytes:      ptr.To[uint64](4.21789696e+09),
-							InodesFree:     ptr.To[uint64](655344),
-							Inodes:         ptr.To[uint64](655360),
-							InodesUsed:     ptr.To[uint64](16),
+							AvailableBytes: newUint64Pointer(5.663154176e+09),
+							CapacityBytes:  newUint64Pointer(1.0434699264e+10),
+							UsedBytes:      newUint64Pointer(4.21789696e+09),
+							InodesFree:     newUint64Pointer(655344),
+							Inodes:         newUint64Pointer(655360),
+							InodesUsed:     newUint64Pointer(16),
 						},
 						Name: "test",
 						PVCRef: &statsapi.PVCReference{
@@ -138,17 +140,18 @@ func TestVolumeStatsCollector(t *testing.T) {
 		}
 	)
 
-	mockStatsProvider := statstest.NewMockProvider(t)
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	mockStatsProvider := statstest.NewMockProvider(mockCtrl)
 
-	mockStatsProvider.EXPECT().ListPodStats(ctx).Return(podStats, nil).Maybe()
-	mockStatsProvider.EXPECT().ListPodStatsAndUpdateCPUNanoCoreUsage(ctx).Return(podStats, nil).Maybe()
+	mockStatsProvider.EXPECT().ListPodStats().Return(podStats, nil).AnyTimes()
+	mockStatsProvider.EXPECT().ListPodStatsAndUpdateCPUNanoCoreUsage().Return(podStats, nil).AnyTimes()
 	if err := testutil.CustomCollectAndCompare(&volumeStatsCollector{statsProvider: mockStatsProvider}, strings.NewReader(want), metrics...); err != nil {
 		t.Errorf("unexpected collecting result:\n%s", err)
 	}
 }
 
 func TestVolumeStatsCollectorWithNullVolumeStatus(t *testing.T) {
-	ctx := context.TODO()
 	// Fixed metadata on type and help text. We prepend this to every expected
 	// output so we only have to modify a single place when doing adjustments.
 	const metadata = `
@@ -175,12 +178,12 @@ func TestVolumeStatsCollectorWithNullVolumeStatus(t *testing.T) {
 					{
 						FsStats: statsapi.FsStats{
 							Time:           metav1.Now(),
-							AvailableBytes: ptr.To[uint64](5.663154176e+09),
-							CapacityBytes:  ptr.To[uint64](1.0434699264e+10),
-							UsedBytes:      ptr.To[uint64](4.21789696e+09),
-							InodesFree:     ptr.To[uint64](655344),
-							Inodes:         ptr.To[uint64](655360),
-							InodesUsed:     ptr.To[uint64](16),
+							AvailableBytes: newUint64Pointer(5.663154176e+09),
+							CapacityBytes:  newUint64Pointer(1.0434699264e+10),
+							UsedBytes:      newUint64Pointer(4.21789696e+09),
+							InodesFree:     newUint64Pointer(655344),
+							Inodes:         newUint64Pointer(655360),
+							InodesUsed:     newUint64Pointer(16),
 						},
 						Name:   "test",
 						PVCRef: nil,
@@ -188,12 +191,12 @@ func TestVolumeStatsCollectorWithNullVolumeStatus(t *testing.T) {
 					{
 						FsStats: statsapi.FsStats{
 							Time:           metav1.Now(),
-							AvailableBytes: ptr.To[uint64](5.663154176e+09),
-							CapacityBytes:  ptr.To[uint64](1.0434699264e+10),
-							UsedBytes:      ptr.To[uint64](4.21789696e+09),
-							InodesFree:     ptr.To[uint64](655344),
-							Inodes:         ptr.To[uint64](655360),
-							InodesUsed:     ptr.To[uint64](16),
+							AvailableBytes: newUint64Pointer(5.663154176e+09),
+							CapacityBytes:  newUint64Pointer(1.0434699264e+10),
+							UsedBytes:      newUint64Pointer(4.21789696e+09),
+							InodesFree:     newUint64Pointer(655344),
+							Inodes:         newUint64Pointer(655360),
+							InodesUsed:     newUint64Pointer(16),
 						},
 						Name: "test",
 						PVCRef: &statsapi.PVCReference{
@@ -224,10 +227,12 @@ func TestVolumeStatsCollectorWithNullVolumeStatus(t *testing.T) {
 		}
 	)
 
-	mockStatsProvider := statstest.NewMockProvider(t)
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	mockStatsProvider := statstest.NewMockProvider(mockCtrl)
 
-	mockStatsProvider.EXPECT().ListPodStats(ctx).Return(podStats, nil).Maybe()
-	mockStatsProvider.EXPECT().ListPodStatsAndUpdateCPUNanoCoreUsage(ctx).Return(podStats, nil).Maybe()
+	mockStatsProvider.EXPECT().ListPodStats().Return(podStats, nil).AnyTimes()
+	mockStatsProvider.EXPECT().ListPodStatsAndUpdateCPUNanoCoreUsage().Return(podStats, nil).AnyTimes()
 	if err := testutil.CustomCollectAndCompare(&volumeStatsCollector{statsProvider: mockStatsProvider}, strings.NewReader(want), metrics...); err != nil {
 		t.Errorf("unexpected collecting result:\n%s", err)
 	}

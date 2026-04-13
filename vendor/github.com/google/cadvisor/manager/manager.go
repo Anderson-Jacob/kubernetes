@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
 // Manager of cAdvisor-monitored containers.
 package manager
 
@@ -29,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/google/cadvisor/accelerators"
 	"github.com/google/cadvisor/cache/memory"
 	"github.com/google/cadvisor/collector"
 	"github.com/google/cadvisor/container"
@@ -47,7 +46,7 @@ import (
 	"github.com/google/cadvisor/version"
 	"github.com/google/cadvisor/watcher"
 
-	"github.com/opencontainers/cgroups"
+	"github.com/opencontainers/runc/libcontainer/cgroups"
 
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
@@ -60,13 +59,10 @@ var eventStorageAgeLimit = flag.String("event_storage_age_limit", "default=24h",
 var eventStorageEventLimit = flag.String("event_storage_event_limit", "default=100000", "Max number of events to store (per type). Value is a comma separated list of key values, where the keys are event types (e.g.: creation, oom) or \"default\" and the value is an integer. Default is applied to all non-specified event types")
 var applicationMetricsCountLimit = flag.Int("application_metrics_count_limit", 100, "Max number of application metrics to store (per container)")
 
-// The namespace under which aliases are unique.
-const (
-	DockerNamespace = "docker"
-	PodmanNamespace = "podman"
-)
+// The namespace under which Docker aliases are unique.
+const DockerNamespace = "docker"
 
-var HousekeepingConfigFlags = HousekeepingConfig{
+var HousekeepingConfigFlags = HouskeepingConfig{
 	flag.Duration("max_housekeeping_interval", 60*time.Second, "Largest interval to allow between container housekeepings"),
 	flag.Bool("allow_dynamic_housekeeping", true, "Whether to allow the housekeeping interval to be dynamic"),
 }
@@ -141,20 +137,16 @@ type Manager interface {
 
 	// Returns debugging information. Map of lines per category.
 	DebugInfo() map[string][]string
-
-	AllPodmanContainers(c *info.ContainerInfoRequest) (map[string]info.ContainerInfo, error)
-
-	PodmanContainer(containerName string, query *info.ContainerInfoRequest) (info.ContainerInfo, error)
 }
 
 // Housekeeping configuration for the manager
-type HousekeepingConfig = struct {
+type HouskeepingConfig = struct {
 	Interval     *time.Duration
 	AllowDynamic *bool
 }
 
 // New takes a memory storage and returns a new manager.
-func New(memoryCache *memory.InMemoryCache, sysfs sysfs.SysFs, HousekeepingConfig HousekeepingConfig, includedMetricsSet container.MetricSet, collectorHTTPClient *http.Client, rawContainerCgroupPathPrefixWhiteList, containerEnvMetadataWhiteList []string, perfEventsFile string, resctrlInterval time.Duration) (Manager, error) {
+func New(memoryCache *memory.InMemoryCache, sysfs sysfs.SysFs, houskeepingConfig HouskeepingConfig, includedMetricsSet container.MetricSet, collectorHTTPClient *http.Client, rawContainerCgroupPathPrefixWhiteList, containerEnvMetadataWhiteList []string, perfEventsFile string, resctrlInterval time.Duration) (Manager, error) {
 	if memoryCache == nil {
 		return nil, fmt.Errorf("manager requires memory storage")
 	}
@@ -193,6 +185,7 @@ func New(memoryCache *memory.InMemoryCache, sysfs sysfs.SysFs, HousekeepingConfi
 	eventsChannel := make(chan watcher.ContainerEvent, 16)
 
 	newManager := &manager{
+		containers:                            make(map[namespacedContainerName]*containerData),
 		quitChannels:                          make([]chan error, 0, 2),
 		memoryCache:                           memoryCache,
 		fsInfo:                                fsInfo,
@@ -200,12 +193,13 @@ func New(memoryCache *memory.InMemoryCache, sysfs sysfs.SysFs, HousekeepingConfi
 		cadvisorContainer:                     selfContainer,
 		inHostNamespace:                       inHostNamespace,
 		startupTime:                           time.Now(),
-		maxHousekeepingInterval:               *HousekeepingConfig.Interval,
-		allowDynamicHousekeeping:              *HousekeepingConfig.AllowDynamic,
+		maxHousekeepingInterval:               *houskeepingConfig.Interval,
+		allowDynamicHousekeeping:              *houskeepingConfig.AllowDynamic,
 		includedMetrics:                       includedMetricsSet,
 		containerWatchers:                     []watcher.ContainerWatcher{},
 		eventsChannel:                         eventsChannel,
 		collectorHTTPClient:                   collectorHTTPClient,
+		nvidiaManager:                         accelerators.NewNvidiaManager(includedMetricsSet),
 		rawContainerCgroupPathPrefixWhiteList: rawContainerCgroupPathPrefixWhiteList,
 		containerEnvMetadataWhiteList:         containerEnvMetadataWhiteList,
 	}
@@ -222,7 +216,7 @@ func New(memoryCache *memory.InMemoryCache, sysfs sysfs.SysFs, HousekeepingConfi
 		return nil, err
 	}
 
-	newManager.resctrlManager, err = resctrl.NewManager(resctrlInterval, machineInfo.CPUVendorID, inHostNamespace)
+	newManager.resctrlManager, err = resctrl.NewManager(resctrlInterval, resctrl.Setup, machineInfo.CPUVendorID, inHostNamespace)
 	if err != nil {
 		klog.V(4).Infof("Cannot gather resctrl metrics: %v", err)
 	}
@@ -246,40 +240,9 @@ type namespacedContainerName struct {
 	Name string
 }
 
-// containerMap is a type-safe wrapper around sync.Map for storing containerData
-// keyed by namespacedContainerName.
-type containerMap struct {
-	m sync.Map
-}
-
-// Load returns the containerData for the given name, or nil if not found.
-func (c *containerMap) Load(name namespacedContainerName) (*containerData, bool) {
-	v, ok := c.m.Load(name)
-	if !ok {
-		return nil, false
-	}
-	return v.(*containerData), true
-}
-
-// Store stores the containerData for the given name.
-func (c *containerMap) Store(name namespacedContainerName, data *containerData) {
-	c.m.Store(name, data)
-}
-
-// Delete removes the containerData for the given name.
-func (c *containerMap) Delete(name namespacedContainerName) {
-	c.m.Delete(name)
-}
-
-// Range calls f for each container in the map. If f returns false, iteration stops.
-func (c *containerMap) Range(f func(name namespacedContainerName, data *containerData) bool) {
-	c.m.Range(func(key, value any) bool {
-		return f(key.(namespacedContainerName), value.(*containerData))
-	})
-}
-
 type manager struct {
-	containers               containerMap
+	containers               map[namespacedContainerName]*containerData
+	containersLock           sync.RWMutex
 	memoryCache              *memory.InMemoryCache
 	fsInfo                   fs.FsInfo
 	sysFs                    sysfs.SysFs
@@ -296,25 +259,13 @@ type manager struct {
 	containerWatchers        []watcher.ContainerWatcher
 	eventsChannel            chan watcher.ContainerEvent
 	collectorHTTPClient      *http.Client
+	nvidiaManager            stats.Manager
 	perfManager              stats.Manager
-	resctrlManager           resctrl.ResControlManager
+	resctrlManager           resctrl.Manager
 	// List of raw container cgroup path prefix whitelist.
 	rawContainerCgroupPathPrefixWhiteList []string
 	// List of container env prefix whitelist, the matched container envs would be collected into metrics as extra labels.
 	containerEnvMetadataWhiteList []string
-}
-
-func (m *manager) PodmanContainer(containerName string, query *info.ContainerInfoRequest) (info.ContainerInfo, error) {
-	container, err := m.namespacedContainer(containerName, PodmanNamespace)
-	if err != nil {
-		return info.ContainerInfo{}, err
-	}
-
-	inf, err := m.containerDataToContainerInfo(container, query)
-	if err != nil {
-		return info.ContainerInfo{}, err
-	}
-	return *inf, nil
 }
 
 // Start the container manager.
@@ -326,7 +277,7 @@ func (m *manager) Start() error {
 		klog.Errorf("Registration of the raw container factory failed: %v", err)
 	}
 
-	rawWatcher, err := raw.NewRawContainerWatcher(m.includedMetrics)
+	rawWatcher, err := raw.NewRawContainerWatcher()
 	if err != nil {
 		return err
 	}
@@ -376,6 +327,7 @@ func (m *manager) Start() error {
 }
 
 func (m *manager) Stop() error {
+	defer m.nvidiaManager.Destroy()
 	defer m.destroyCollectors()
 	// Stop and wait on all quit channels.
 	for i, c := range m.quitChannels {
@@ -395,14 +347,10 @@ func (m *manager) Stop() error {
 }
 
 func (m *manager) destroyCollectors() {
-	m.containers.Range(func(_ namespacedContainerName, container *containerData) bool {
-		if container == nil {
-			return true
-		}
+	for _, container := range m.containers {
 		container.perfCollector.Destroy()
 		container.resctrlCollector.Destroy()
-		return true
-	})
+	}
 }
 
 func (m *manager) updateMachineInfo(quit chan error) {
@@ -461,8 +409,17 @@ func (m *manager) globalHousekeeping(quit chan error) {
 }
 
 func (m *manager) getContainerData(containerName string) (*containerData, error) {
-	// Ensure we have the container.
-	cont, ok := m.containers.Load(namespacedContainerName{Name: containerName})
+	var cont *containerData
+	var ok bool
+	func() {
+		m.containersLock.RLock()
+		defer m.containersLock.RUnlock()
+
+		// Ensure we have the container.
+		cont, ok = m.containers[namespacedContainerName{
+			Name: containerName,
+		}]
+	}()
 	if !ok {
 		return nil, fmt.Errorf("unknown container %q", containerName)
 	}
@@ -590,7 +547,9 @@ func (m *manager) containerDataToContainerInfo(cont *containerData, query *info.
 }
 
 func (m *manager) getContainer(containerName string) (*containerData, error) {
-	cont, ok := m.containers.Load(namespacedContainerName{Name: containerName})
+	m.containersLock.RLock()
+	defer m.containersLock.RUnlock()
+	cont, ok := m.containers[namespacedContainerName{Name: containerName}]
 	if !ok {
 		return nil, fmt.Errorf("unknown container %q", containerName)
 	}
@@ -598,20 +557,21 @@ func (m *manager) getContainer(containerName string) (*containerData, error) {
 }
 
 func (m *manager) getSubcontainers(containerName string) map[string]*containerData {
-	matchedName := path.Join(containerName, "/")
-	containersMap := make(map[string]*containerData)
+	m.containersLock.RLock()
+	defer m.containersLock.RUnlock()
+	containersMap := make(map[string]*containerData, len(m.containers))
 
 	// Get all the unique subcontainers of the specified container
-	m.containers.Range(func(_ namespacedContainerName, cont *containerData) bool {
-		if cont == nil {
-			return true
+	matchedName := path.Join(containerName, "/")
+	for i := range m.containers {
+		if m.containers[i] == nil {
+			continue
 		}
-		name := cont.info.Name
+		name := m.containers[i].info.Name
 		if name == containerName || strings.HasPrefix(name, matchedName) {
-			containersMap[name] = cont
+			containersMap[m.containers[i].info.Name] = m.containers[i]
 		}
-		return true
-	})
+	}
 	return containersMap
 }
 
@@ -625,61 +585,71 @@ func (m *manager) SubcontainersInfo(containerName string, query *info.ContainerI
 	return m.containerDataSliceToContainerInfoSlice(containers, query)
 }
 
-func (m *manager) getAllNamespacedContainers(ns string) map[string]*containerData {
-	containers := make(map[string]*containerData)
+func (m *manager) getAllDockerContainers() map[string]*containerData {
+	m.containersLock.RLock()
+	defer m.containersLock.RUnlock()
+	containers := make(map[string]*containerData, len(m.containers))
 
-	// Get containers in a namespace.
-	m.containers.Range(func(name namespacedContainerName, cont *containerData) bool {
-		if cont == nil {
-			return true
-		}
-		if name.Namespace == ns {
+	// Get containers in the Docker namespace.
+	for name, cont := range m.containers {
+		if name.Namespace == DockerNamespace {
 			containers[cont.info.Name] = cont
 		}
-		return true
-	})
+	}
 	return containers
 }
 
 func (m *manager) AllDockerContainers(query *info.ContainerInfoRequest) (map[string]info.ContainerInfo, error) {
-	containers := m.getAllNamespacedContainers(DockerNamespace)
-	return m.containersInfo(containers, query)
+	containers := m.getAllDockerContainers()
+
+	output := make(map[string]info.ContainerInfo, len(containers))
+	for name, cont := range containers {
+		inf, err := m.containerDataToContainerInfo(cont, query)
+		if err != nil {
+			// Ignore the error because of race condition and return best-effort result.
+			if err == memory.ErrDataNotFound {
+				klog.Warningf("Error getting data for container %s because of race condition", name)
+				continue
+			}
+			return nil, err
+		}
+		output[name] = *inf
+	}
+	return output, nil
 }
 
-func (m *manager) namespacedContainer(containerName string, ns string) (*containerData, error) {
-	// Check for the container in the namespace.
-	if cont, ok := m.containers.Load(namespacedContainerName{Namespace: ns, Name: containerName}); ok {
-		return cont, nil
-	}
+func (m *manager) getDockerContainer(containerName string) (*containerData, error) {
+	m.containersLock.RLock()
+	defer m.containersLock.RUnlock()
+
+	// Check for the container in the Docker container namespace.
+	cont, ok := m.containers[namespacedContainerName{
+		Namespace: DockerNamespace,
+		Name:      containerName,
+	}]
 
 	// Look for container by short prefix name if no exact match found.
-	var cont *containerData
-	var err error
-	m.containers.Range(func(name namespacedContainerName, c *containerData) bool {
-		if name.Namespace == ns && strings.HasPrefix(name.Name, containerName) {
-			if cont == nil {
-				cont = c
-			} else {
-				err = fmt.Errorf("unable to find container in %q namespace. Container %q is not unique", ns, containerName)
-				return false // stop iteration
+	if !ok {
+		for contName, c := range m.containers {
+			if contName.Namespace == DockerNamespace && strings.HasPrefix(contName.Name, containerName) {
+				if cont == nil {
+					cont = c
+				} else {
+					return nil, fmt.Errorf("unable to find container. Container %q is not unique", containerName)
+				}
 			}
 		}
-		return true
-	})
 
-	if err != nil {
-		return nil, err
-	}
-
-	if cont == nil {
-		return nil, fmt.Errorf("unable to find container %q in %q namespace", containerName, ns)
+		if cont == nil {
+			return nil, fmt.Errorf("unable to find Docker container %q", containerName)
+		}
 	}
 
 	return cont, nil
 }
 
 func (m *manager) DockerContainer(containerName string, query *info.ContainerInfoRequest) (info.ContainerInfo, error) {
-	container, err := m.namespacedContainer(containerName, DockerNamespace)
+	container, err := m.getDockerContainer(containerName)
 	if err != nil {
 		return info.ContainerInfo{}, err
 	}
@@ -725,7 +695,7 @@ func (m *manager) GetRequestedContainersInfo(containerName string, options v2.Re
 		info, err := m.containerDataToContainerInfo(data, &query)
 		if err != nil {
 			if err == memory.ErrDataNotFound {
-				klog.V(4).Infof("Error getting data for container %s because of race condition", name)
+				klog.Warningf("Error getting data for container %s because of race condition", name)
 				continue
 			}
 			errs.append(name, "containerDataToContainerInfo", err)
@@ -751,23 +721,19 @@ func (m *manager) getRequestedContainers(containerName string, options v2.Reques
 				return containersMap, fmt.Errorf("unknown container: %q", containerName)
 			}
 		}
-	case v2.TypeDocker, v2.TypePodman:
-		namespace := map[string]string{
-			v2.TypeDocker: DockerNamespace,
-			v2.TypePodman: PodmanNamespace,
-		}[options.IdType]
+	case v2.TypeDocker:
 		if !options.Recursive {
 			containerName = strings.TrimPrefix(containerName, "/")
-			cont, err := m.namespacedContainer(containerName, namespace)
+			cont, err := m.getDockerContainer(containerName)
 			if err != nil {
 				return containersMap, err
 			}
 			containersMap[cont.info.Name] = cont
 		} else {
 			if containerName != "/" {
-				return containersMap, fmt.Errorf("invalid request for %s container %q with subcontainers", options.IdType, containerName)
+				return containersMap, fmt.Errorf("invalid request for docker container %q with subcontainers", containerName)
 			}
-			containersMap = m.getAllNamespacedContainers(namespace)
+			containersMap = m.getAllDockerContainers()
 		}
 	default:
 		return containersMap, fmt.Errorf("invalid request type %q", options.IdType)
@@ -865,7 +831,14 @@ func (m *manager) GetVersionInfo() (*info.VersionInfo, error) {
 }
 
 func (m *manager) Exists(containerName string) bool {
-	_, ok := m.containers.Load(namespacedContainerName{Name: containerName})
+	m.containersLock.RLock()
+	defer m.containersLock.RUnlock()
+
+	namespacedName := namespacedContainerName{
+		Name: containerName,
+	}
+
+	_, ok := m.containers[namespacedName]
 	return ok
 }
 
@@ -879,7 +852,7 @@ func (m *manager) GetProcessList(containerName string, options v2.RequestOptions
 		return nil, err
 	}
 	if len(conts) != 1 {
-		return nil, fmt.Errorf("expected the request to match only one container")
+		return nil, fmt.Errorf("Expected the request to match only one container")
 	}
 	// TODO(rjnagal): handle count? Only if we can do count by type (eg. top 5 cpu users)
 	ps := []v2.ProcessInfo{}
@@ -925,12 +898,19 @@ func (m *manager) registerCollectors(collectorConfigs map[string]string, cont *c
 
 // Create a container.
 func (m *manager) createContainer(containerName string, watchSource watcher.ContainerWatchSource) error {
+	m.containersLock.Lock()
+	defer m.containersLock.Unlock()
+
+	return m.createContainerLocked(containerName, watchSource)
+}
+
+func (m *manager) createContainerLocked(containerName string, watchSource watcher.ContainerWatchSource) error {
 	namespacedName := namespacedContainerName{
 		Name: containerName,
 	}
 
 	// Check that the container didn't already exist.
-	if _, ok := m.containers.Load(namespacedName); ok {
+	if _, ok := m.containers[namespacedName]; ok {
 		return nil
 	}
 
@@ -954,6 +934,17 @@ func (m *manager) createContainer(containerName string, watchSource watcher.Cont
 		return err
 	}
 
+	if !cgroups.IsCgroup2UnifiedMode() {
+		devicesCgroupPath, err := handler.GetCgroupPath("devices")
+		if err != nil {
+			klog.Warningf("Error getting devices cgroup path: %v", err)
+		} else {
+			cont.nvidiaCollector, err = m.nvidiaManager.GetCollector(devicesCgroupPath)
+			if err != nil {
+				klog.V(4).Infof("GPU metrics may be unavailable/incomplete for container %s: %s", cont.info.Name, err)
+			}
+		}
+	}
 	if m.includedMetrics.Has(container.PerfMetrics) {
 		perfCgroupPath, err := handler.GetCgroupPath("perf_event")
 		if err != nil {
@@ -967,12 +958,9 @@ func (m *manager) createContainer(containerName string, watchSource watcher.Cont
 	}
 
 	if m.includedMetrics.Has(container.ResctrlMetrics) {
-		m.machineMu.Lock()
-		noOfNUMA := len(m.machineInfo.Topology)
-		m.machineMu.Unlock()
 		cont.resctrlCollector, err = m.resctrlManager.GetCollector(containerName, func() ([]string, error) {
 			return cont.getContainerPids(m.inHostNamespace)
-		}, noOfNUMA)
+		}, len(m.machineInfo.Topology))
 		if err != nil {
 			klog.V(4).Infof("resctrl metrics will not be available for container %s: %s", cont.info.Name, err)
 		}
@@ -987,12 +975,12 @@ func (m *manager) createContainer(containerName string, watchSource watcher.Cont
 	}
 
 	// Add the container name and all its aliases. The aliases must be within the namespace of the factory.
-	m.containers.Store(namespacedName, cont)
+	m.containers[namespacedName] = cont
 	for _, alias := range cont.info.Aliases {
-		m.containers.Store(namespacedContainerName{
+		m.containers[namespacedContainerName{
 			Namespace: cont.info.Namespace,
 			Name:      alias,
-		}, cont)
+		}] = cont
 	}
 
 	klog.V(3).Infof("Added container: %q (aliases: %v, namespace: %q)", containerName, cont.info.Aliases, cont.info.Namespace)
@@ -1021,35 +1009,37 @@ func (m *manager) createContainer(containerName string, watchSource watcher.Cont
 }
 
 func (m *manager) destroyContainer(containerName string) error {
+	m.containersLock.Lock()
+	defer m.containersLock.Unlock()
+
+	return m.destroyContainerLocked(containerName)
+}
+
+func (m *manager) destroyContainerLocked(containerName string) error {
 	namespacedName := namespacedContainerName{
 		Name: containerName,
 	}
-	cont, ok := m.containers.Load(namespacedName)
+	cont, ok := m.containers[namespacedName]
 	if !ok {
 		// Already destroyed, done.
 		return nil
 	}
 
-	exitCode, err := cont.handler.GetExitCode()
-	if err != nil {
-		klog.V(4).Infof("Could not retrieve exit code for container %q: %v (using -1)", containerName, err)
-		exitCode = -1
-	}
-
-	err = cont.Stop()
+	// Tell the container to stop.
+	err := cont.Stop()
 	if err != nil {
 		return err
 	}
 
 	// Remove the container from our records (and all its aliases).
-	m.containers.Delete(namespacedName)
+	delete(m.containers, namespacedName)
 	for _, alias := range cont.info.Aliases {
-		m.containers.Delete(namespacedContainerName{
+		delete(m.containers, namespacedContainerName{
 			Namespace: cont.info.Namespace,
 			Name:      alias,
 		})
 	}
-	klog.V(3).Infof("Destroyed container: %q (aliases: %v, namespace: %q, exit_code: %d)", containerName, cont.info.Aliases, cont.info.Namespace, exitCode)
+	klog.V(3).Infof("Destroyed container: %q (aliases: %v, namespace: %q)", containerName, cont.info.Aliases, cont.info.Namespace)
 
 	contRef, err := cont.handler.ContainerReference()
 	if err != nil {
@@ -1060,11 +1050,6 @@ func (m *manager) destroyContainer(containerName string) error {
 		ContainerName: contRef.Name,
 		Timestamp:     time.Now(),
 		EventType:     info.EventContainerDeletion,
-		EventData: info.EventData{
-			ContainerDeletion: &info.ContainerDeletionEventData{
-				ExitCode: exitCode,
-			},
-		},
 	}
 	err = m.eventHandler.AddEvent(newEvent)
 	if err != nil {
@@ -1076,7 +1061,11 @@ func (m *manager) destroyContainer(containerName string) error {
 // Detect all containers that have been added or deleted from the specified container.
 func (m *manager) getContainersDiff(containerName string) (added []info.ContainerReference, removed []info.ContainerReference, err error) {
 	// Get all subcontainers recursively.
-	cont, ok := m.containers.Load(namespacedContainerName{Name: containerName})
+	m.containersLock.RLock()
+	cont, ok := m.containers[namespacedContainerName{
+		Name: containerName,
+	}]
+	m.containersLock.RUnlock()
 	if !ok {
 		return nil, nil, fmt.Errorf("failed to find container %q while checking for new containers", containerName)
 	}
@@ -1087,23 +1076,24 @@ func (m *manager) getContainersDiff(containerName string) (added []info.Containe
 	}
 	allContainers = append(allContainers, info.ContainerReference{Name: containerName})
 
+	m.containersLock.RLock()
+	defer m.containersLock.RUnlock()
+
 	// Determine which were added and which were removed.
 	allContainersSet := make(map[string]*containerData)
-	m.containers.Range(func(name namespacedContainerName, cont *containerData) bool {
-		if cont == nil {
-			return true
-		}
+	for name, d := range m.containers {
 		// Only add the canonical name.
-		if cont.info.Name == name.Name {
-			allContainersSet[name.Name] = cont
+		if d.info.Name == name.Name {
+			allContainersSet[name.Name] = d
 		}
-		return true
-	})
+	}
 
 	// Added containers
 	for _, c := range allContainers {
 		delete(allContainersSet, c.Name)
-		_, ok := m.containers.Load(namespacedContainerName{Name: c.Name})
+		_, ok := m.containers[namespacedContainerName{
+			Name: c.Name,
+		}]
 		if !ok {
 			added = append(added, c)
 		}
@@ -1334,13 +1324,16 @@ func (m *manager) DebugInfo() map[string][]string {
 	debugInfo := container.DebugInfo()
 
 	// Get unique containers.
-	conts := make(map[*containerData]struct{})
-	m.containers.Range(func(_ namespacedContainerName, cont *containerData) bool {
-		if cont != nil {
-			conts[cont] = struct{}{}
+	var conts map[*containerData]struct{}
+	func() {
+		m.containersLock.RLock()
+		defer m.containersLock.RUnlock()
+
+		conts = make(map[*containerData]struct{}, len(m.containers))
+		for _, c := range m.containers {
+			conts[c] = struct{}{}
 		}
-		return true
-	})
+	}()
 
 	// List containers.
 	lines := make([]string, 0, len(conts))
@@ -1377,28 +1370,6 @@ func (m *manager) getFsInfoByDeviceName(deviceName string) (v2.FsInfo, error) {
 		}
 	}
 	return v2.FsInfo{}, fmt.Errorf("cannot find filesystem info for device %q", deviceName)
-}
-
-func (m *manager) containersInfo(containers map[string]*containerData, query *info.ContainerInfoRequest) (map[string]info.ContainerInfo, error) {
-	output := make(map[string]info.ContainerInfo, len(containers))
-	for name, cont := range containers {
-		inf, err := m.containerDataToContainerInfo(cont, query)
-		if err != nil {
-			// Ignore the error because of race condition and return best-effort result.
-			if err == memory.ErrDataNotFound {
-				klog.V(4).Infof("Error getting data for container %s because of race condition", name)
-				continue
-			}
-			return nil, err
-		}
-		output[name] = *inf
-	}
-	return output, nil
-}
-
-func (m *manager) AllPodmanContainers(query *info.ContainerInfoRequest) (map[string]info.ContainerInfo, error) {
-	containers := m.getAllNamespacedContainers(PodmanNamespace)
-	return m.containersInfo(containers, query)
 }
 
 func getVersionInfo() (*info.VersionInfo, error) {

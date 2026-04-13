@@ -146,12 +146,12 @@ func TestPrune(t *testing.T) {
 					Extensions: structuralschema.Extensions{XPreserveUnknownFields: true},
 					Generic: structuralschema.Generic{
 						Type: "object",
-					},
-					AdditionalProperties: &structuralschema.StructuralOrBool{
-						Structural: &structuralschema.Structural{
-							Generic: structuralschema.Generic{Type: "object"},
-							Properties: map[string]structuralschema.Structural{
-								"specified": {Generic: structuralschema.Generic{Type: "object"}},
+						AdditionalProperties: &structuralschema.StructuralOrBool{
+							Structural: &structuralschema.Structural{
+								Generic: structuralschema.Generic{Type: "object"},
+								Properties: map[string]structuralschema.Structural{
+									"specified": {Generic: structuralschema.Generic{Type: "object"}},
+								},
 							},
 						},
 					},
@@ -159,12 +159,12 @@ func TestPrune(t *testing.T) {
 				"preservingAdditionalPropertiesKeyPruneValues": {
 					Generic: structuralschema.Generic{
 						Type: "object",
-					},
-					AdditionalProperties: &structuralschema.StructuralOrBool{
-						Structural: &structuralschema.Structural{
-							Generic: structuralschema.Generic{Type: "object"},
-							Properties: map[string]structuralschema.Structural{
-								"specified": {Generic: structuralschema.Generic{Type: "object"}},
+						AdditionalProperties: &structuralschema.StructuralOrBool{
+							Structural: &structuralschema.Structural{
+								Generic: structuralschema.Generic{Type: "object"},
+								Properties: map[string]structuralschema.Structural{
+									"specified": {Generic: structuralschema.Generic{Type: "object"}},
+								},
 							},
 						},
 					},
@@ -203,10 +203,12 @@ func TestPrune(t *testing.T) {
 			Properties: map[string]structuralschema.Structural{
 				"a": {},
 				"c": {
-					AdditionalProperties: &structuralschema.StructuralOrBool{
-						Structural: &structuralschema.Structural{
-							Generic: structuralschema.Generic{
-								Type: "integer",
+					Generic: structuralschema.Generic{
+						AdditionalProperties: &structuralschema.StructuralOrBool{
+							Structural: &structuralschema.Structural{
+								Generic: structuralschema.Generic{
+									Type: "integer",
+								},
 							},
 						},
 					},
@@ -218,8 +220,10 @@ func TestPrune(t *testing.T) {
 			Properties: map[string]structuralschema.Structural{
 				"a": {},
 				"c": {
-					AdditionalProperties: &structuralschema.StructuralOrBool{
-						Bool: false,
+					Generic: structuralschema.Generic{
+						AdditionalProperties: &structuralschema.StructuralOrBool{
+							Bool: false,
+						},
 					},
 				},
 			},

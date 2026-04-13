@@ -25,8 +25,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/csi-translation-lib/plugins"
-	"k8s.io/klog/v2/ktesting"
-	_ "k8s.io/klog/v2/ktesting/init"
 )
 
 var (
@@ -47,7 +45,6 @@ var (
 )
 
 func TestTranslationStability(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	testCases := []struct {
 		name string
 		pv   *v1.PersistentVolume
@@ -87,7 +84,7 @@ func TestTranslationStability(t *testing.T) {
 	for _, test := range testCases {
 		ctl := New()
 		t.Logf("Testing %v", test.name)
-		csiSource, err := ctl.TranslateInTreePVToCSI(logger, test.pv)
+		csiSource, err := ctl.TranslateInTreePVToCSI(test.pv)
 		if err != nil {
 			t.Errorf("Error when translating to CSI: %v", err)
 		}
@@ -102,7 +99,6 @@ func TestTranslationStability(t *testing.T) {
 }
 
 func TestTopologyTranslation(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	testCases := []struct {
 		name                 string
 		key                  string
@@ -193,17 +189,6 @@ func TestTopologyTranslation(t *testing.T) {
 			pv:                   makeAWSEBSPV(kubernetesGATopologyLabels, makeTopology(v1.LabelTopologyZone, "us-east-2a")),
 			expectedNodeAffinity: makeNodeAffinity(false /*multiTerms*/, plugins.AWSEBSTopologyKey, "us-east-2a"),
 		},
-		// Cinder test cases: test mosty topology key, i.e., don't repeat testing done with GCE
-		{
-			name:                 "OpenStack Cinder with zone labels",
-			pv:                   makeCinderPV(kubernetesBetaTopologyLabels, nil /*topology*/),
-			expectedNodeAffinity: makeNodeAffinity(false /*multiTerms*/, plugins.CinderTopologyKey, "us-east-1a"),
-		},
-		{
-			name:                 "OpenStack Cinder with zone labels and topology",
-			pv:                   makeCinderPV(kubernetesBetaTopologyLabels, makeTopology(v1.LabelFailureDomainBetaZone, "us-east-2a")),
-			expectedNodeAffinity: makeNodeAffinity(false /*multiTerms*/, plugins.CinderTopologyKey, "us-east-2a"),
-		},
 	}
 
 	for _, test := range testCases {
@@ -211,7 +196,7 @@ func TestTopologyTranslation(t *testing.T) {
 		t.Logf("Testing %v", test.name)
 
 		// Translate to CSI PV and check translated node affinity
-		newCSIPV, err := ctl.TranslateInTreePVToCSI(logger, test.pv)
+		newCSIPV, err := ctl.TranslateInTreePVToCSI(test.pv)
 		if err != nil {
 			t.Errorf("Error when translating to CSI: %v", err)
 		}
@@ -235,7 +220,7 @@ func TestTopologyTranslation(t *testing.T) {
 			}
 			// verify that either beta or GA kubernetes topology key should exist
 			if !(plugins.TopologyKeyExist(v1.LabelFailureDomainBetaZone, nodeAffinity) || plugins.TopologyKeyExist(v1.LabelTopologyZone, nodeAffinity)) {
-				t.Errorf("Expected node affinity kubernetes topology label exist, got %v", *nodeAffinity)
+				t.Errorf("Expected node affinity kuberenetes topology label exist, got %v", *nodeAffinity)
 			}
 		} else {
 			nodeAffinity := newCSIPV.Spec.NodeAffinity
@@ -306,18 +291,6 @@ func makeAWSEBSPV(labels map[string]string, topology *v1.NodeSelectorRequirement
 	return pv
 }
 
-func makeCinderPV(labels map[string]string, topology *v1.NodeSelectorRequirement) *v1.PersistentVolume {
-	pv := makePV(labels, topology)
-	pv.Spec.PersistentVolumeSource = v1.PersistentVolumeSource{
-		Cinder: &v1.CinderPersistentVolumeSource{
-			VolumeID: "vol1",
-			FSType:   "ext4",
-			ReadOnly: false,
-		},
-	}
-	return pv
-}
-
 func makeNodeAffinity(multiTerms bool, key string, values ...string) *v1.VolumeNodeAffinity {
 	nodeAffinity := &v1.VolumeNodeAffinity{
 		Required: &v1.NodeSelector{
@@ -369,13 +342,12 @@ func makeTopology(key string, values ...string) *v1.NodeSelectorRequirement {
 func TestTranslateInTreeInlineVolumeToCSINameUniqueness(t *testing.T) {
 	for driverName := range inTreePlugins {
 		t.Run(driverName, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
 			ctl := New()
 			vs1, err := generateUniqueVolumeSource(driverName)
 			if err != nil {
 				t.Fatalf("Couldn't generate random source: %v", err)
 			}
-			pv1, err := ctl.TranslateInTreeInlineVolumeToCSI(logger, &v1.Volume{
+			pv1, err := ctl.TranslateInTreeInlineVolumeToCSI(&v1.Volume{
 				VolumeSource: vs1,
 			}, "")
 			if err != nil {
@@ -385,7 +357,7 @@ func TestTranslateInTreeInlineVolumeToCSINameUniqueness(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Couldn't generate random source: %v", err)
 			}
-			pv2, err := ctl.TranslateInTreeInlineVolumeToCSI(logger, &v1.Volume{
+			pv2, err := ctl.TranslateInTreeInlineVolumeToCSI(&v1.Volume{
 				VolumeSource: vs2,
 			}, "")
 			if err != nil {
@@ -417,12 +389,6 @@ func generateUniqueVolumeSource(driverName string) (v1.VolumeSource, error) {
 			},
 		}, nil
 
-	case plugins.CinderDriverName:
-		return v1.VolumeSource{
-			Cinder: &v1.CinderVolumeSource{
-				VolumeID: string(uuid.NewUUID()),
-			},
-		}, nil
 	case plugins.AzureDiskDriverName:
 		return v1.VolumeSource{
 			AzureDisk: &v1.AzureDiskVolumeSource{
@@ -450,6 +416,12 @@ func generateUniqueVolumeSource(driverName string) (v1.VolumeSource, error) {
 				VolumeID: string(uuid.NewUUID()),
 			},
 		}, nil
+	case plugins.RBDDriverName:
+		return v1.VolumeSource{
+			RBD: &v1.RBDVolumeSource{
+				RBDImage: string(uuid.NewUUID()),
+			},
+		}, nil
 	default:
 		return v1.VolumeSource{}, fmt.Errorf("couldn't find logic for driver: %v", driverName)
 	}
@@ -470,6 +442,11 @@ func TestPluginNameMappings(t *testing.T) {
 			name:             "AWS EBS plugin name",
 			inTreePluginName: "kubernetes.io/aws-ebs",
 			csiPluginName:    "ebs.csi.aws.com",
+		},
+		{
+			name:             "RBD plugin name",
+			inTreePluginName: "kubernetes.io/rbd",
+			csiPluginName:    "rbd.csi.ceph.com",
 		},
 	}
 	for _, test := range testCases {

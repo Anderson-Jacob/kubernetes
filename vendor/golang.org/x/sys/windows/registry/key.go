@@ -3,6 +3,7 @@
 // license that can be found in the LICENSE file.
 
 //go:build windows
+// +build windows
 
 // Package registry provides access to the Windows registry.
 //
@@ -164,12 +165,7 @@ loopItems:
 func CreateKey(k Key, path string, access uint32) (newk Key, openedExisting bool, err error) {
 	var h syscall.Handle
 	var d uint32
-	var pathPointer *uint16
-	pathPointer, err = syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return 0, false, err
-	}
-	err = regCreateKeyEx(syscall.Handle(k), pathPointer,
+	err = regCreateKeyEx(syscall.Handle(k), syscall.StringToUTF16Ptr(path),
 		0, nil, _REG_OPTION_NON_VOLATILE, access, nil, &h, &d)
 	if err != nil {
 		return 0, false, err
@@ -179,11 +175,7 @@ func CreateKey(k Key, path string, access uint32) (newk Key, openedExisting bool
 
 // DeleteKey deletes the subkey path of key k and its values.
 func DeleteKey(k Key, path string) error {
-	pathPointer, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return err
-	}
-	return regDeleteKey(syscall.Handle(k), pathPointer)
+	return regDeleteKey(syscall.Handle(k), syscall.StringToUTF16Ptr(path))
 }
 
 // A KeyInfo describes the statistics of a key. It is returned by Stat.

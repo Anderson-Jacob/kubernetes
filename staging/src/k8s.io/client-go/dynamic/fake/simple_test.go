@@ -22,14 +22,13 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/util/watchlist"
+	"k8s.io/apimachinery/pkg/util/diff"
 )
 
 const (
@@ -61,12 +60,6 @@ func newUnstructuredWithSpec(spec map[string]interface{}) *unstructured.Unstruct
 	return u
 }
 
-func TestDoesClientSupportWatchListSemantics(t *testing.T) {
-	target := &FakeDynamicClient{}
-	if !watchlist.DoesClientNotSupportWatchListSemantics(target) {
-		t.Fatalf("FakeDynamicClient should NOT support WatchList semantics")
-	}
-}
 func TestGet(t *testing.T) {
 	scheme := runtime.NewScheme()
 
@@ -87,7 +80,7 @@ func TestGet(t *testing.T) {
 		},
 	}
 	if !equality.Semantic.DeepEqual(get, expected) {
-		t.Fatal(cmp.Diff(expected, get))
+		t.Fatal(diff.ObjectGoPrintDiff(expected, get))
 	}
 }
 
@@ -106,7 +99,7 @@ func TestListDecoding(t *testing.T) {
 		Items: []unstructured.Unstructured{},
 	}
 	if !equality.Semantic.DeepEqual(list, expectedList) {
-		t.Fatal(cmp.Diff(expectedList, list))
+		t.Fatal(diff.ObjectGoPrintDiff(expectedList, list))
 	}
 }
 
@@ -124,7 +117,7 @@ func TestGetDecoding(t *testing.T) {
 		},
 	}
 	if !equality.Semantic.DeepEqual(get, expectedObj) {
-		t.Fatal(cmp.Diff(expectedObj, get))
+		t.Fatal(diff.ObjectGoPrintDiff(expectedObj, get))
 	}
 }
 
@@ -152,7 +145,7 @@ func TestList(t *testing.T) {
 		*newUnstructured("group/version", "TheKind", "ns-foo", "name-foo"),
 	}
 	if !equality.Semantic.DeepEqual(listFirst.Items, expected) {
-		t.Fatal(cmp.Diff(expected, listFirst.Items))
+		t.Fatal(diff.ObjectGoPrintDiff(expected, listFirst.Items))
 	}
 }
 
@@ -186,7 +179,7 @@ func Test_ListKind(t *testing.T) {
 			"kind":       "TheKindList",
 			"metadata": map[string]interface{}{
 				"continue":        "",
-				"resourceVersion": "4", // Three objects created so far, starting value is 1.
+				"resourceVersion": "",
 			},
 		},
 		Items: []unstructured.Unstructured{
@@ -196,7 +189,7 @@ func Test_ListKind(t *testing.T) {
 		},
 	}
 	if !equality.Semantic.DeepEqual(listFirst, expectedList) {
-		t.Fatal(cmp.Diff(expectedList, listFirst))
+		t.Fatal(diff.ObjectGoPrintDiff(expectedList, listFirst))
 	}
 }
 
@@ -249,7 +242,7 @@ func (tc *patchTestCase) verifyResult(result *unstructured.Unstructured) error {
 		return nil
 	}
 	if !equality.Semantic.DeepEqual(result, tc.expectedPatchedObject) {
-		return fmt.Errorf("unexpected diff in received object: %s", cmp.Diff(tc.expectedPatchedObject, result))
+		return fmt.Errorf("unexpected diff in received object: %s", diff.ObjectGoPrintDiff(tc.expectedPatchedObject, result))
 	}
 	return nil
 }
@@ -340,7 +333,7 @@ func TestListWithUnstructuredObjectsAndTypedScheme(t *testing.T) {
 
 	expectedList := &unstructured.UnstructuredList{}
 	expectedList.SetGroupVersionKind(listGVK)
-	expectedList.SetResourceVersion("2") // One object created so far, initial value is 1.
+	expectedList.SetResourceVersion("") // by product of the fake setting resource version
 	expectedList.SetContinue("")
 	expectedList.Items = append(expectedList.Items, u)
 
@@ -369,7 +362,7 @@ func TestListWithNoFixturesAndTypedScheme(t *testing.T) {
 
 	expectedList := &unstructured.UnstructuredList{}
 	expectedList.SetGroupVersionKind(listGVK)
-	expectedList.SetResourceVersion("1") // No objects created so far.
+	expectedList.SetResourceVersion("") // by product of the fake setting resource version
 	expectedList.SetContinue("")
 
 	if diff := cmp.Diff(expectedList, list); diff != "" {
@@ -402,7 +395,7 @@ func TestListWithNoScheme(t *testing.T) {
 
 	expectedList := &unstructured.UnstructuredList{}
 	expectedList.SetGroupVersionKind(listGVK)
-	expectedList.SetResourceVersion("2") // One object created so far, initial value is 1.
+	expectedList.SetResourceVersion("") // by product of the fake setting resource version
 	expectedList.SetContinue("")
 	expectedList.Items = append(expectedList.Items, u)
 
@@ -429,6 +422,8 @@ func TestListWithTypedFixtures(t *testing.T) {
 	u.SetGroupVersionKind(r.GetObjectKind().GroupVersionKind())
 	u.SetName(r.GetName())
 	u.SetNamespace(r.GetNamespace())
+	// Needed see: https://github.com/kubernetes/kubernetes/issues/67610
+	unstructured.SetNestedField(u.Object, nil, "metadata", "creationTimestamp")
 
 	typedScheme := runtime.NewScheme()
 	typedScheme.AddKnownTypeWithName(gvk, &mockResource{})
@@ -443,7 +438,7 @@ func TestListWithTypedFixtures(t *testing.T) {
 
 	expectedList := &unstructured.UnstructuredList{}
 	expectedList.SetGroupVersionKind(listGVK)
-	expectedList.SetResourceVersion("2") // One object created so far, initial value is 1.
+	expectedList.SetResourceVersion("") // by product of the fake setting resource version
 	expectedList.SetContinue("")
 	expectedList.Items = []unstructured.Unstructured{u}
 

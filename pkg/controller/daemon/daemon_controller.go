@@ -18,12 +18,13 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
 	"sort"
 	"sync"
 	"time"
+
+	"k8s.io/klog/v2"
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
@@ -31,12 +32,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	appsinformers "k8s.io/client-go/informers/apps/v1"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -51,13 +49,10 @@ import (
 	"k8s.io/client-go/util/workqueue"
 	v1helper "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
-	"k8s.io/klog/v2"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller"
-	"k8s.io/kubernetes/pkg/controller/daemon/metrics"
 	"k8s.io/kubernetes/pkg/controller/daemon/util"
-	consistencyutil "k8s.io/kubernetes/pkg/controller/util/consistency"
-	"k8s.io/kubernetes/pkg/features"
+	"k8s.io/utils/integer"
 )
 
 const (
@@ -80,19 +75,6 @@ const (
 	FailedPlacementReason = "FailedPlacement"
 	// FailedDaemonPodReason is added to an event when the status of a Pod of a DaemonSet is 'Failed'.
 	FailedDaemonPodReason = "FailedDaemonPod"
-	// SucceededDaemonPodReason is added to an event when the status of a Pod of a DaemonSet is 'Succeeded'.
-	SucceededDaemonPodReason = "SucceededDaemonPod"
-)
-
-var (
-	daemonsetGroupResource = schema.GroupResource{
-		Group:    "apps",
-		Resource: "daemonsets",
-	}
-	podGroupResource = schema.GroupResource{
-		Group:    "",
-		Resource: "pods",
-	}
 )
 
 // controllerKind contains the schema.GroupVersionKind for this controller type.
@@ -131,8 +113,8 @@ type DaemonSetsController struct {
 	historyStoreSynced cache.InformerSynced
 	// podLister get list/get pods from the shared informers's store
 	podLister corelisters.PodLister
-	// podIndexer allows looking up pods by node name or by ControllerRef UID
-	podIndexer cache.Indexer
+	// podNodeIndex indexes pods by their nodeName
+	podNodeIndex cache.Indexer
 	// podStoreSynced returns true if the pod store has been synced at least once.
 	// Added as a member to the struct to allow injection for testing.
 	podStoreSynced cache.InformerSynced
@@ -143,20 +125,13 @@ type DaemonSetsController struct {
 	nodeStoreSynced cache.InformerSynced
 
 	// DaemonSet keys that need to be synced.
-	queue workqueue.TypedRateLimitingInterface[string]
-
-	// nodeUpdateQueue is a workqueue that processes node updates to ensure DaemonSets
-	// are properly reconciled when node properties change
-	nodeUpdateQueue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 
 	failedPodsBackoff *flowcontrol.Backoff
-
-	consistencyStore consistencyutil.ConsistencyStore
 }
 
 // NewDaemonSetsController creates a new DaemonSetsController
 func NewDaemonSetsController(
-	ctx context.Context,
 	daemonSetInformer appsinformers.DaemonSetInformer,
 	historyInformer appsinformers.ControllerRevisionInformer,
 	podInformer coreinformers.PodInformer,
@@ -164,32 +139,7 @@ func NewDaemonSetsController(
 	kubeClient clientset.Interface,
 	failedPodsBackoff *flowcontrol.Backoff,
 ) (*DaemonSetsController, error) {
-	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
-	logger := klog.FromContext(ctx)
-	var consistencyStore consistencyutil.ConsistencyStore
-	var podWriteCallback func(pod *v1.Pod, ds *metav1.OwnerReference)
-	if utilfeature.DefaultFeatureGate.Enabled(features.StaleControllerConsistencyDaemonSet) {
-		consistencyStore = consistencyutil.NewConsistencyStore(map[schema.GroupResource]consistencyutil.LastSyncRVGetter{
-			podGroupResource:       podInformer.Informer().GetStore(),
-			daemonsetGroupResource: daemonSetInformer.Informer().GetStore(),
-		})
-		podWriteCallback = func(pod *v1.Pod, ds *metav1.OwnerReference) {
-			if ds == nil {
-				return
-			}
-			consistencyStore.WroteAt(
-				types.NamespacedName{
-					Namespace: pod.Namespace,
-					Name:      ds.Name,
-				},
-				ds.UID,
-				podGroupResource,
-				pod.ResourceVersion,
-			)
-		}
-	} else {
-		consistencyStore = consistencyutil.NewNoopConsistencyStore()
-	}
+	eventBroadcaster := record.NewBroadcaster()
 
 	dsc := &DaemonSetsController{
 		kubeClient:       kubeClient,
@@ -198,84 +148,50 @@ func NewDaemonSetsController(
 		podControl: controller.RealPodControl{
 			KubeClient: kubeClient,
 			Recorder:   eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "daemonset-controller"}),
-			OnWrite:    podWriteCallback,
 		},
-
 		crControl: controller.RealControllerRevisionControl{
 			KubeClient: kubeClient,
 		},
 		burstReplicas: BurstReplicas,
 		expectations:  controller.NewControllerExpectations(),
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "daemonset",
-			},
-		),
-		nodeUpdateQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "daemonset-node-updates",
-			},
-		),
-		consistencyStore: consistencyStore,
+		queue:         workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "daemonset"),
 	}
 
 	daemonSetInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			dsc.addDaemonset(logger, obj)
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			dsc.updateDaemonset(logger, oldObj, newObj)
-		},
-		DeleteFunc: func(obj interface{}) {
-			dsc.deleteDaemonset(logger, obj)
-		},
+		AddFunc:    dsc.addDaemonset,
+		UpdateFunc: dsc.updateDaemonset,
+		DeleteFunc: dsc.deleteDaemonset,
 	})
 	dsc.dsLister = daemonSetInformer.Lister()
 	dsc.dsStoreSynced = daemonSetInformer.Informer().HasSynced
 
 	historyInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			dsc.addHistory(logger, obj)
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			dsc.updateHistory(logger, oldObj, newObj)
-		},
-		DeleteFunc: func(obj interface{}) {
-			dsc.deleteHistory(logger, obj)
-		},
+		AddFunc:    dsc.addHistory,
+		UpdateFunc: dsc.updateHistory,
+		DeleteFunc: dsc.deleteHistory,
 	})
 	dsc.historyLister = historyInformer.Lister()
 	dsc.historyStoreSynced = historyInformer.Informer().HasSynced
 
 	// Watch for creation/deletion of pods. The reason we watch is that we don't want a daemon set to create/delete
 	// more pods until all the effects (expectations) of a daemon set's create/delete have been observed.
-
 	podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			dsc.addPod(logger, obj)
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			dsc.updatePod(logger, oldObj, newObj)
-		},
-		DeleteFunc: func(obj interface{}) {
-			dsc.deletePod(logger, obj)
-		},
+		AddFunc:    dsc.addPod,
+		UpdateFunc: dsc.updatePod,
+		DeleteFunc: dsc.deletePod,
 	})
 	dsc.podLister = podInformer.Lister()
+
+	// This custom indexer will index pods based on their NodeName which will decrease the amount of pods we need to get in simulate() call.
+	podInformer.Informer().GetIndexer().AddIndexers(cache.Indexers{
+		"nodeName": indexByPodNodeName,
+	})
+	dsc.podNodeIndex = podInformer.Informer().GetIndexer()
 	dsc.podStoreSynced = podInformer.Informer().HasSynced
-	controller.AddPodNodeNameIndexer(podInformer.Informer())
-	controller.AddPodControllerIndexer(podInformer.Informer())
-	dsc.podIndexer = podInformer.Informer().GetIndexer()
 
 	nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			dsc.addNode(logger, obj)
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			dsc.updateNode(logger, oldObj, newObj)
-		},
+		AddFunc:    dsc.addNode,
+		UpdateFunc: dsc.updateNode,
 	},
 	)
 	dsc.nodeStoreSynced = nodeInformer.Informer().HasSynced
@@ -286,17 +202,28 @@ func NewDaemonSetsController(
 
 	dsc.failedPodsBackoff = failedPodsBackoff
 
-	metrics.Register()
 	return dsc, nil
 }
 
-func (dsc *DaemonSetsController) addDaemonset(logger klog.Logger, obj interface{}) {
+func indexByPodNodeName(obj interface{}) ([]string, error) {
+	pod, ok := obj.(*v1.Pod)
+	if !ok {
+		return []string{}, nil
+	}
+	// We are only interested in active pods with nodeName set
+	if len(pod.Spec.NodeName) == 0 || pod.Status.Phase == v1.PodSucceeded || pod.Status.Phase == v1.PodFailed {
+		return []string{}, nil
+	}
+	return []string{pod.Spec.NodeName}, nil
+}
+
+func (dsc *DaemonSetsController) addDaemonset(obj interface{}) {
 	ds := obj.(*apps.DaemonSet)
-	logger.V(4).Info("Adding daemon set", "daemonset", klog.KObj(ds))
+	klog.V(4).Infof("Adding daemon set %s", ds.Name)
 	dsc.enqueueDaemonSet(ds)
 }
 
-func (dsc *DaemonSetsController) updateDaemonset(logger klog.Logger, cur, old interface{}) {
+func (dsc *DaemonSetsController) updateDaemonset(cur, old interface{}) {
 	oldDS := old.(*apps.DaemonSet)
 	curDS := cur.(*apps.DaemonSet)
 
@@ -307,17 +234,17 @@ func (dsc *DaemonSetsController) updateDaemonset(logger klog.Logger, cur, old in
 			utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", oldDS, err))
 			return
 		}
-		dsc.deleteDaemonset(logger, cache.DeletedFinalStateUnknown{
+		dsc.deleteDaemonset(cache.DeletedFinalStateUnknown{
 			Key: key,
 			Obj: oldDS,
 		})
 	}
 
-	logger.V(4).Info("Updating daemon set", "daemonset", klog.KObj(oldDS))
+	klog.V(4).Infof("Updating daemon set %s", oldDS.Name)
 	dsc.enqueueDaemonSet(curDS)
 }
 
-func (dsc *DaemonSetsController) deleteDaemonset(logger klog.Logger, obj interface{}) {
+func (dsc *DaemonSetsController) deleteDaemonset(obj interface{}) {
 	ds, ok := obj.(*apps.DaemonSet)
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
@@ -331,23 +258,16 @@ func (dsc *DaemonSetsController) deleteDaemonset(logger klog.Logger, obj interfa
 			return
 		}
 	}
-	logger.V(4).Info("Deleting daemon set", "daemonset", klog.KObj(ds))
+	klog.V(4).Infof("Deleting daemon set %s", ds.Name)
 
 	key, err := controller.KeyFunc(ds)
 	if err != nil {
 		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", ds, err))
 		return
 	}
-	dsc.consistencyStore.Clear(
-		types.NamespacedName{
-			Name:      ds.Name,
-			Namespace: ds.Namespace,
-		},
-		ds.UID,
-	)
 
 	// Delete expectations for the DaemonSet so if we create a new one with the same name it starts clean
-	dsc.expectations.DeleteExpectations(logger, key)
+	dsc.expectations.DeleteExpectations(key)
 
 	dsc.queue.Add(key)
 }
@@ -356,36 +276,25 @@ func (dsc *DaemonSetsController) deleteDaemonset(logger klog.Logger, obj interfa
 func (dsc *DaemonSetsController) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
 
-	dsc.eventBroadcaster.StartStructuredLogging(3)
+	dsc.eventBroadcaster.StartStructuredLogging(0)
 	dsc.eventBroadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: dsc.kubeClient.CoreV1().Events("")})
 	defer dsc.eventBroadcaster.Shutdown()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting daemon sets controller")
+	defer dsc.queue.ShutDown()
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down daemon sets controller")
-		dsc.queue.ShutDown()
-		dsc.nodeUpdateQueue.ShutDown()
-		wg.Wait()
-	}()
+	klog.Infof("Starting daemon sets controller")
+	defer klog.Infof("Shutting down daemon sets controller")
 
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, dsc.podStoreSynced, dsc.nodeStoreSynced, dsc.historyStoreSynced, dsc.dsStoreSynced) {
+	if !cache.WaitForNamedCacheSync("daemon sets", ctx.Done(), dsc.podStoreSynced, dsc.nodeStoreSynced, dsc.historyStoreSynced, dsc.dsStoreSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, dsc.runWorker, time.Second)
-		})
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, dsc.runNodeUpdateWorker, time.Second)
-		})
+		go wait.UntilWithContext(ctx, dsc.runWorker, time.Second)
 	}
-	wg.Go(func() {
-		wait.Until(dsc.failedPodsBackoff.GC, BackoffGCInterval, ctx.Done())
-	})
+
+	go wait.Until(dsc.failedPodsBackoff.GC, BackoffGCInterval, ctx.Done())
+
 	<-ctx.Done()
 }
 
@@ -402,7 +311,7 @@ func (dsc *DaemonSetsController) processNextWorkItem(ctx context.Context) bool {
 	}
 	defer dsc.queue.Done(dsKey)
 
-	err := dsc.syncHandler(ctx, dsKey)
+	err := dsc.syncHandler(ctx, dsKey.(string))
 	if err == nil {
 		dsc.queue.Forget(dsKey)
 		return true
@@ -452,7 +361,7 @@ func (dsc *DaemonSetsController) getDaemonSetsForPod(pod *v1.Pod) []*apps.Daemon
 
 // getDaemonSetsForHistory returns a list of DaemonSets that potentially
 // match a ControllerRevision.
-func (dsc *DaemonSetsController) getDaemonSetsForHistory(logger klog.Logger, history *apps.ControllerRevision) []*apps.DaemonSet {
+func (dsc *DaemonSetsController) getDaemonSetsForHistory(history *apps.ControllerRevision) []*apps.DaemonSet {
 	daemonSets, err := dsc.dsLister.GetHistoryDaemonSets(history)
 	if err != nil || len(daemonSets) == 0 {
 		return nil
@@ -460,20 +369,20 @@ func (dsc *DaemonSetsController) getDaemonSetsForHistory(logger klog.Logger, his
 	if len(daemonSets) > 1 {
 		// ControllerRef will ensure we don't do anything crazy, but more than one
 		// item in this list nevertheless constitutes user error.
-		logger.V(4).Info("Found more than one DaemonSet selecting the ControllerRevision. This is potentially a user error",
-			"controllerRevision", klog.KObj(history), "labels", history.Labels)
+		klog.V(4).Infof("User error! more than one DaemonSets is selecting ControllerRevision %s/%s with labels: %#v",
+			history.Namespace, history.Name, history.Labels)
 	}
 	return daemonSets
 }
 
 // addHistory enqueues the DaemonSet that manages a ControllerRevision when the ControllerRevision is created
 // or when the controller manager is restarted.
-func (dsc *DaemonSetsController) addHistory(logger klog.Logger, obj interface{}) {
+func (dsc *DaemonSetsController) addHistory(obj interface{}) {
 	history := obj.(*apps.ControllerRevision)
 	if history.DeletionTimestamp != nil {
 		// On a restart of the controller manager, it's possible for an object to
 		// show up in a state that is already pending deletion.
-		dsc.deleteHistory(logger, history)
+		dsc.deleteHistory(history)
 		return
 	}
 
@@ -483,17 +392,17 @@ func (dsc *DaemonSetsController) addHistory(logger klog.Logger, obj interface{})
 		if ds == nil {
 			return
 		}
-		logger.V(4).Info("Observed a ControllerRevision", "controllerRevision", klog.KObj(history))
+		klog.V(4).Infof("ControllerRevision %s added.", history.Name)
 		return
 	}
 
 	// Otherwise, it's an orphan. Get a list of all matching DaemonSets and sync
 	// them to see if anyone wants to adopt it.
-	daemonSets := dsc.getDaemonSetsForHistory(logger, history)
+	daemonSets := dsc.getDaemonSetsForHistory(history)
 	if len(daemonSets) == 0 {
 		return
 	}
-	logger.V(4).Info("Orphan ControllerRevision added", "controllerRevision", klog.KObj(history))
+	klog.V(4).Infof("Orphan ControllerRevision %s added.", history.Name)
 	for _, ds := range daemonSets {
 		dsc.enqueueDaemonSet(ds)
 	}
@@ -502,7 +411,7 @@ func (dsc *DaemonSetsController) addHistory(logger klog.Logger, obj interface{})
 // updateHistory figures out what DaemonSet(s) manage a ControllerRevision when the ControllerRevision
 // is updated and wake them up. If anything of the ControllerRevision has changed, we need to  awaken
 // both the old and new DaemonSets.
-func (dsc *DaemonSetsController) updateHistory(logger klog.Logger, old, cur interface{}) {
+func (dsc *DaemonSetsController) updateHistory(old, cur interface{}) {
 	curHistory := cur.(*apps.ControllerRevision)
 	oldHistory := old.(*apps.ControllerRevision)
 	if curHistory.ResourceVersion == oldHistory.ResourceVersion {
@@ -526,7 +435,7 @@ func (dsc *DaemonSetsController) updateHistory(logger klog.Logger, old, cur inte
 		if ds == nil {
 			return
 		}
-		logger.V(4).Info("Observed an update to a ControllerRevision", "controllerRevision", klog.KObj(curHistory))
+		klog.V(4).Infof("ControllerRevision %s updated.", curHistory.Name)
 		dsc.enqueueDaemonSet(ds)
 		return
 	}
@@ -535,11 +444,11 @@ func (dsc *DaemonSetsController) updateHistory(logger klog.Logger, old, cur inte
 	// to see if anyone wants to adopt it now.
 	labelChanged := !reflect.DeepEqual(curHistory.Labels, oldHistory.Labels)
 	if labelChanged || controllerRefChanged {
-		daemonSets := dsc.getDaemonSetsForHistory(logger, curHistory)
+		daemonSets := dsc.getDaemonSetsForHistory(curHistory)
 		if len(daemonSets) == 0 {
 			return
 		}
-		logger.V(4).Info("Orphan ControllerRevision updated", "controllerRevision", klog.KObj(curHistory))
+		klog.V(4).Infof("Orphan ControllerRevision %s updated.", curHistory.Name)
 		for _, ds := range daemonSets {
 			dsc.enqueueDaemonSet(ds)
 		}
@@ -549,7 +458,7 @@ func (dsc *DaemonSetsController) updateHistory(logger klog.Logger, old, cur inte
 // deleteHistory enqueues the DaemonSet that manages a ControllerRevision when
 // the ControllerRevision is deleted. obj could be an *app.ControllerRevision, or
 // a DeletionFinalStateUnknown marker item.
-func (dsc *DaemonSetsController) deleteHistory(logger klog.Logger, obj interface{}) {
+func (dsc *DaemonSetsController) deleteHistory(obj interface{}) {
 	history, ok := obj.(*apps.ControllerRevision)
 
 	// When a delete is dropped, the relist will notice a ControllerRevision in the store not
@@ -578,17 +487,17 @@ func (dsc *DaemonSetsController) deleteHistory(logger klog.Logger, obj interface
 	if ds == nil {
 		return
 	}
-	logger.V(4).Info("ControllerRevision deleted", "controllerRevision", klog.KObj(history))
+	klog.V(4).Infof("ControllerRevision %s deleted.", history.Name)
 	dsc.enqueueDaemonSet(ds)
 }
 
-func (dsc *DaemonSetsController) addPod(logger klog.Logger, obj interface{}) {
+func (dsc *DaemonSetsController) addPod(obj interface{}) {
 	pod := obj.(*v1.Pod)
 
 	if pod.DeletionTimestamp != nil {
 		// on a restart of the controller manager, it's possible a new pod shows up in a state that
 		// is already pending deletion. Prevent the pod from being a creation observation.
-		dsc.deletePod(logger, pod)
+		dsc.deletePod(pod)
 		return
 	}
 
@@ -602,8 +511,8 @@ func (dsc *DaemonSetsController) addPod(logger klog.Logger, obj interface{}) {
 		if err != nil {
 			return
 		}
-		logger.V(4).Info("Pod added", "pod", klog.KObj(pod))
-		dsc.expectations.CreationObserved(logger, dsKey)
+		klog.V(4).Infof("Pod %s added.", pod.Name)
+		dsc.expectations.CreationObserved(dsKey)
 		dsc.enqueueDaemonSet(ds)
 		return
 	}
@@ -616,7 +525,7 @@ func (dsc *DaemonSetsController) addPod(logger klog.Logger, obj interface{}) {
 	if len(dss) == 0 {
 		return
 	}
-	logger.V(4).Info("Orphan Pod added", "pod", klog.KObj(pod))
+	klog.V(4).Infof("Orphan Pod %s added.", pod.Name)
 	for _, ds := range dss {
 		dsc.enqueueDaemonSet(ds)
 	}
@@ -625,7 +534,7 @@ func (dsc *DaemonSetsController) addPod(logger klog.Logger, obj interface{}) {
 // When a pod is updated, figure out what sets manage it and wake them
 // up. If the labels of the pod have changed we need to awaken both the old
 // and new set. old and cur must be *v1.Pod types.
-func (dsc *DaemonSetsController) updatePod(logger klog.Logger, old, cur interface{}) {
+func (dsc *DaemonSetsController) updatePod(old, cur interface{}) {
 	curPod := cur.(*v1.Pod)
 	oldPod := old.(*v1.Pod)
 	if curPod.ResourceVersion == oldPod.ResourceVersion {
@@ -639,7 +548,7 @@ func (dsc *DaemonSetsController) updatePod(logger klog.Logger, old, cur interfac
 		// and after such time has passed, the kubelet actually deletes it from the store. We receive an update
 		// for modification of the deletion timestamp and expect an ds to create more replicas asap, not wait
 		// until the kubelet actually deletes the pod.
-		dsc.deletePod(logger, curPod)
+		dsc.deletePod(curPod)
 		return
 	}
 
@@ -659,7 +568,7 @@ func (dsc *DaemonSetsController) updatePod(logger klog.Logger, old, cur interfac
 		if ds == nil {
 			return
 		}
-		logger.V(4).Info("Pod updated", "pod", klog.KObj(curPod))
+		klog.V(4).Infof("Pod %s updated.", curPod.Name)
 		dsc.enqueueDaemonSet(ds)
 		changedToReady := !podutil.IsPodReady(oldPod) && podutil.IsPodReady(curPod)
 		// See https://github.com/kubernetes/kubernetes/pull/38076 for more details
@@ -677,7 +586,7 @@ func (dsc *DaemonSetsController) updatePod(logger klog.Logger, old, cur interfac
 	if len(dss) == 0 {
 		return
 	}
-	logger.V(4).Info("Orphan Pod updated", "pod", klog.KObj(curPod))
+	klog.V(4).Infof("Orphan Pod %s updated.", curPod.Name)
 	labelChanged := !reflect.DeepEqual(curPod.Labels, oldPod.Labels)
 	if labelChanged || controllerRefChanged {
 		for _, ds := range dss {
@@ -686,7 +595,7 @@ func (dsc *DaemonSetsController) updatePod(logger klog.Logger, old, cur interfac
 	}
 }
 
-func (dsc *DaemonSetsController) deletePod(logger klog.Logger, obj interface{}) {
+func (dsc *DaemonSetsController) deletePod(obj interface{}) {
 	pod, ok := obj.(*v1.Pod)
 	// When a delete is dropped, the relist will notice a pod in the store not
 	// in the list, leading to the insertion of a tombstone object which contains
@@ -719,39 +628,84 @@ func (dsc *DaemonSetsController) deletePod(logger klog.Logger, obj interface{}) 
 	if err != nil {
 		return
 	}
-	logger.V(4).Info("Pod deleted", "pod", klog.KObj(pod))
-	dsc.expectations.DeletionObserved(logger, dsKey)
+	klog.V(4).Infof("Pod %s deleted.", pod.Name)
+	dsc.expectations.DeletionObserved(dsKey)
 	dsc.enqueueDaemonSet(ds)
 }
 
-func (dsc *DaemonSetsController) addNode(logger klog.Logger, obj interface{}) {
-	node, ok := obj.(*v1.Node)
-	if !ok {
-		utilruntime.HandleError(fmt.Errorf("couldn't get node from object %#v", obj))
+func (dsc *DaemonSetsController) addNode(obj interface{}) {
+	// TODO: it'd be nice to pass a hint with these enqueues, so that each ds would only examine the added node (unless it has other work to do, too).
+	dsList, err := dsc.dsLister.List(labels.Everything())
+	if err != nil {
+		klog.V(4).Infof("Error enqueueing daemon sets: %v", err)
 		return
 	}
-
-	logger.V(4).Info("Queuing node addition", "node", klog.KObj(node))
-	dsc.nodeUpdateQueue.Add(node.Name)
+	node := obj.(*v1.Node)
+	for _, ds := range dsList {
+		if shouldRun, _ := NodeShouldRunDaemonPod(node, ds); shouldRun {
+			dsc.enqueueDaemonSet(ds)
+		}
+	}
 }
 
-// shouldIgnoreNodeUpdate returns true if Node labels and taints have not changed, otherwise returns false.
-// If other calling functions need to use other properties of Node, shouldIgnoreNodeUpdate needs to be updated.
+// nodeInSameCondition returns true if all effective types ("Status" is true) equals;
+// otherwise, returns false.
+func nodeInSameCondition(old []v1.NodeCondition, cur []v1.NodeCondition) bool {
+	if len(old) == 0 && len(cur) == 0 {
+		return true
+	}
+
+	c1map := map[v1.NodeConditionType]v1.ConditionStatus{}
+	for _, c := range old {
+		if c.Status == v1.ConditionTrue {
+			c1map[c.Type] = c.Status
+		}
+	}
+
+	for _, c := range cur {
+		if c.Status != v1.ConditionTrue {
+			continue
+		}
+
+		if _, found := c1map[c.Type]; !found {
+			return false
+		}
+
+		delete(c1map, c.Type)
+	}
+
+	return len(c1map) == 0
+}
+
 func shouldIgnoreNodeUpdate(oldNode, curNode v1.Node) bool {
-	return apiequality.Semantic.DeepEqual(oldNode.Labels, curNode.Labels) &&
-		apiequality.Semantic.DeepEqual(oldNode.Spec.Taints, curNode.Spec.Taints)
+	if !nodeInSameCondition(oldNode.Status.Conditions, curNode.Status.Conditions) {
+		return false
+	}
+	oldNode.ResourceVersion = curNode.ResourceVersion
+	oldNode.Status.Conditions = curNode.Status.Conditions
+	return apiequality.Semantic.DeepEqual(oldNode, curNode)
 }
 
-func (dsc *DaemonSetsController) updateNode(logger klog.Logger, old, cur interface{}) {
+func (dsc *DaemonSetsController) updateNode(old, cur interface{}) {
 	oldNode := old.(*v1.Node)
 	curNode := cur.(*v1.Node)
-
 	if shouldIgnoreNodeUpdate(*oldNode, *curNode) {
 		return
 	}
 
-	logger.V(4).Info("Queuing node update", "node", klog.KObj(curNode))
-	dsc.nodeUpdateQueue.Add(curNode.Name)
+	dsList, err := dsc.dsLister.List(labels.Everything())
+	if err != nil {
+		klog.V(4).Infof("Error listing daemon sets: %v", err)
+		return
+	}
+	// TODO: it'd be nice to pass a hint with these enqueues, so that each ds would only examine the added node (unless it has other work to do, too).
+	for _, ds := range dsList {
+		oldShouldRun, oldShouldContinueRunning := NodeShouldRunDaemonPod(oldNode, ds)
+		currentShouldRun, currentShouldContinueRunning := NodeShouldRunDaemonPod(curNode, ds)
+		if (oldShouldRun != currentShouldRun) || (oldShouldContinueRunning != currentShouldContinueRunning) {
+			dsc.enqueueDaemonSet(ds)
+		}
+	}
 }
 
 // getDaemonPods returns daemon pods owned by the given ds.
@@ -763,8 +717,10 @@ func (dsc *DaemonSetsController) getDaemonPods(ctx context.Context, ds *apps.Dae
 	if err != nil {
 		return nil, err
 	}
-	// List all pods indexed to DS UID and Orphan pods
-	pods, err := controller.FilterPodsByOwner(dsc.podIndexer, &ds.ObjectMeta, "DaemonSet", true)
+
+	// List all pods to include those that don't match the selector anymore but
+	// have a ControllerRef pointing to this controller.
+	pods, err := dsc.podLister.Pods(ds.Namespace).List(labels.Everything())
 	if err != nil {
 		return nil, err
 	}
@@ -790,25 +746,18 @@ func (dsc *DaemonSetsController) getDaemonPods(ctx context.Context, ds *apps.Dae
 // This also reconciles ControllerRef by adopting/orphaning.
 // Note that returned Pods are pointers to objects in the cache.
 // If you want to modify one, you need to deep-copy it first.
-func (dsc *DaemonSetsController) getNodesToDaemonPods(ctx context.Context, ds *apps.DaemonSet, includeDeletedTerminal bool) (map[string][]*v1.Pod, error) {
+func (dsc *DaemonSetsController) getNodesToDaemonPods(ctx context.Context, ds *apps.DaemonSet) (map[string][]*v1.Pod, error) {
 	claimedPods, err := dsc.getDaemonPods(ctx, ds)
 	if err != nil {
 		return nil, err
 	}
 	// Group Pods by Node name.
 	nodeToDaemonPods := make(map[string][]*v1.Pod)
-	logger := klog.FromContext(ctx)
 	for _, pod := range claimedPods {
-		if !includeDeletedTerminal && podutil.IsPodTerminal(pod) && pod.DeletionTimestamp != nil {
-			// This Pod has a finalizer or is already scheduled for deletion from the
-			// store by the kubelet or the Pod GC. The DS controller doesn't have
-			// anything else to do with it.
-			continue
-		}
 		nodeName, err := util.GetTargetNodeName(pod)
 		if err != nil {
-			logger.V(4).Info("Failed to get target node name of Pod in DaemonSet",
-				"pod", klog.KObj(pod), "daemonset", klog.KObj(ds))
+			klog.Warningf("Failed to get target node name of Pod %v/%v in DaemonSet %v/%v",
+				pod.Namespace, pod.Name, ds.Namespace, ds.Name)
 			continue
 		}
 
@@ -844,14 +793,13 @@ func (dsc *DaemonSetsController) resolveControllerRef(namespace string, controll
 //   - podsToDelete: the Pods need to be deleted on the node
 //   - err: unexpected error
 func (dsc *DaemonSetsController) podsShouldBeOnNode(
-	logger klog.Logger,
 	node *v1.Node,
 	nodeToDaemonPods map[string][]*v1.Pod,
 	ds *apps.DaemonSet,
 	hash string,
 ) (nodesNeedingDaemonPods, podsToDelete []string) {
 
-	shouldRun, shouldContinueRunning := NodeShouldRunDaemonPod(logger, node, ds)
+	shouldRun, shouldContinueRunning := NodeShouldRunDaemonPod(node, ds)
 	daemonPods, exists := nodeToDaemonPods[node.Name]
 
 	switch {
@@ -875,8 +823,8 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 				inBackoff := dsc.failedPodsBackoff.IsInBackOffSinceUpdate(backoffKey, now)
 				if inBackoff {
 					delay := dsc.failedPodsBackoff.Get(backoffKey)
-					logger.V(4).Info("Deleting failed pod on node has been limited by backoff",
-						"pod", klog.KObj(pod), "node", klog.KObj(node), "currentDelay", delay)
+					klog.V(4).Infof("Deleting failed pod %s/%s on node %s has been limited by backoff - %v remaining",
+						pod.Namespace, pod.Name, node.Name, delay)
 					dsc.enqueueDaemonSetAfter(ds, delay)
 					continue
 				}
@@ -884,15 +832,9 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 				dsc.failedPodsBackoff.Next(backoffKey, now)
 
 				msg := fmt.Sprintf("Found failed daemon pod %s/%s on node %s, will try to kill it", pod.Namespace, pod.Name, node.Name)
-				logger.V(2).Info("Found failed daemon pod on node, will try to kill it", "pod", klog.KObj(pod), "node", klog.KObj(node))
+				klog.V(2).Infof(msg)
 				// Emit an event so that it's discoverable to users.
-				dsc.eventRecorder.Eventf(ds, v1.EventTypeWarning, FailedDaemonPodReason, "%s", msg)
-				podsToDelete = append(podsToDelete, pod.Name)
-			} else if pod.Status.Phase == v1.PodSucceeded {
-				msg := fmt.Sprintf("Found succeeded daemon pod %s/%s on node %s, will try to delete it", pod.Namespace, pod.Name, node.Name)
-				logger.V(2).Info("Found succeeded daemon pod on node, will try to delete it", "pod", klog.KObj(pod), "node", klog.KObj(node))
-				// Emit an event so that it's discoverable to users.
-				dsc.eventRecorder.Eventf(ds, v1.EventTypeNormal, SucceededDaemonPodReason, "%s", msg)
+				dsc.eventRecorder.Eventf(ds, v1.EventTypeWarning, FailedDaemonPodReason, msg)
 				podsToDelete = append(podsToDelete, pod.Name)
 			} else {
 				daemonPodsRunning = append(daemonPodsRunning, pod)
@@ -944,10 +886,10 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 		if oldestNewPod != nil && oldestOldPod != nil {
 			switch {
 			case !podutil.IsPodReady(oldestOldPod):
-				logger.V(5).Info("Pod from daemonset is no longer ready and will be replaced with newer pod", "oldPod", klog.KObj(oldestOldPod), "daemonset", klog.KObj(ds), "newPod", klog.KObj(oldestNewPod))
+				klog.V(5).Infof("Pod %s/%s from daemonset %s is no longer ready and will be replaced with newer pod %s", oldestOldPod.Namespace, oldestOldPod.Name, ds.Name, oldestNewPod.Name)
 				podsToDelete = append(podsToDelete, oldestOldPod.Name)
 			case podutil.IsPodAvailable(oldestNewPod, ds.Spec.MinReadySeconds, metav1.Time{Time: dsc.failedPodsBackoff.Clock.Now()}):
-				logger.V(5).Info("Pod from daemonset is now ready and will replace older pod", "newPod", klog.KObj(oldestNewPod), "daemonset", klog.KObj(ds), "oldPod", klog.KObj(oldestOldPod))
+				klog.V(5).Infof("Pod %s/%s from daemonset %s is now ready and will replace older pod %s", oldestNewPod.Namespace, oldestNewPod.Name, ds.Name, oldestOldPod.Name)
 				podsToDelete = append(podsToDelete, oldestOldPod.Name)
 			}
 		}
@@ -965,50 +907,23 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 	return nodesNeedingDaemonPods, podsToDelete
 }
 
-func (dsc *DaemonSetsController) updateDaemonSet(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, hash, key string, old []*apps.ControllerRevision) error {
-	err := dsc.manage(ctx, ds, nodeList, hash)
-	if err != nil {
-		return err
-	}
-
-	// Process rolling updates if we're ready.
-	if dsc.expectations.SatisfiedExpectations(klog.FromContext(ctx), key) {
-		switch ds.Spec.UpdateStrategy.Type {
-		case apps.OnDeleteDaemonSetStrategyType:
-		case apps.RollingUpdateDaemonSetStrategyType:
-			err = dsc.rollingUpdate(ctx, ds, nodeList, hash)
-		}
-		if err != nil {
-			return err
-		}
-	}
-
-	err = dsc.cleanupHistory(ctx, ds, old)
-	if err != nil {
-		return fmt.Errorf("failed to clean up revisions of DaemonSet: %w", err)
-	}
-
-	return nil
-}
-
 // manage manages the scheduling and running of Pods of ds on nodes.
 // After figuring out which nodes should run a Pod of ds but not yet running one and
 // which nodes should not run a Pod of ds but currently running one, it calls function
 // syncNodes with a list of pods to remove and a list of nodes to run a Pod of ds.
 func (dsc *DaemonSetsController) manage(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, hash string) error {
 	// Find out the pods which are created for the nodes by DaemonSet.
-	nodeToDaemonPods, err := dsc.getNodesToDaemonPods(ctx, ds, false)
+	nodeToDaemonPods, err := dsc.getNodesToDaemonPods(ctx, ds)
 	if err != nil {
 		return fmt.Errorf("couldn't get node to daemon pod mapping for daemon set %q: %v", ds.Name, err)
 	}
 
 	// For each node, if the node is running the daemon pod but isn't supposed to, kill the daemon
 	// pod. If the node is supposed to run the daemon pod, but isn't, create the daemon pod on the node.
-	logger := klog.FromContext(ctx)
 	var nodesNeedingDaemonPods, podsToDelete []string
 	for _, node := range nodeList {
 		nodesNeedingDaemonPodsOnNode, podsToDeleteOnNode := dsc.podsShouldBeOnNode(
-			logger, node, nodeToDaemonPods, ds, hash)
+			node, nodeToDaemonPods, ds, hash)
 
 		nodesNeedingDaemonPods = append(nodesNeedingDaemonPods, nodesNeedingDaemonPodsOnNode...)
 		podsToDelete = append(podsToDelete, podsToDeleteOnNode...)
@@ -1030,7 +945,6 @@ func (dsc *DaemonSetsController) manage(ctx context.Context, ds *apps.DaemonSet,
 // returns slice with errors if any
 func (dsc *DaemonSetsController) syncNodes(ctx context.Context, ds *apps.DaemonSet, podsToDelete, nodesNeedingDaemonPods []string, hash string) error {
 	// We need to set expectations before creating/deleting pods to avoid race conditions.
-	logger := klog.FromContext(ctx)
 	dsKey, err := controller.KeyFunc(ds)
 	if err != nil {
 		return fmt.Errorf("couldn't get key for object %#v: %v", ds, err)
@@ -1046,12 +960,12 @@ func (dsc *DaemonSetsController) syncNodes(ctx context.Context, ds *apps.DaemonS
 		deleteDiff = dsc.burstReplicas
 	}
 
-	dsc.expectations.SetExpectations(logger, dsKey, createDiff, deleteDiff)
+	dsc.expectations.SetExpectations(dsKey, createDiff, deleteDiff)
 
 	// error channel to communicate back failures.  make the buffer big enough to avoid any blocking
 	errCh := make(chan error, createDiff+deleteDiff)
 
-	logger.V(4).Info("Nodes needing daemon pods for daemon set, creating", "daemonset", klog.KObj(ds), "needCount", nodesNeedingDaemonPods, "createCount", createDiff)
+	klog.V(4).Infof("Nodes needing daemon pods for daemon set %s: %+v, creating %d", ds.Name, nodesNeedingDaemonPods, createDiff)
 	createWait := sync.WaitGroup{}
 	// If the returned error is not nil we have a parse error.
 	// The controller handles this via the hash.
@@ -1068,8 +982,8 @@ func (dsc *DaemonSetsController) syncNodes(ctx context.Context, ds *apps.DaemonS
 	// prevented from spamming the API service with the pod create requests
 	// after one of its pods fails.  Conveniently, this also prevents the
 	// event spam that those failures would generate.
-	batchSize := min(createDiff, controller.SlowStartInitialBatchSize)
-	for pos := 0; createDiff > pos; batchSize, pos = min(2*batchSize, createDiff-(pos+batchSize)), pos+batchSize {
+	batchSize := integer.IntMin(createDiff, controller.SlowStartInitialBatchSize)
+	for pos := 0; createDiff > pos; batchSize, pos = integer.IntMin(2*batchSize, createDiff-(pos+batchSize)), pos+batchSize {
 		errorCount := len(errCh)
 		createWait.Add(batchSize)
 		for i := pos; i < pos+batchSize; i++ {
@@ -1094,8 +1008,8 @@ func (dsc *DaemonSetsController) syncNodes(ctx context.Context, ds *apps.DaemonS
 					}
 				}
 				if err != nil {
-					logger.V(2).Info("Failed creation, decrementing expectations for daemon set", "daemonset", klog.KObj(ds))
-					dsc.expectations.CreationObserved(logger, dsKey)
+					klog.V(2).Infof("Failed creation, decrementing expectations for set %q/%q", ds.Namespace, ds.Name)
+					dsc.expectations.CreationObserved(dsKey)
 					errCh <- err
 					utilruntime.HandleError(err)
 				}
@@ -1105,24 +1019,24 @@ func (dsc *DaemonSetsController) syncNodes(ctx context.Context, ds *apps.DaemonS
 		// any skipped pods that we never attempted to start shouldn't be expected.
 		skippedPods := createDiff - (batchSize + pos)
 		if errorCount < len(errCh) && skippedPods > 0 {
-			logger.V(2).Info("Slow-start failure. Skipping creation pods, decrementing expectations for daemon set", "skippedPods", skippedPods, "daemonset", klog.KObj(ds))
-			dsc.expectations.LowerExpectations(logger, dsKey, skippedPods, 0)
+			klog.V(2).Infof("Slow-start failure. Skipping creation of %d pods, decrementing expectations for set %q/%q", skippedPods, ds.Namespace, ds.Name)
+			dsc.expectations.LowerExpectations(dsKey, skippedPods, 0)
 			// The skipped pods will be retried later. The next controller resync will
 			// retry the slow start process.
 			break
 		}
 	}
 
-	logger.V(4).Info("Pods to delete for daemon set, deleting", "daemonset", klog.KObj(ds), "toDeleteCount", podsToDelete, "deleteCount", deleteDiff)
+	klog.V(4).Infof("Pods to delete for daemon set %s: %+v, deleting %d", ds.Name, podsToDelete, deleteDiff)
 	deleteWait := sync.WaitGroup{}
 	deleteWait.Add(deleteDiff)
 	for i := 0; i < deleteDiff; i++ {
 		go func(ix int) {
 			defer deleteWait.Done()
 			if err := dsc.podControl.DeletePod(ctx, ds.Namespace, podsToDelete[ix], ds); err != nil {
-				dsc.expectations.DeletionObserved(logger, dsKey)
+				dsc.expectations.DeletionObserved(dsKey)
 				if !apierrors.IsNotFound(err) {
-					logger.V(2).Info("Failed deletion, decremented expectations for daemon set", "daemonset", klog.KObj(ds))
+					klog.V(2).Infof("Failed deletion, decremented expectations for set %q/%q", ds.Namespace, ds.Name)
 					errCh <- err
 					utilruntime.HandleError(err)
 				}
@@ -1150,7 +1064,7 @@ func storeDaemonSetStatus(
 	updatedNumberScheduled,
 	numberAvailable,
 	numberUnavailable int,
-	updateObservedGen bool) (*apps.DaemonSet, error) {
+	updateObservedGen bool) error {
 	if int(ds.Status.DesiredNumberScheduled) == desiredNumberScheduled &&
 		int(ds.Status.CurrentNumberScheduled) == currentNumberScheduled &&
 		int(ds.Status.NumberMisscheduled) == numberMisscheduled &&
@@ -1159,7 +1073,7 @@ func storeDaemonSetStatus(
 		int(ds.Status.NumberAvailable) == numberAvailable &&
 		int(ds.Status.NumberUnavailable) == numberUnavailable &&
 		ds.Status.ObservedGeneration >= ds.Generation {
-		return nil, nil
+		return nil
 	}
 
 	toUpdate := ds.DeepCopy()
@@ -1177,9 +1091,8 @@ func storeDaemonSetStatus(
 		toUpdate.Status.NumberAvailable = int32(numberAvailable)
 		toUpdate.Status.NumberUnavailable = int32(numberUnavailable)
 
-		var result *apps.DaemonSet
-		if result, updateErr = dsClient.UpdateStatus(ctx, toUpdate, metav1.UpdateOptions{}); updateErr == nil {
-			return result, nil
+		if _, updateErr = dsClient.UpdateStatus(ctx, toUpdate, metav1.UpdateOptions{}); updateErr == nil {
+			return nil
 		}
 
 		// Stop retrying if we exceed statusUpdateRetries - the DaemonSet will be requeued with a rate limit.
@@ -1190,16 +1103,15 @@ func storeDaemonSetStatus(
 		if toUpdate, getErr = dsClient.Get(ctx, ds.Name, metav1.GetOptions{}); getErr != nil {
 			// If the GET fails we can't trust status.Replicas anymore. This error
 			// is bound to be more interesting than the update failure.
-			return nil, getErr
+			return getErr
 		}
 	}
-	return nil, updateErr
+	return updateErr
 }
 
 func (dsc *DaemonSetsController) updateDaemonSetStatus(ctx context.Context, ds *apps.DaemonSet, nodeList []*v1.Node, hash string, updateObservedGen bool) error {
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("Updating daemon set status")
-	nodeToDaemonPods, err := dsc.getNodesToDaemonPods(ctx, ds, false)
+	klog.V(4).Infof("Updating daemon set status")
+	nodeToDaemonPods, err := dsc.getNodesToDaemonPods(ctx, ds)
 	if err != nil {
 		return fmt.Errorf("couldn't get node to daemon pod mapping for daemon set %q: %v", ds.Name, err)
 	}
@@ -1207,34 +1119,32 @@ func (dsc *DaemonSetsController) updateDaemonSetStatus(ctx context.Context, ds *
 	var desiredNumberScheduled, currentNumberScheduled, numberMisscheduled, numberReady, updatedNumberScheduled, numberAvailable int
 	now := dsc.failedPodsBackoff.Clock.Now()
 	for _, node := range nodeList {
-		shouldRun, _ := NodeShouldRunDaemonPod(logger, node, ds)
+		shouldRun, _ := NodeShouldRunDaemonPod(node, ds)
 		scheduled := len(nodeToDaemonPods[node.Name]) > 0
 
 		if shouldRun {
 			desiredNumberScheduled++
-			if !scheduled {
-				continue
-			}
-
-			currentNumberScheduled++
-			// Sort the daemon pods by creation time, so that the oldest is first.
-			daemonPods, _ := nodeToDaemonPods[node.Name]
-			sort.Sort(podByCreationTimestampAndPhase(daemonPods))
-			pod := daemonPods[0]
-			if podutil.IsPodReady(pod) {
-				numberReady++
-				if podutil.IsPodAvailable(pod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
-					numberAvailable++
+			if scheduled {
+				currentNumberScheduled++
+				// Sort the daemon pods by creation time, so that the oldest is first.
+				daemonPods, _ := nodeToDaemonPods[node.Name]
+				sort.Sort(podByCreationTimestampAndPhase(daemonPods))
+				pod := daemonPods[0]
+				if podutil.IsPodReady(pod) {
+					numberReady++
+					if podutil.IsPodAvailable(pod, ds.Spec.MinReadySeconds, metav1.Time{Time: now}) {
+						numberAvailable++
+					}
 				}
-			}
-			// If the returned error is not nil we have a parse error.
-			// The controller handles this via the hash.
-			generation, err := util.GetTemplateGeneration(ds)
-			if err != nil {
-				generation = nil
-			}
-			if util.IsPodUpdated(pod, hash, generation) {
-				updatedNumberScheduled++
+				// If the returned error is not nil we have a parse error.
+				// The controller handles this via the hash.
+				generation, err := util.GetTemplateGeneration(ds)
+				if err != nil {
+					generation = nil
+				}
+				if util.IsPodUpdated(pod, hash, generation) {
+					updatedNumberScheduled++
+				}
 			}
 		} else {
 			if scheduled {
@@ -1244,17 +1154,9 @@ func (dsc *DaemonSetsController) updateDaemonSetStatus(ctx context.Context, ds *
 	}
 	numberUnavailable := desiredNumberScheduled - numberAvailable
 
-	updatedDS, err := storeDaemonSetStatus(ctx, dsc.kubeClient.AppsV1().DaemonSets(ds.Namespace), ds, desiredNumberScheduled, currentNumberScheduled, numberMisscheduled, numberReady, updatedNumberScheduled, numberAvailable, numberUnavailable, updateObservedGen)
+	err = storeDaemonSetStatus(ctx, dsc.kubeClient.AppsV1().DaemonSets(ds.Namespace), ds, desiredNumberScheduled, currentNumberScheduled, numberMisscheduled, numberReady, updatedNumberScheduled, numberAvailable, numberUnavailable, updateObservedGen)
 	if err != nil {
-		return fmt.Errorf("error storing status for daemon set %#v: %w", ds, err)
-	}
-	if updatedDS != nil {
-		dsc.consistencyStore.WroteAt(
-			types.NamespacedName{Name: ds.Name, Namespace: ds.Namespace},
-			updatedDS.UID,
-			daemonsetGroupResource,
-			updatedDS.ResourceVersion,
-		)
+		return fmt.Errorf("error storing status for daemon set %#v: %v", ds, err)
 	}
 
 	// Resync the DaemonSet after MinReadySeconds as a last line of defense to guard against clock-skew.
@@ -1265,42 +1167,20 @@ func (dsc *DaemonSetsController) updateDaemonSetStatus(ctx context.Context, ds *
 }
 
 func (dsc *DaemonSetsController) syncDaemonSet(ctx context.Context, key string) error {
-	logger := klog.FromContext(ctx)
 	startTime := dsc.failedPodsBackoff.Clock.Now()
 
 	defer func() {
-		logger.V(4).Info("Finished syncing daemon set", "daemonset", key, "time", dsc.failedPodsBackoff.Clock.Now().Sub(startTime))
+		klog.V(4).Infof("Finished syncing daemon set %q (%v)", key, dsc.failedPodsBackoff.Clock.Now().Sub(startTime))
 	}()
 
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		return err
 	}
-
-	dsNamespacedName := types.NamespacedName{
-		Namespace: namespace,
-		Name:      name,
-	}
-
-	// If our writes have not yet been observed by our informers, we should not
-	// continue since our reads will not be in sync with our previously enacted
-	// state.
-	if err := dsc.consistencyStore.EnsureReady(dsNamespacedName); err != nil {
-		var consistencyErr *consistencyutil.ConsistencyError
-		if errors.As(err, &consistencyErr) {
-			metrics.DaemonsetRequeueSkips.WithLabelValues(
-				consistencyErr.GroupResource.Group,
-				consistencyErr.GroupResource.Resource,
-			).Inc()
-		}
-		return err
-	}
-
 	ds, err := dsc.dsLister.DaemonSets(namespace).Get(name)
 	if apierrors.IsNotFound(err) {
-		logger.V(3).Info("Daemon set has been deleted", "daemonset", key)
-		dsc.expectations.DeleteExpectations(logger, key)
-		dsc.consistencyStore.Clear(dsNamespacedName, "")
+		klog.V(3).Infof("daemon set has been deleted %v", key)
+		dsc.expectations.DeleteExpectations(key)
 		return nil
 	}
 	if err != nil {
@@ -1345,26 +1225,34 @@ func (dsc *DaemonSetsController) syncDaemonSet(ctx context.Context, key string) 
 	}
 	hash := cur.Labels[apps.DefaultDaemonSetUniqueLabelKey]
 
-	if !dsc.expectations.SatisfiedExpectations(logger, dsKey) {
+	if !dsc.expectations.SatisfiedExpectations(dsKey) {
 		// Only update status. Don't raise observedGeneration since controller didn't process object of that generation.
 		return dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, false)
 	}
 
-	err = dsc.updateDaemonSet(ctx, ds, nodeList, hash, dsKey, old)
-	statusErr := dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, true)
-	switch {
-	case err != nil && statusErr != nil:
-		// If there was an error, and we failed to update status,
-		// log it and return the original error.
-		logger.Error(statusErr, "Failed to update status", "daemonSet", klog.KObj(ds))
+	err = dsc.manage(ctx, ds, nodeList, hash)
+	if err != nil {
 		return err
-	case err != nil:
-		return err
-	case statusErr != nil:
-		return statusErr
 	}
 
-	return nil
+	// Process rolling updates if we're ready.
+	if dsc.expectations.SatisfiedExpectations(dsKey) {
+		switch ds.Spec.UpdateStrategy.Type {
+		case apps.OnDeleteDaemonSetStrategyType:
+		case apps.RollingUpdateDaemonSetStrategyType:
+			err = dsc.rollingUpdate(ctx, ds, nodeList, hash)
+		}
+		if err != nil {
+			return err
+		}
+	}
+
+	err = dsc.cleanupHistory(ctx, ds, old)
+	if err != nil {
+		return fmt.Errorf("failed to clean up revisions of DaemonSet: %v", err)
+	}
+
+	return dsc.updateDaemonSetStatus(ctx, ds, nodeList, hash, true)
 }
 
 // NodeShouldRunDaemonPod checks a set of preconditions against a (node,daemonset) and returns a
@@ -1375,7 +1263,7 @@ func (dsc *DaemonSetsController) syncDaemonSet(ctx context.Context, key string) 
 //   - shouldContinueRunning:
 //     Returns true when a daemonset should continue running on a node if a daemonset pod is already
 //     running on that node.
-func NodeShouldRunDaemonPod(logger klog.Logger, node *v1.Node, ds *apps.DaemonSet) (bool, bool) {
+func NodeShouldRunDaemonPod(node *v1.Node, ds *apps.DaemonSet) (bool, bool) {
 	pod := NewPod(ds, node.Name)
 
 	// If the daemon set specifies a node name, check that it matches with node.Name.
@@ -1384,16 +1272,16 @@ func NodeShouldRunDaemonPod(logger klog.Logger, node *v1.Node, ds *apps.DaemonSe
 	}
 
 	taints := node.Spec.Taints
-	fitsNodeName, fitsNodeAffinity, fitsTaints := predicates(logger, pod, node, taints)
+	fitsNodeName, fitsNodeAffinity, fitsTaints := predicates(pod, node, taints)
 	if !fitsNodeName || !fitsNodeAffinity {
 		return false, false
 	}
 
 	if !fitsTaints {
 		// Scheduled daemon pods should continue running if they tolerate NoExecute taint.
-		_, hasUntoleratedTaint := v1helper.FindMatchingUntoleratedTaint(logger, taints, pod.Spec.Tolerations, func(t *v1.Taint) bool {
+		_, hasUntoleratedTaint := v1helper.FindMatchingUntoleratedTaint(taints, pod.Spec.Tolerations, func(t *v1.Taint) bool {
 			return t.Effect == v1.TaintEffectNoExecute
-		}, utilfeature.DefaultFeatureGate.Enabled(features.TaintTolerationComparisonOperators))
+		})
 		return false, !hasUntoleratedTaint
 	}
 
@@ -1401,13 +1289,13 @@ func NodeShouldRunDaemonPod(logger klog.Logger, node *v1.Node, ds *apps.DaemonSe
 }
 
 // predicates checks if a DaemonSet's pod can run on a node.
-func predicates(logger klog.Logger, pod *v1.Pod, node *v1.Node, taints []v1.Taint) (fitsNodeName, fitsNodeAffinity, fitsTaints bool) {
+func predicates(pod *v1.Pod, node *v1.Node, taints []v1.Taint) (fitsNodeName, fitsNodeAffinity, fitsTaints bool) {
 	fitsNodeName = len(pod.Spec.NodeName) == 0 || pod.Spec.NodeName == node.Name
 	// Ignore parsing errors for backwards compatibility.
 	fitsNodeAffinity, _ = nodeaffinity.GetRequiredNodeAffinity(pod).Match(node)
-	_, hasUntoleratedTaint := v1helper.FindMatchingUntoleratedTaint(logger, taints, pod.Spec.Tolerations, func(t *v1.Taint) bool {
+	_, hasUntoleratedTaint := v1helper.FindMatchingUntoleratedTaint(taints, pod.Spec.Tolerations, func(t *v1.Taint) bool {
 		return t.Effect == v1.TaintEffectNoExecute || t.Effect == v1.TaintEffectNoSchedule
-	}, utilfeature.DefaultFeatureGate.Enabled(features.TaintTolerationComparisonOperators))
+	})
 	fitsTaints = !hasUntoleratedTaint
 	return
 }
@@ -1453,105 +1341,18 @@ func failedPodsBackoffKey(ds *apps.DaemonSet, nodeName string) string {
 // Returned pods can't be deleted by PodGCController so they should be deleted by DaemonSetController.
 func getUnscheduledPodsWithoutNode(runningNodesList []*v1.Node, nodeToDaemonPods map[string][]*v1.Pod) []string {
 	var results []string
-	isNodeRunning := make(map[string]bool, len(runningNodesList))
+	isNodeRunning := make(map[string]bool)
 	for _, node := range runningNodesList {
 		isNodeRunning[node.Name] = true
 	}
-
 	for n, pods := range nodeToDaemonPods {
-		if isNodeRunning[n] {
-			continue
-		}
-		for _, pod := range pods {
-			if len(pod.Spec.NodeName) == 0 {
-				results = append(results, pod.Name)
+		if !isNodeRunning[n] {
+			for _, pod := range pods {
+				if len(pod.Spec.NodeName) == 0 {
+					results = append(results, pod.Name)
+				}
 			}
 		}
 	}
-
 	return results
-}
-
-// runNodeUpdateWorker is a worker that processes node updates from the nodeUpdateQueue.
-func (dsc *DaemonSetsController) runNodeUpdateWorker(ctx context.Context) {
-	for dsc.processNextNodeUpdate(ctx) {
-	}
-}
-
-func (dsc *DaemonSetsController) processNextNodeUpdate(ctx context.Context) bool {
-	nodeName, quit := dsc.nodeUpdateQueue.Get()
-	if quit {
-		return false
-	}
-	defer dsc.nodeUpdateQueue.Done(nodeName)
-
-	err := dsc.syncNodeUpdate(ctx, nodeName)
-	if err == nil {
-		dsc.nodeUpdateQueue.Forget(nodeName)
-		return true
-	}
-
-	utilruntime.HandleError(fmt.Errorf("%v failed with : %w", nodeName, err))
-	dsc.nodeUpdateQueue.AddRateLimited(nodeName)
-
-	return true
-}
-
-func (dsc *DaemonSetsController) syncNodeUpdate(ctx context.Context, nodeName string) error {
-	logger := klog.FromContext(ctx)
-
-	node, err := dsc.nodeLister.Get(nodeName)
-	if apierrors.IsNotFound(err) {
-		logger.V(3).Info("Node not found, skipping update", "node", nodeName)
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("error getting node %s: %w", nodeName, err)
-	}
-
-	dsList, err := dsc.dsLister.List(labels.Everything())
-	if err != nil {
-		return fmt.Errorf("error listing daemon sets: %w", err)
-	}
-
-	podsOnNode, err := dsc.podIndexer.ByIndex(controller.PodNodeNameKeyIndex, nodeName)
-	if err != nil {
-		return fmt.Errorf("error getting pods by node name: %w", err)
-	}
-
-	podsByDS := make(map[string][]*v1.Pod)
-	for _, obj := range podsOnNode {
-		pod := obj.(*v1.Pod)
-		controllerRef := metav1.GetControllerOf(pod)
-		if controllerRef == nil || controllerRef.Kind != controllerKind.Kind {
-			continue
-		}
-		dsKey := cache.NewObjectName(pod.Namespace, controllerRef.Name).String()
-		podsByDS[dsKey] = append(podsByDS[dsKey], pod)
-	}
-
-	for _, ds := range dsList {
-		shouldRun, shouldContinueRunning := NodeShouldRunDaemonPod(logger, node, ds)
-
-		dsKey, err := controller.KeyFunc(ds)
-		if err != nil {
-			return fmt.Errorf("error getting key for object %#v: %w", ds, err)
-		}
-		daemonPods := podsByDS[dsKey]
-		scheduled := len(daemonPods) > 0
-
-		// Enqueue DaemonSet for sync in the following scenarios:
-		// 1. (shouldRun && !scheduled): Node now meets scheduling requirements but no pod exists
-		//    - Need to create a new pod on this node
-		// 2. (!shouldContinueRunning && scheduled): Node no longer meets requirements but pod exists
-		//    - Need to delete the existing pod from this node
-		// 3. (scheduled && ds.Status.NumberMisscheduled > 0): DaemonSet pod exists and misscheduled count is nonzero.
-		//    - For example: a pod was scheduled before the node became unready and tainted; after the node becomes ready and taints are removed, the pod may now be valid again.
-		//    - Need to recalculate NumberMisscheduled to ensure the DaemonSet status accurately reflects the current scheduling state.
-		if (shouldRun && !scheduled) || (!shouldContinueRunning && scheduled) || (scheduled && ds.Status.NumberMisscheduled > 0) {
-			dsc.enqueueDaemonSet(ds)
-		}
-	}
-
-	return nil
 }

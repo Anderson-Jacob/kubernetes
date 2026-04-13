@@ -42,8 +42,8 @@ func requireSRIOVDevices() {
 
 	msg := "this test is meant to run on a system with at least one configured VF from SRIOV device"
 	if framework.TestContext.RequireDevices {
-		framework.Fail(msg)
+		framework.Failf(msg)
 	} else {
-		e2eskipper.Skip(msg)
+		e2eskipper.Skipf(msg)
 	}
 }

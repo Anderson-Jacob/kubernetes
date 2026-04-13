@@ -41,12 +41,11 @@ import (
 	auditinternal "k8s.io/apiserver/pkg/apis/audit"
 	auditv1 "k8s.io/apiserver/pkg/apis/audit/v1"
 	clientset "k8s.io/client-go/kubernetes"
-	utiltesting "k8s.io/client-go/util/testing"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	"k8s.io/kubernetes/test/integration/framework"
 	"k8s.io/kubernetes/test/utils"
 
-	jsonpatch "gopkg.in/evanphx/json-patch.v4"
+	jsonpatch "github.com/evanphx/json-patch"
 )
 
 const (
@@ -99,11 +98,6 @@ rules:
     resources:
       - group: "apps"
         resources: ["deployments/scale"]
-  - level: Request
-    namespaces: ["wildcard-group-audit-request"]
-    resources:
-      - group: "*"
-        resources: ["deployments"]
 
 `
 	nonAdmissionWebhookNamespace       = "no-webhook-namespace"
@@ -251,7 +245,7 @@ func runTestWithVersion(t *testing.T, version string) {
 	if err != nil {
 		t.Fatalf("Failed to create audit log file: %v", err)
 	}
-	defer utiltesting.CloseAndRemove(t, logFile)
+	defer os.Remove(logFile.Name())
 
 	// start api server
 	result := kubeapiservertesting.StartTestServerOrDie(t, nil,
@@ -376,25 +370,6 @@ func runTestWithVersion(t *testing.T, version string) {
 					Namespace:         "update-audit-response",
 					RequestObject:     true,
 					ResponseObject:    true,
-					AuthorizeDecision: "allow",
-				},
-			},
-		},
-		{
-			auditLevel: auditinternal.LevelRequest,
-			namespace:  "wildcard-group-audit-request",
-			expEvents: []utils.AuditEvent{
-				{
-					Level:             auditinternal.LevelRequest,
-					Stage:             auditinternal.StageResponseComplete,
-					RequestURI:        fmt.Sprintf("/apis/apps/v1/namespaces/%s/deployments", "wildcard-group-audit-request"),
-					Verb:              "create",
-					Code:              201,
-					User:              auditTestUser,
-					Resource:          "deployments",
-					Namespace:         "wildcard-group-audit-request",
-					RequestObject:     true,
-					ResponseObject:    false,
 					AuthorizeDecision: "allow",
 				},
 			},

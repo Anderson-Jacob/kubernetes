@@ -18,12 +18,10 @@ package job
 
 import (
 	"fmt"
-	"slices"
 	"sync"
 
 	batch "k8s.io/api/batch/v1"
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -42,7 +40,7 @@ var uidSetKeyFunc = func(obj interface{}) (string, error) {
 // uidTrackingExpectations to remember which UID it has seen/still waiting for.
 type uidSet struct {
 	sync.RWMutex
-	set sets.Set[types.UID]
+	set sets.String
 	key string
 }
 
@@ -62,7 +60,7 @@ func (u *uidTrackingExpectations) getSet(controllerKey string) *uidSet {
 	return nil
 }
 
-func (u *uidTrackingExpectations) getExpectedUIDs(controllerKey string) sets.Set[types.UID] {
+func (u *uidTrackingExpectations) getExpectedUIDs(controllerKey string) sets.String {
 	uids := u.getSet(controllerKey)
 	if uids == nil {
 		return nil
@@ -76,14 +74,14 @@ func (u *uidTrackingExpectations) getExpectedUIDs(controllerKey string) sets.Set
 // ExpectDeletions records expectations for the given deleteKeys, against the
 // given job-key.
 // This is thread-safe across different job keys.
-func (u *uidTrackingExpectations) expectFinalizersRemoved(logger klog.Logger, jobKey string, deletedKeys []types.UID) error {
-	logger.V(4).Info("Expecting tracking finalizers removed", "key", jobKey, "podUIDs", deletedKeys)
+func (u *uidTrackingExpectations) expectFinalizersRemoved(jobKey string, deletedKeys []string) error {
+	klog.V(4).InfoS("Expecting tracking finalizers removed", "job", jobKey, "podUIDs", deletedKeys)
 
 	uids := u.getSet(jobKey)
 	if uids == nil {
 		uids = &uidSet{
 			key: jobKey,
-			set: sets.New[types.UID](),
+			set: sets.NewString(),
 		}
 		if err := u.store.Add(uids); err != nil {
 			return err
@@ -96,12 +94,12 @@ func (u *uidTrackingExpectations) expectFinalizersRemoved(logger klog.Logger, jo
 }
 
 // FinalizerRemovalObserved records the given deleteKey as a deletion, for the given job.
-func (u *uidTrackingExpectations) finalizerRemovalObserved(logger klog.Logger, jobKey string, deleteKey types.UID) {
+func (u *uidTrackingExpectations) finalizerRemovalObserved(jobKey, deleteKey string) {
 	uids := u.getSet(jobKey)
 	if uids != nil {
 		uids.Lock()
 		if uids.set.Has(deleteKey) {
-			logger.V(4).Info("Observed tracking finalizer removed", "key", jobKey, "podUID", deleteKey)
+			klog.V(4).InfoS("Observed tracking finalizer removed", "job", jobKey, "podUID", deleteKey)
 			uids.set.Delete(deleteKey)
 		}
 		uids.Unlock()
@@ -109,11 +107,11 @@ func (u *uidTrackingExpectations) finalizerRemovalObserved(logger klog.Logger, j
 }
 
 // DeleteExpectations deletes the UID set.
-func (u *uidTrackingExpectations) deleteExpectations(logger klog.Logger, jobKey string) {
+func (u *uidTrackingExpectations) deleteExpectations(jobKey string) {
 	set := u.getSet(jobKey)
 	if set != nil {
 		if err := u.store.Delete(set); err != nil {
-			logger.Error(err, "Could not delete tracking annotation UID expectations", "key", jobKey)
+			klog.ErrorS(err, "Could not delete tracking annotation UID expectations", "job", jobKey)
 		}
 	}
 }
@@ -125,7 +123,12 @@ func newUIDTrackingExpectations() *uidTrackingExpectations {
 }
 
 func hasJobTrackingFinalizer(pod *v1.Pod) bool {
-	return slices.Contains(pod.Finalizers, batch.JobTrackingFinalizer)
+	for _, fin := range pod.Finalizers {
+		if fin == batch.JobTrackingFinalizer {
+			return true
+		}
+	}
+	return false
 }
 
 func recordFinishedPodWithTrackingFinalizer(oldPod, newPod *v1.Pod) {

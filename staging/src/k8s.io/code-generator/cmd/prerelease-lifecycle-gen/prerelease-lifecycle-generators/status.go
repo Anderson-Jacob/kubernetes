@@ -19,20 +19,22 @@ package prereleaselifecyclegenerators
 import (
 	"fmt"
 	"io"
-	"path"
-	"regexp"
+	"path/filepath"
 	"strconv"
 	"strings"
 
-	"k8s.io/code-generator/cmd/prerelease-lifecycle-gen/args"
-	genutil "k8s.io/code-generator/pkg/util"
-	"k8s.io/gengo/v2"
-	"k8s.io/gengo/v2/generator"
-	"k8s.io/gengo/v2/namer"
-	"k8s.io/gengo/v2/types"
+	"k8s.io/gengo/args"
+	"k8s.io/gengo/examples/set-gen/sets"
+	"k8s.io/gengo/generator"
+	"k8s.io/gengo/namer"
+	"k8s.io/gengo/types"
 
 	"k8s.io/klog/v2"
 )
+
+// CustomArgs is used tby the go2idl framework to pass args specific to this generator.
+type CustomArgs struct {
+}
 
 // This is the comment tag that carries parameters for API status generation.  Because the cadence is fixed, we can predict
 // with near certainty when this lifecycle happens as the API is introduced.
@@ -69,7 +71,7 @@ func extractKubeVersionTag(tagName string, t *types.Type) (*tagValue, int, int, 
 	}
 
 	splitValue := strings.Split(rawTag.value, ".")
-	if len(splitValue) != 2 || len(splitValue[0]) == 0 || len(splitValue[1]) == 0 {
+	if len(splitValue) != 2 || len(splitValue[0]) == 0 || len(splitValue[0]) == 0 {
 		return nil, -1, -1, fmt.Errorf("%v format must match %v=xx.yy tag", t, tagName)
 	}
 	major, err := strconv.ParseInt(splitValue[0], 10, 32)
@@ -99,18 +101,14 @@ func extractRemovedTag(t *types.Type) (*tagValue, int, int, error) {
 func extractReplacementTag(t *types.Type) (group, version, kind string, hasReplacement bool, err error) {
 	comments := append(append([]string{}, t.SecondClosestCommentLines...), t.CommentLines...)
 
-	tags, err := genutil.ExtractCommentTagsWithoutArguments("+", []string{replacementTagName}, comments)
-	if err != nil {
-		return "", "", "", false, fmt.Errorf("failed to parse comments: %w", err)
-	}
-	tagVals := tags[replacementTagName]
+	tagVals := types.ExtractCommentTags("+", comments)[replacementTagName]
 	if len(tagVals) == 0 {
 		// No match for the tag.
 		return "", "", "", false, nil
 	}
 	// If there are multiple values, abort.
 	if len(tagVals) > 1 {
-		return "", "", "", false, fmt.Errorf("found %d %s tags: %q", len(tagVals), replacementTagName, tagVals)
+		return "", "", "", false, fmt.Errorf("Found %d %s tags: %q", len(tagVals), replacementTagName, tagVals)
 	}
 	tagValue := tagVals[0]
 	parts := strings.Split(tagValue, ",")
@@ -137,24 +135,21 @@ func extractReplacementTag(t *types.Type) (group, version, kind string, hasRepla
 }
 
 func extractTag(tagName string, comments []string) *tagValue {
-	tags, err := genutil.ExtractCommentTagsWithoutArguments("+", []string{tagName}, comments)
-	if err != nil {
-		klog.Fatalf("Error extracting %s tags: %v", tagName, err)
-	}
-	if tags[tagName] == nil {
+	tagVals := types.ExtractCommentTags("+", comments)[tagName]
+	if tagVals == nil {
 		// No match for the tag.
 		return nil
 	}
 	// If there are multiple values, abort.
-	if len(tags[tagName]) > 1 {
-		klog.Fatalf("Found %d %s tags: %q", len(tags[tagName]), tagName, tags[tagName])
+	if len(tagVals) > 1 {
+		klog.Fatalf("Found %d %s tags: %q", len(tagVals), tagName, tagVals)
 	}
 
 	// If we got here we are returning something.
 	tag := &tagValue{}
 
 	// Get the primary value.
-	parts := strings.Split(tags[tagName][0], ",")
+	parts := strings.Split(tagVals[0], ",")
 	if len(parts) >= 1 {
 		tag.value = parts[0]
 	}
@@ -164,7 +159,16 @@ func extractTag(tagName string, comments []string) *tagValue {
 	for i := range parts {
 		kv := strings.SplitN(parts[i], "=", 2)
 		k := kv[0]
-		if k != "" {
+		//v := ""
+		//if len(kv) == 2 {
+		//	v = kv[1]
+		//}
+		switch k {
+		//case "register":
+		//	if v != "false" {
+		//		tag.register = true
+		//	}
+		default:
 			klog.Fatalf("Unsupported %s param: %q", tagName, parts[i])
 		}
 	}
@@ -185,26 +189,31 @@ func DefaultNameSystem() string {
 	return "public"
 }
 
-// GetTargets makes the target definition.
-func GetTargets(context *generator.Context, args *args.Args) []generator.Target {
-	boilerplate, err := gengo.GoBoilerplate(args.GoHeaderFile, gengo.StdBuildTag, gengo.StdGeneratedBy)
+// Packages makes the package definition.
+func Packages(context *generator.Context, arguments *args.GeneratorArgs) generator.Packages {
+	boilerplate, err := arguments.LoadGoBoilerplate()
 	if err != nil {
 		klog.Fatalf("Failed loading boilerplate: %v", err)
 	}
 
-	targets := []generator.Target{}
+	inputs := sets.NewString(context.Inputs...)
+	packages := generator.Packages{}
+	header := append([]byte(fmt.Sprintf("// +build !%s\n\n", arguments.GeneratedBuildTag)), boilerplate...)
 
-	for _, i := range context.Inputs {
+	for i := range inputs {
 		klog.V(5).Infof("Considering pkg %q", i)
-
 		pkg := context.Universe[i]
+		if pkg == nil {
+			// If the input had no Go files, for example.
+			continue
+		}
 
 		ptag := extractTag(tagEnabledName, pkg.Comments)
 		pkgNeedsGeneration := false
 		if ptag != nil {
 			pkgNeedsGeneration, err = strconv.ParseBool(ptag.value)
 			if err != nil {
-				klog.Fatalf("Package %v: unsupported %s value: %q :%v", i, tagEnabledName, ptag.value, err)
+				klog.Fatalf("Package %v: unsupported %s value: %q :%w", i, tagEnabledName, ptag.value, err)
 			}
 		}
 		if !pkgNeedsGeneration {
@@ -223,7 +232,7 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 				if ttag != nil && ttag.value == "true" {
 					klog.V(5).Infof("    tag=true")
 					if !isAPIType(t) {
-						klog.Fatalf("Type %v requests prerelease generation but is not an API type", t)
+						klog.Fatalf("Type %v requests deepcopy generation but is not copyable", t)
 					}
 					pkgNeedsGeneration = true
 					break
@@ -232,39 +241,52 @@ func GetTargets(context *generator.Context, args *args.Args) []generator.Target 
 		}
 
 		if pkgNeedsGeneration {
-			targets = append(targets,
-				&generator.SimpleTarget{
-					PkgName:       strings.Split(path.Base(pkg.Path), ".")[0],
-					PkgPath:       pkg.Path,
-					PkgDir:        pkg.Dir, // output pkg is the same as the input
-					HeaderComment: boilerplate,
+			path := pkg.Path
+			// if the source path is within a /vendor/ directory (for example,
+			// k8s.io/kubernetes/vendor/k8s.io/apimachinery/pkg/apis/meta/v1), allow
+			// generation to output to the proper relative path (under vendor).
+			// Otherwise, the generator will create the file in the wrong location
+			// in the output directory.
+			// TODO: build a more fundamental concept in gengo for dealing with modifications
+			// to vendored packages.
+			if strings.HasPrefix(pkg.SourcePath, arguments.OutputBase) {
+				expandedPath := strings.TrimPrefix(pkg.SourcePath, arguments.OutputBase)
+				if strings.Contains(expandedPath, "/vendor/") {
+					path = expandedPath
+				}
+			}
+			packages = append(packages,
+				&generator.DefaultPackage{
+					PackageName: strings.Split(filepath.Base(pkg.Path), ".")[0],
+					PackagePath: path,
+					HeaderText:  header,
+					GeneratorFunc: func(c *generator.Context) (generators []generator.Generator) {
+						return []generator.Generator{
+							NewPrereleaseLifecycleGen(arguments.OutputFileBaseName, pkg.Path),
+						}
+					},
 					FilterFunc: func(c *generator.Context, t *types.Type) bool {
 						return t.Name.Package == pkg.Path
-					},
-					GeneratorsFunc: func(c *generator.Context) (generators []generator.Generator) {
-						return []generator.Generator{
-							NewPrereleaseLifecycleGen(args.OutputFile, pkg.Path),
-						}
 					},
 				})
 		}
 	}
-	return targets
+	return packages
 }
 
 // genDeepCopy produces a file with autogenerated deep-copy functions.
 type genPreleaseLifecycle struct {
-	generator.GoGenerator
+	generator.DefaultGen
 	targetPackage string
 	imports       namer.ImportTracker
 	typesForInit  []*types.Type
 }
 
 // NewPrereleaseLifecycleGen creates a generator for the prerelease-lifecycle-generator
-func NewPrereleaseLifecycleGen(outputFilename, targetPackage string) generator.Generator {
+func NewPrereleaseLifecycleGen(sanitizedName, targetPackage string) generator.Generator {
 	return &genPreleaseLifecycle{
-		GoGenerator: generator.GoGenerator{
-			OutputFilename: outputFilename,
+		DefaultGen: generator.DefaultGen{
+			OptionalName: sanitizedName,
 		},
 		targetPackage: targetPackage,
 		imports:       generator.NewImportTracker(),
@@ -373,10 +395,6 @@ func (g *genPreleaseLifecycle) Imports(c *generator.Context) (imports []string) 
 	return importLines
 }
 
-var (
-	isGAVersionRegex = regexp.MustCompile(`^v\d+$`)
-)
-
 func (g *genPreleaseLifecycle) argsFromType(c *generator.Context, t *types.Type) (generator.Args, error) {
 	a := generator.Args{
 		"type": t,
@@ -385,53 +403,37 @@ func (g *genPreleaseLifecycle) argsFromType(c *generator.Context, t *types.Type)
 	if err != nil {
 		return nil, err
 	}
-
-	// Take version from package last segment.
-	// Use heuristic to determine whether the package is GA or prerelease.
-	// If the package is GA, the version matches the format vN where N is a number.
-	version := path.Base(t.Name.Package)
-	isGAVersion := isGAVersionRegex.MatchString(version)
-
 	a = a.
 		With("introducedMajor", introducedMajor).
 		With("introducedMinor", introducedMinor)
 
 	// compute based on our policy
-	hasDeprecated := tagExists(deprecatedTagName, t)
-	hasRemoved := tagExists(removedTagName, t)
-
 	deprecatedMajor := introducedMajor
 	deprecatedMinor := introducedMinor + 3
 	// if someone intentionally override the deprecation release
-	if hasDeprecated {
+	if tagExists(deprecatedTagName, t) {
 		_, deprecatedMajor, deprecatedMinor, err = extractDeprecatedTag(t)
 		if err != nil {
 			return nil, err
 		}
 	}
-
-	if !isGAVersion || hasDeprecated {
-		a = a.
-			With("deprecatedMajor", deprecatedMajor).
-			With("deprecatedMinor", deprecatedMinor)
-	}
+	a = a.
+		With("deprecatedMajor", deprecatedMajor).
+		With("deprecatedMinor", deprecatedMinor)
 
 	// compute based on our policy
 	removedMajor := deprecatedMajor
 	removedMinor := deprecatedMinor + 3
 	// if someone intentionally override the removed release
-	if hasRemoved {
+	if tagExists(removedTagName, t) {
 		_, removedMajor, removedMinor, err = extractRemovedTag(t)
 		if err != nil {
 			return nil, err
 		}
 	}
-
-	if !isGAVersion || hasRemoved {
-		a = a.
-			With("removedMajor", removedMajor).
-			With("removedMinor", removedMinor)
-	}
+	a = a.
+		With("removedMajor", removedMajor).
+		With("removedMinor", removedMinor)
 
 	replacementGroup, replacementVersion, replacementKind, hasReplacement, err := extractReplacementTag(t)
 	if err != nil {
@@ -470,17 +472,13 @@ func (g *genPreleaseLifecycle) GenerateType(c *generator.Context, t *types.Type,
 		sw.Do("    return $.introducedMajor$, $.introducedMinor$\n", args)
 		sw.Do("}\n\n", nil)
 	}
-
-	if _, hasDeprecated := args["deprecatedMajor"]; hasDeprecated {
-		if versionedMethodOrDie("APILifecycleDeprecated", t) == nil {
-			sw.Do("// APILifecycleDeprecated is an autogenerated function, returning the release in which the API struct was or will be deprecated as int versions of major and minor for comparison.\n", args)
-			sw.Do("// It is controlled by \""+deprecatedTagName+"\" tags in types.go or  \""+introducedTagName+"\" plus three minor.\n", args)
-			sw.Do("func (in *$.type|intrapackage$) APILifecycleDeprecated() (major, minor int) {\n", args)
-			sw.Do("    return $.deprecatedMajor$, $.deprecatedMinor$\n", args)
-			sw.Do("}\n\n", nil)
-		}
+	if versionedMethodOrDie("APILifecycleDeprecated", t) == nil {
+		sw.Do("// APILifecycleDeprecated is an autogenerated function, returning the release in which the API struct was or will be deprecated as int versions of major and minor for comparison.\n", args)
+		sw.Do("// It is controlled by \""+deprecatedTagName+"\" tags in types.go or  \""+introducedTagName+"\" plus three minor.\n", args)
+		sw.Do("func (in *$.type|intrapackage$) APILifecycleDeprecated() (major, minor int) {\n", args)
+		sw.Do("    return $.deprecatedMajor$, $.deprecatedMinor$\n", args)
+		sw.Do("}\n\n", nil)
 	}
-
 	if _, hasReplacement := args["replacementKind"]; hasReplacement {
 		if versionedMethodOrDie("APILifecycleReplacement", t) == nil {
 			sw.Do("// APILifecycleReplacement is an autogenerated function, returning the group, version, and kind that should be used instead of this deprecated type.\n", args)
@@ -490,15 +488,12 @@ func (g *genPreleaseLifecycle) GenerateType(c *generator.Context, t *types.Type,
 			sw.Do("}\n\n", nil)
 		}
 	}
-
-	if _, hasRemoved := args["removedMajor"]; hasRemoved {
-		if versionedMethodOrDie("APILifecycleRemoved", t) == nil {
-			sw.Do("// APILifecycleRemoved is an autogenerated function, returning the release in which the API is no longer served as int versions of major and minor for comparison.\n", args)
-			sw.Do("// It is controlled by \""+removedTagName+"\" tags in types.go or  \""+deprecatedTagName+"\" plus three minor.\n", args)
-			sw.Do("func (in *$.type|intrapackage$) APILifecycleRemoved() (major, minor int) {\n", args)
-			sw.Do("    return $.removedMajor$, $.removedMinor$\n", args)
-			sw.Do("}\n\n", nil)
-		}
+	if versionedMethodOrDie("APILifecycleRemoved", t) == nil {
+		sw.Do("// APILifecycleRemoved is an autogenerated function, returning the release in which the API is no longer served as int versions of major and minor for comparison.\n", args)
+		sw.Do("// It is controlled by \""+removedTagName+"\" tags in types.go or  \""+deprecatedTagName+"\" plus three minor.\n", args)
+		sw.Do("func (in *$.type|intrapackage$) APILifecycleRemoved() (major, minor int) {\n", args)
+		sw.Do("    return $.removedMajor$, $.removedMinor$\n", args)
+		sw.Do("}\n\n", nil)
 	}
 
 	return sw.Error()

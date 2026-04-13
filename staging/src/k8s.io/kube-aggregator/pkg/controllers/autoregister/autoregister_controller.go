@@ -81,7 +81,7 @@ type autoRegisterController struct {
 	apiServicesAtStart map[string]bool
 
 	// queue is where incoming work is placed to de-dup and to allow "easy" rate limited requeues on errors
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 }
 
 // NewAutoRegisterController creates a new autoRegisterController.
@@ -97,10 +97,7 @@ func NewAutoRegisterController(apiServiceInformer informers.APIServiceInformer, 
 		syncedSuccessfullyLock: &sync.RWMutex{},
 		syncedSuccessfully:     map[string]bool{},
 
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "autoregister"},
-		),
+		queue: workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "autoregister"),
 	}
 	c.syncHandler = c.checkAPIService
 
@@ -185,7 +182,7 @@ func (c *autoRegisterController) processNextWorkItem() bool {
 	defer c.queue.Done(key)
 
 	// do your work on the key.  This method will contains your "do stuff" logic
-	err := c.syncHandler(key)
+	err := c.syncHandler(key.(string))
 	if err == nil {
 		// if you had no error, tell the queue to stop tracking history for your key.  This will
 		// reset things like failure counts for per-item rate limiting
@@ -207,14 +204,15 @@ func (c *autoRegisterController) processNextWorkItem() bool {
 
 // checkAPIService syncs the current APIService against a list of desired APIService objects
 //
-//	                                                | A. desired: not found | B. desired: sync on start | C. desired: sync always
-//	------------------------------------------------|-----------------------|---------------------------|------------------------
-//	1. current: lookup error                        | error                 | error                     | error
-//	2. current: not found                           | -                     | create once               | create
-//	3. current: no sync                             | -                     | -                         | -
-//	4. current: sync on start, not present at start | -                     | -                         | -
-//	5. current: sync on start, present at start     | delete once           | update once               | update once
-//	6. current: sync always                         | delete                | update once               | update
+//	| A. desired: not found | B. desired: sync on start | C. desired: sync always
+//
+// ------------------------------------------------|-----------------------|---------------------------|------------------------
+// 1. current: lookup error                        | error                 | error                     | error
+// 2. current: not found                           | -                     | create once               | create
+// 3. current: no sync                             | -                     | -                         | -
+// 4. current: sync on start, not present at start | -                     | -                         | -
+// 5. current: sync on start, present at start     | delete once           | update once               | update once
+// 6. current: sync always                         | delete                | update once               | update
 func (c *autoRegisterController) checkAPIService(name string) (err error) {
 	desired := c.GetAPIServiceToSync(name)
 	curr, err := c.apiServiceLister.Get(name)

@@ -18,18 +18,11 @@ package controlplane
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/base32"
-	"fmt"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"golang.org/x/crypto/cryptobyte"
-
 	coordinationv1 "k8s.io/api/coordination/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -38,35 +31,18 @@ import (
 	"k8s.io/client-go/kubernetes"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
-	controlplaneapiserver "k8s.io/kubernetes/pkg/controlplane/apiserver"
+	"k8s.io/kubernetes/pkg/controlplane"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 const (
 	testLeaseName = "apiserver-lease-test"
 )
 
-func expectedAPIServerIdentity(t *testing.T, hostname string) string {
-	b := cryptobyte.NewBuilder(nil)
-	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-		b.AddBytes([]byte(hostname))
-	})
-	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
-		b.AddBytes([]byte("kube-apiserver"))
-	})
-	hashData, err := b.Bytes()
-	if err != nil {
-		t.Fatalf("error building hash data for apiserver identity: %v", err)
-	}
-
-	hash := sha256.Sum256(hashData)
-	return "apiserver-" + strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(hash[:16]))
-}
-
 func TestCreateLeaseOnStart(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.APIServerIdentity, true)
-	result := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.APIServerIdentity, true)()
+	result := kubeapiservertesting.StartTestServerOrDie(t, nil, nil, framework.SharedEtcd())
 	defer result.TearDownFn()
 
 	kubeclient, err := kubernetes.NewForConfig(result.ClientConfig)
@@ -74,62 +50,32 @@ func TestCreateLeaseOnStart(t *testing.T) {
 		t.Fatalf("Unexpected error: %v", err)
 	}
 
-	hostname, err := os.Hostname()
-	if err != nil {
-		t.Fatalf("Unexpected error getting apiserver hostname: %v", err)
-	}
-
 	t.Logf(`Waiting the kube-apiserver Lease to be created`)
 	if err := wait.PollImmediate(500*time.Millisecond, 10*time.Second, func() (bool, error) {
 		leases, err := kubeclient.
 			CoordinationV1().
 			Leases(metav1.NamespaceSystem).
-			List(context.TODO(), metav1.ListOptions{LabelSelector: controlplaneapiserver.IdentityLeaseComponentLabelKey + "=" + controlplaneapiserver.KubeAPIServer})
+			List(context.TODO(), metav1.ListOptions{LabelSelector: controlplane.KubeAPIServerIdentityLeaseLabelSelector})
 		if err != nil {
 			return false, err
 		}
-
-		if leases == nil {
-			return false, nil
+		if leases != nil && len(leases.Items) == 1 && strings.HasPrefix(leases.Items[0].Name, "kube-apiserver-") {
+			return true, nil
 		}
-
-		if len(leases.Items) != 1 {
-			return false, nil
-		}
-
-		lease := leases.Items[0]
-		if lease.Name != expectedAPIServerIdentity(t, hostname) {
-			return false, fmt.Errorf("unexpected apiserver identity, got: %v, expected: %v", lease.Name, expectedAPIServerIdentity(t, hostname))
-		}
-
-		if lease.Labels[corev1.LabelHostname] != hostname {
-			return false, fmt.Errorf("unexpected hostname label, got: %v, expected: %v", lease.Labels[corev1.LabelHostname], hostname)
-		}
-
-		return true, nil
+		return false, nil
 	}); err != nil {
 		t.Fatalf("Failed to see the kube-apiserver lease: %v", err)
 	}
 }
 
 func TestLeaseGarbageCollection(t *testing.T) {
-	oldIdentityLeaseDurationSeconds := controlplaneapiserver.IdentityLeaseDurationSeconds
-	oldIdentityLeaseGCPeriod := controlplaneapiserver.IdentityLeaseGCPeriod
-	oldIdentityLeaseRenewIntervalPeriod := controlplaneapiserver.IdentityLeaseRenewIntervalPeriod
-	defer func() {
-		// reset the default values for leases after this test
-		controlplaneapiserver.IdentityLeaseDurationSeconds = oldIdentityLeaseDurationSeconds
-		controlplaneapiserver.IdentityLeaseGCPeriod = oldIdentityLeaseGCPeriod
-		controlplaneapiserver.IdentityLeaseRenewIntervalPeriod = oldIdentityLeaseRenewIntervalPeriod
-	}()
-
-	// Shorten lease parameters so GC behavior can be exercised in integration tests
-	controlplaneapiserver.IdentityLeaseDurationSeconds = 1
-	controlplaneapiserver.IdentityLeaseGCPeriod = time.Second
-	controlplaneapiserver.IdentityLeaseRenewIntervalPeriod = time.Second
-
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.APIServerIdentity, true)
-	result := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.APIServerIdentity, true)()
+	result := kubeapiservertesting.StartTestServerOrDie(t, nil,
+		// This shorten the GC check period to make the test run faster.
+		// Since we are testing GC behavior on leases we create, what happens to
+		// the real apiserver lease doesn't matter.
+		[]string{"--identity-lease-duration-seconds=1"},
+		framework.SharedEtcd())
 	defer result.TearDownFn()
 
 	kubeclient, err := kubernetes.NewForConfig(result.ClientConfig)
@@ -148,7 +94,7 @@ func TestLeaseGarbageCollection(t *testing.T) {
 	t.Run("expired non-identity lease should not be garbage collected",
 		testLeaseNotGarbageCollected(t, kubeclient, expiredLease))
 
-	// identity leases (with apiserver.kubernetes.io/identity label) created in user namespaces should not be GC'ed
+	// identity leases (with k8s.io/component label) created in user namespaces should not be GC'ed
 	expiredNonKubeSystemLease := newTestLease(time.Now().Add(-2*time.Hour), metav1.NamespaceDefault)
 	t.Run("expired non-system identity lease should not be garbage collected",
 		testLeaseNotGarbageCollected(t, kubeclient, expiredNonKubeSystemLease))
@@ -206,12 +152,12 @@ func newTestLease(acquireTime time.Time, namespace string) *coordinationv1.Lease
 			Name:      testLeaseName,
 			Namespace: namespace,
 			Labels: map[string]string{
-				controlplaneapiserver.IdentityLeaseComponentLabelKey: controlplaneapiserver.KubeAPIServer,
+				controlplane.IdentityLeaseComponentLabelKey: controlplane.KubeAPIServer,
 			},
 		},
 		Spec: coordinationv1.LeaseSpec{
-			HolderIdentity:       ptr.To(testLeaseName),
-			LeaseDurationSeconds: ptr.To[int32](3600),
+			HolderIdentity:       pointer.StringPtr(testLeaseName),
+			LeaseDurationSeconds: pointer.Int32Ptr(3600),
 			AcquireTime:          &metav1.MicroTime{Time: acquireTime},
 			RenewTime:            &metav1.MicroTime{Time: acquireTime},
 		},

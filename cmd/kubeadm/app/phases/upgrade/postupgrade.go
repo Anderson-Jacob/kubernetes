@@ -22,270 +22,255 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"slices"
+	"strings"
 
+	"github.com/pkg/errors"
+
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/util/sets"
+	errorsutil "k8s.io/apimachinery/pkg/util/errors"
 	clientset "k8s.io/client-go/kubernetes"
-	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/klog/v2"
-	kubeletconfig "k8s.io/kubelet/config/v1beta1"
 
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
 	kubeadmconstants "k8s.io/kubernetes/cmd/kubeadm/app/constants"
-	"k8s.io/kubernetes/cmd/kubeadm/app/features"
+	"k8s.io/kubernetes/cmd/kubeadm/app/phases/addons/dns"
+	"k8s.io/kubernetes/cmd/kubeadm/app/phases/addons/proxy"
+	"k8s.io/kubernetes/cmd/kubeadm/app/phases/bootstraptoken/clusterinfo"
+	nodebootstraptoken "k8s.io/kubernetes/cmd/kubeadm/app/phases/bootstraptoken/node"
 	kubeletphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/kubelet"
-	kubeadmutil "k8s.io/kubernetes/cmd/kubeadm/app/util"
+	patchnodephase "k8s.io/kubernetes/cmd/kubeadm/app/phases/patchnode"
+	"k8s.io/kubernetes/cmd/kubeadm/app/phases/uploadconfig"
 	dryrunutil "k8s.io/kubernetes/cmd/kubeadm/app/util/dryrun"
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
 
-// UnupgradedControlPlaneInstances returns a list of control plane instances that have not yet been upgraded.
-//
-// NB. This function can only be called after the current control plane instance has been upgraded already.
-// Because it determines whether the other control plane instances have been upgraded by checking whether
-// the kube-apiserver image of other control plane instance is the same as that of this instance.
-func UnupgradedControlPlaneInstances(client clientset.Interface, nodeName string) ([]string, error) {
-	selector := labels.SelectorFromSet(labels.Set(map[string]string{
-		"component": kubeadmconstants.KubeAPIServer,
-	}))
-	pods, err := client.CoreV1().Pods(metav1.NamespaceSystem).List(context.TODO(), metav1.ListOptions{
-		LabelSelector: selector.String(),
-	})
-	if err != nil {
-		return nil, errors.Wrap(err, "failed to list kube-apiserver Pod from cluster")
-	}
-	if len(pods.Items) == 0 {
-		return nil, errors.Errorf("cannot find kube-apiserver Pod by label selector: %v", selector.String())
+// PerformPostUpgradeTasks runs nearly the same functions as 'kubeadm init' would do
+// Note that the mark-control-plane phase is left out, not needed, and no token is created as that doesn't belong to the upgrade
+func PerformPostUpgradeTasks(client clientset.Interface, cfg *kubeadmapi.InitConfiguration, patchesDir string, dryRun bool, out io.Writer) error {
+	var errs []error
+
+	// Upload currently used configuration to the cluster
+	// Note: This is done right in the beginning of cluster initialization; as we might want to make other phases
+	// depend on centralized information from this source in the future
+	if err := uploadconfig.UploadConfiguration(cfg, client); err != nil {
+		errs = append(errs, err)
 	}
 
-	nodeImageMap := map[string]string{}
-
-	for _, pod := range pods.Items {
-		found := false
-		for _, c := range pod.Spec.Containers {
-			if c.Name == kubeadmconstants.KubeAPIServer {
-				nodeImageMap[pod.Spec.NodeName] = c.Image
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil, errors.Errorf("cannot find container by name %q for Pod %v", kubeadmconstants.KubeAPIServer, klog.KObj(&pod))
-		}
+	// Create the new, version-branched kubelet ComponentConfig ConfigMap
+	if err := kubeletphase.CreateConfigMap(&cfg.ClusterConfiguration, client); err != nil {
+		errs = append(errs, errors.Wrap(err, "error creating kubelet configuration ConfigMap"))
 	}
 
-	upgradedImage, ok := nodeImageMap[nodeName]
-	if !ok {
-		return nil, errors.Errorf("cannot find kube-apiserver image for current control plane instance %v", nodeName)
+	// Write the new kubelet config down to disk and the env file if needed
+	if err := writeKubeletConfigFiles(client, cfg, patchesDir, dryRun, out); err != nil {
+		errs = append(errs, err)
 	}
 
-	unupgradedNodes := sets.New[string]()
-	for node, image := range nodeImageMap {
-		if image != upgradedImage {
-			unupgradedNodes.Insert(node)
-		}
-	}
-
-	if len(unupgradedNodes) > 0 {
-		return sets.List(unupgradedNodes), nil
-	}
-
-	return nil, nil
-}
-
-// WriteKubeletConfigFiles writes the kubelet config file to disk, but first creates a backup of any existing one.
-func WriteKubeletConfigFiles(cfg *kubeadmapi.InitConfiguration, kubeletDir string, kubeConfigDir string, patchesDir string, dryRun bool, out io.Writer) error {
-	// Create a copy of the kubelet config file in the /etc/kubernetes/tmp or kubeConfigDir.
-	backupDir, err := kubeadmconstants.CreateTimestampDir(kubeConfigDir, "kubeadm-kubelet-config")
-	if err != nil {
+	// TODO: Temporary workaround. Remove in 1.27:
+	// https://github.com/kubernetes/kubeadm/issues/2626
+	if err := CleanupKubeletDynamicEnvFileContainerRuntime(dryRun); err != nil {
 		return err
 	}
-	klog.Warningf("Using temporary directory %s for kubelet config. To override it set the environment variable %s",
-		backupDir, kubeadmconstants.EnvVarUpgradeDryRunDir)
 
-	src := filepath.Join(kubeletDir, kubeadmconstants.KubeletConfigurationFileName)
-	dest := filepath.Join(backupDir, kubeadmconstants.KubeletConfigurationFileName)
+	// Annotate the node with the crisocket information, sourced either from the InitConfiguration struct or
+	// --cri-socket.
+	// TODO: In the future we want to use something more official like NodeStatus or similar for detecting this properly
+	if err := patchnodephase.AnnotateCRISocket(client, cfg.NodeRegistration.Name, cfg.NodeRegistration.CRISocket); err != nil {
+		errs = append(errs, errors.Wrap(err, "error uploading crisocket"))
+	}
 
-	if !dryRun {
-		_, _ = fmt.Fprintf(out, "[upgrade] Backing up kubelet config file to %s\n", dest)
-		err := kubeadmutil.CopyFile(src, dest)
-		if err != nil {
-			return errors.Wrap(err, "error backing up the kubelet config file")
-		}
+	// Create RBAC rules that makes the bootstrap tokens able to get nodes
+	if err := nodebootstraptoken.AllowBoostrapTokensToGetNodes(client); err != nil {
+		errs = append(errs, err)
+	}
+
+	// Create/update RBAC rules that makes the bootstrap tokens able to post CSRs
+	if err := nodebootstraptoken.AllowBootstrapTokensToPostCSRs(client); err != nil {
+		errs = append(errs, err)
+	}
+
+	// Create/update RBAC rules that makes the bootstrap tokens able to get their CSRs approved automatically
+	if err := nodebootstraptoken.AutoApproveNodeBootstrapTokens(client); err != nil {
+		errs = append(errs, err)
+	}
+
+	// Create/update RBAC rules that makes the nodes to rotate certificates and get their CSRs approved automatically
+	if err := nodebootstraptoken.AutoApproveNodeCertificateRotation(client); err != nil {
+		errs = append(errs, err)
+	}
+
+	// TODO: Is this needed to do here? I think that updating cluster info should probably be separate from a normal upgrade
+	// Create the cluster-info ConfigMap with the associated RBAC rules
+	// if err := clusterinfo.CreateBootstrapConfigMapIfNotExists(client, kubeadmconstants.GetAdminKubeConfigPath()); err != nil {
+	// 	return err
+	//}
+	// Create/update RBAC rules that makes the cluster-info ConfigMap reachable
+	if err := clusterinfo.CreateClusterInfoRBACRules(client); err != nil {
+		errs = append(errs, err)
+	}
+
+	// If the coredns ConfigMap is missing, show a warning and assume that the
+	// DNS addon was skipped during "kubeadm init", and that its redeployment on upgrade is not desired.
+	//
+	// TODO: remove this once "kubeadm upgrade apply" phases are supported:
+	//   https://github.com/kubernetes/kubeadm/issues/1318
+	var missingCoreDNSConfigMap bool
+	if _, err := client.CoreV1().ConfigMaps(metav1.NamespaceSystem).Get(
+		context.TODO(),
+		kubeadmconstants.CoreDNSConfigMap,
+		metav1.GetOptions{},
+	); err != nil && apierrors.IsNotFound(err) {
+		missingCoreDNSConfigMap = true
+	}
+	if missingCoreDNSConfigMap {
+		klog.Warningf("the ConfigMaps %q in the namespace %q were not found. "+
+			"Assuming that a DNS server was not deployed for this cluster. "+
+			"Note that once 'kubeadm upgrade apply' supports phases you "+
+			"will have to skip the DNS upgrade manually",
+			kubeadmconstants.CoreDNSConfigMap,
+			metav1.NamespaceSystem)
 	} else {
-		_, _ = fmt.Fprintf(out, "[dryrun] Would back up kubelet config file to %s\n", dest)
-	}
-
-	if features.Enabled(cfg.FeatureGates, features.NodeLocalCRISocket) {
-		// If instance-config.yaml exist on disk, we don't need to create it.
-		_, err := os.Stat(filepath.Join(kubeletDir, kubeadmconstants.KubeletInstanceConfigurationFileName))
-		// After the NodeLocalCRISocket feature gate is removed, os.IsNotExist(err) should also be removed.
-		// If there is no instance configuration, it indicates that the configuration on the node has been corrupted,
-		// and an error needs to be reported.
-		if os.IsNotExist(err) {
-			var containerRuntimeEndpoint string
-			var kubeletFlags []kubeadmapi.Arg
-			dynamicFlags, err := kubeletphase.ReadKubeletDynamicEnvFile(filepath.Join(kubeletDir, kubeadmconstants.KubeletEnvFileName))
-			if err == nil {
-				args := kubeadmutil.ArgumentsFromCommand(dynamicFlags)
-				for _, arg := range args {
-					if arg.Name == "container-runtime-endpoint" {
-						containerRuntimeEndpoint = arg.Value
-						continue
-					}
-					kubeletFlags = append(kubeletFlags, arg)
-				}
-				if len(containerRuntimeEndpoint) != 0 {
-					if err := kubeletphase.WriteKubeletArgsToFile(kubeletFlags, nil, kubeletDir); err != nil {
-						return err
-					}
-				}
-			} else if dryRun {
-				_, _ = fmt.Fprintf(out, "[dryrun] would read the flag --container-runtime-endpoint value from %q, which is missing. "+
-					"Using default socket %q instead", kubeadmconstants.KubeletEnvFileName, kubeadmconstants.DefaultCRISocket)
-				containerRuntimeEndpoint = kubeadmconstants.DefaultCRISocket
-			} else {
-				return errors.Wrap(err, "error reading kubeadm flags file")
-			}
-
-			kubeletConfig := &kubeletconfig.KubeletConfiguration{
-				ContainerRuntimeEndpoint: containerRuntimeEndpoint,
-			}
-
-			if err := kubeletphase.WriteInstanceConfigToDisk(kubeletConfig, kubeletDir); err != nil {
-				return errors.Wrap(err, "error writing kubelet instance configuration")
-			}
-
-			if dryRun { // Print what contents would be written
-				err = dryrunutil.PrintDryRunFile(kubeadmconstants.KubeletInstanceConfigurationFileName, kubeletDir, kubeadmconstants.KubeletRunDirectory, out)
-				if err != nil {
-					return errors.Wrap(err, "error printing kubelet instance configuration file on dryrun")
-				}
-			}
+		// Upgrade CoreDNS
+		if err := dns.EnsureDNSAddon(&cfg.ClusterConfiguration, client, out, false); err != nil {
+			errs = append(errs, err)
 		}
 	}
 
+	// If the kube-proxy ConfigMap is missing, show a warning and assume that kube-proxy
+	// was skipped during "kubeadm init", and that its redeployment on upgrade is not desired.
+	//
+	// TODO: remove this once "kubeadm upgrade apply" phases are supported:
+	//   https://github.com/kubernetes/kubeadm/issues/1318
+	if _, err := client.CoreV1().ConfigMaps(metav1.NamespaceSystem).Get(
+		context.TODO(),
+		kubeadmconstants.KubeProxyConfigMap,
+		metav1.GetOptions{},
+	); err != nil && apierrors.IsNotFound(err) {
+		klog.Warningf("the ConfigMap %q in the namespace %q was not found. "+
+			"Assuming that kube-proxy was not deployed for this cluster. "+
+			"Note that once 'kubeadm upgrade apply' supports phases you "+
+			"will have to skip the kube-proxy upgrade manually",
+			kubeadmconstants.KubeProxyConfigMap,
+			metav1.NamespaceSystem)
+	} else {
+		// Upgrade kube-proxy
+		if err := proxy.EnsureProxyAddon(&cfg.ClusterConfiguration, &cfg.LocalAPIEndpoint, client, out, false); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errorsutil.NewAggregate(errs)
+}
+
+func writeKubeletConfigFiles(client clientset.Interface, cfg *kubeadmapi.InitConfiguration, patchesDir string, dryRun bool, out io.Writer) error {
+	kubeletDir, err := GetKubeletDir(dryRun)
+	if err != nil {
+		// The error here should never occur in reality, would only be thrown if /tmp doesn't exist on the machine.
+		return err
+	}
+	errs := []error{}
 	// Write the configuration for the kubelet down to disk so the upgraded kubelet can start with fresh config
 	if err := kubeletphase.WriteConfigToDisk(&cfg.ClusterConfiguration, kubeletDir, patchesDir, out); err != nil {
-		return errors.Wrap(err, "error writing kubelet configuration to file")
+		errs = append(errs, errors.Wrap(err, "error writing kubelet configuration to file"))
 	}
 
 	if dryRun { // Print what contents would be written
-		err := dryrunutil.PrintDryRunFile(kubeadmconstants.KubeletConfigurationFileName, kubeletDir, kubeadmconstants.KubeletRunDirectory, out)
-		if err != nil {
-			return errors.Wrap(err, "error printing kubelet configuration file on dryrun")
+		dryrunutil.PrintDryRunFile(kubeadmconstants.KubeletConfigurationFileName, kubeletDir, kubeadmconstants.KubeletRunDirectory, os.Stdout)
+	}
+	return errorsutil.NewAggregate(errs)
+}
+
+// GetKubeletDir gets the kubelet directory based on whether the user is dry-running this command or not.
+func GetKubeletDir(dryRun bool) (string, error) {
+	if dryRun {
+		return kubeadmconstants.CreateTempDirForKubeadm("", "kubeadm-upgrade-dryrun")
+	}
+	return kubeadmconstants.KubeletRunDirectory, nil
+}
+
+// moveFiles moves files from one directory to another.
+func moveFiles(files map[string]string) error {
+	filesToRecover := make(map[string]string, len(files))
+	for from, to := range files {
+		if err := os.Rename(from, to); err != nil {
+			return rollbackFiles(filesToRecover, err)
 		}
+		filesToRecover[to] = from
 	}
 	return nil
 }
 
-// RemoveKubeletArgsFromFile removes unwanted kubelet flags from the existing KubeletEnvFile file,
-// but first creates a backup of the existing file.
-func RemoveKubeletArgsFromFile(kubeletDir string, kubeConfigDir string, unwantedFlags []string, dryRun bool, out io.Writer) error {
-	// If there are no unwanted flags, do nothing.
-	if len(unwantedFlags) == 0 {
-		return nil
+// rollbackFiles moves the files back to the original directory.
+func rollbackFiles(files map[string]string, originalErr error) error {
+	errs := []error{originalErr}
+	for from, to := range files {
+		if err := os.Rename(from, to); err != nil {
+			errs = append(errs, err)
+		}
 	}
+	return errors.Errorf("couldn't move these files: %v. Got errors: %v", files, errorsutil.NewAggregate(errs))
+}
 
-	// For dry run mode, we can not access the real kubelet env file in the dry-run directory, so we only print the unwanted flags instead.
+// CleanupKubeletDynamicEnvFileContainerRuntime reads the kubelet dynamic environment file
+// from disk, ensure that the container runtime flag is removed.
+// TODO: Temporary workaround. Remove in 1.27:
+// https://github.com/kubernetes/kubeadm/issues/2626
+func CleanupKubeletDynamicEnvFileContainerRuntime(dryRun bool) error {
+	filePath := filepath.Join(kubeadmconstants.KubeletRunDirectory, kubeadmconstants.KubeletEnvFileName)
 	if dryRun {
-		_, _ = fmt.Fprintf(out, "[dryrun] Would remove unwanted kubelet flags %v from %s\n", unwantedFlags, kubeadmconstants.KubeletEnvFileName)
+		fmt.Printf("[dryrun] Would ensure that %q does not include a --container-runtime flag\n", filePath)
 		return nil
 	}
-
-	// Create a copy of the KubeletEnvFile in the /etc/kubernetes/tmp or kubeConfigDir.
-	backupDir, err := kubeadmconstants.CreateTempDir(kubeConfigDir, "kubeadm-kubelet-env")
+	klog.V(2).Infof("Ensuring that %q does not include a --container-runtime flag", filePath)
+	bytes, err := os.ReadFile(filePath)
 	if err != nil {
-		return err
+		return errors.Wrapf(err, "failed to read kubelet configuration from file %q", filePath)
 	}
-	klog.Warningf("Using temporary directory %s for kubelet env file. To override it set the environment variable %s",
-		backupDir, kubeadmconstants.EnvVarUpgradeDryRunDir)
-
-	src := filepath.Join(kubeletDir, kubeadmconstants.KubeletEnvFileName)
-	dest := filepath.Join(backupDir, kubeadmconstants.KubeletEnvFileName)
-
-	_, _ = fmt.Fprintf(out, "[upgrade] Backing up kubelet env file to %s\n", dest)
-	err = kubeadmutil.CopyFile(src, dest)
-	if err != nil {
-		return errors.Wrap(err, "error backing up the kubelet env file")
+	updated := cleanupKubeletDynamicEnvFileContainerRuntime(string(bytes))
+	if err := os.WriteFile(filePath, []byte(updated), 0644); err != nil {
+		return errors.Wrapf(err, "failed to write kubelet configuration to the file %q", filePath)
 	}
+	return nil
+}
 
-	var kubeletFlags []kubeadmapi.Arg
-	command, err := kubeletphase.ReadKubeletDynamicEnvFile(src)
-	if err != nil {
-		return errors.Wrap(err, "error reading kubelet env file")
-	}
-	args := kubeadmutil.ArgumentsFromCommand(command)
-	for _, arg := range args {
-		if slices.Contains(unwantedFlags, arg.Name) {
+func cleanupKubeletDynamicEnvFileContainerRuntime(str string) string {
+	const (
+		// `remote` is the only possible value
+		containerRuntimeFlag = "container-runtime"
+		endpointFlag         = "container-runtime-endpoint"
+	)
+	// Trim the prefix
+	str = strings.TrimLeft(str, fmt.Sprintf("%s=\"", kubeadmconstants.KubeletEnvFileVariableName))
+
+	// Flags are managed by kubeadm as pairs of key=value separated by space.
+	// Split them, find the one containing the flag of interest and update
+	// its value to have the scheme prefix.
+	split := strings.Split(str, " ")
+	for i, s := range split {
+		if !(strings.Contains(s, containerRuntimeFlag) && !strings.Contains(s, endpointFlag)) {
 			continue
 		}
-		kubeletFlags = append(kubeletFlags, arg)
-	}
-	// Rewrite env file if needed
-	if len(args) != len(kubeletFlags) {
-		if err := kubeletphase.WriteKubeletArgsToFile(kubeletFlags, nil, kubeletDir); err != nil {
-			return errors.Wrap(err, "error writing kubelet env file")
+		keyValue := strings.Split(s, "=")
+		if len(keyValue) < 2 {
+			// Post init/join, the user may have edited the file and has flags that are not
+			// followed by "=". If that is the case the next argument must be the value
+			// of the endpoint flag and if its not a flag itself.
+			if i+1 < len(split) {
+				nextArg := split[i+1]
+				if strings.HasPrefix(nextArg, "-") {
+					// remove the flag only
+					split = append(split[:i], split[i+1:]...)
+				} else {
+					// remove the flag and value
+					split = append(split[:i], split[i+2:]...)
+				}
+			}
+			continue
 		}
+
+		// remove the flag and value in one
+		split = append(split[:i], split[i+1:]...)
 	}
-	return nil
-}
-
-// UpdateKubeletKubeconfigServer changes the Server URL in the kubelet's kubeconfig if necessary.
-func UpdateKubeletKubeconfigServer(cfg *kubeadmapi.InitConfiguration, dryRun bool) error {
-	kubeletKubeConfigFilePath := filepath.Join(kubeadmconstants.KubernetesDir, kubeadmconstants.KubeletKubeConfigFileName)
-
-	if _, err := os.Stat(kubeletKubeConfigFilePath); err != nil {
-		if os.IsNotExist(err) {
-			klog.V(2).Infof("Could not mutate the Server URL in %s: %v", kubeletKubeConfigFilePath, err)
-			return nil
-		}
-		return err
-	}
-
-	config, err := clientcmd.LoadFromFile(kubeletKubeConfigFilePath)
-	if err != nil {
-		return err
-	}
-
-	configContext, ok := config.Contexts[config.CurrentContext]
-	if !ok {
-		return errors.Errorf("cannot find cluster for active context in kubeconfig %q", kubeletKubeConfigFilePath)
-	}
-
-	localAPIEndpoint, err := kubeadmutil.GetLocalAPIEndpoint(&cfg.LocalAPIEndpoint)
-	if err != nil {
-		return err
-	}
-
-	controlPlaneAPIEndpoint, err := kubeadmutil.GetControlPlaneEndpoint(cfg.ControlPlaneEndpoint, &cfg.LocalAPIEndpoint)
-	if err != nil {
-		return err
-	}
-
-	var targetServer string
-	// Skip changing kubeconfig file if Server does not match the ControlPlaneEndpoint.
-	if config.Clusters[configContext.Cluster].Server != controlPlaneAPIEndpoint || controlPlaneAPIEndpoint == localAPIEndpoint {
-		klog.V(2).Infof("Skipping update of the Server URL in %s, because it's already not equal to %q or already matches the localAPIEndpoint", kubeletKubeConfigFilePath, controlPlaneAPIEndpoint)
-		return nil
-	}
-	targetServer = localAPIEndpoint
-
-	if dryRun {
-		fmt.Printf("[dryrun] Would change the Server URL from %q to %q in %s and try to restart kubelet\n", config.Clusters[configContext.Cluster].Server, targetServer, kubeletKubeConfigFilePath)
-		return nil
-	}
-
-	klog.V(1).Infof("Changing the Server URL from %q to %q in %s", config.Clusters[configContext.Cluster].Server, targetServer, kubeletKubeConfigFilePath)
-	config.Clusters[configContext.Cluster].Server = targetServer
-
-	if err := clientcmd.WriteToFile(*config, kubeletKubeConfigFilePath); err != nil {
-		return err
-	}
-
-	kubeletphase.TryRestartKubelet()
-
-	return nil
+	str = strings.Join(split, " ")
+	return fmt.Sprintf("%s=\"%s", kubeadmconstants.KubeletEnvFileVariableName, str)
 }

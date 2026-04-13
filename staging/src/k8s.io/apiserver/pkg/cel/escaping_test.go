@@ -19,10 +19,9 @@ package cel
 import (
 	"fmt"
 	"regexp"
-	"strings"
 	"testing"
 
-	"sigs.k8s.io/randfill"
+	fuzz "github.com/google/gofuzz"
 )
 
 // TestEscaping tests that property names are escaped as expected.
@@ -143,10 +142,10 @@ func TestUnescapeMalformed(t *testing.T) {
 }
 
 func TestEscapingFuzz(t *testing.T) {
-	fuzzer := randfill.New()
+	fuzzer := fuzz.New()
 	for i := 0; i < 1000; i++ {
 		var unescaped string
-		fuzzer.Fill(&unescaped)
+		fuzzer.Fuzz(&unescaped)
 		t.Run(fmt.Sprintf("%d - '%s'", i, unescaped), func(t *testing.T) {
 			if len(unescaped) == 0 {
 				return
@@ -203,13 +202,5 @@ func TestCanSkipRegex(t *testing.T) {
 				}
 			}
 		})
-	}
-}
-
-func TestCELReservedSymbolsNoDoubleUnderscore(t *testing.T) {
-	for symbol := range celReservedSymbols {
-		if strings.Contains(symbol, "__") {
-			t.Errorf("CEL reserved symbol '%s' contains '__', which is not allowed as it would interfere with escaping", symbol)
-		}
 	}
 }

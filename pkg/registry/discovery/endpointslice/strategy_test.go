@@ -18,44 +18,49 @@ package endpointslice
 
 import (
 	"context"
-	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/kubernetes/pkg/apis/discovery"
 	"k8s.io/kubernetes/pkg/features"
-	ptr "k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func Test_dropDisabledFieldsOnCreate(t *testing.T) {
 	testcases := []struct {
-		name              string
-		preferSameEnabled bool
-		eps               *discovery.EndpointSlice
-		expectedEPS       *discovery.EndpointSlice
+		name                   string
+		terminatingGateEnabled bool
+		hintsGateEnabled       bool
+		eps                    *discovery.EndpointSlice
+		expectedEPS            *discovery.EndpointSlice
 	}{
 		{
-			name:              "PreferSameTrafficDistribution gate enabled, ForNodes should be allowed",
-			preferSameEnabled: true,
+			name:                   "terminating gate enabled, field should be allowed",
+			terminatingGateEnabled: true,
 			eps: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
 						},
 					},
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
 						},
 					},
 				},
@@ -63,35 +68,47 @@ func Test_dropDisabledFieldsOnCreate(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
 						},
 					},
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
 						},
 					},
 				},
 			},
 		},
 		{
-			name:              "PreferSameTrafficDistribution gate disabled, ForNodes should not be allowed",
-			preferSameEnabled: false,
+			name:                   "terminating gate disabled, field should be set to nil",
+			terminatingGateEnabled: false,
 			eps: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
 						},
 					},
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
 						},
 					},
 				},
@@ -99,14 +116,45 @@ func Test_dropDisabledFieldsOnCreate(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
 						},
 					},
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
 						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "node name gate enabled, field should be allowed",
+			eps: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2"),
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2"),
 					},
 				},
 			},
@@ -115,10 +163,8 @@ func Test_dropDisabledFieldsOnCreate(t *testing.T) {
 
 	for _, testcase := range testcases {
 		t.Run(testcase.name, func(t *testing.T) {
-			if !testcase.preferSameEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PreferSameTrafficDistribution, false)
-			}
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EndpointSliceTerminatingCondition, testcase.terminatingGateEnabled)()
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.TopologyAwareHints, testcase.hintsGateEnabled)()
 
 			dropDisabledFieldsOnCreate(testcase.eps)
 			if !apiequality.Semantic.DeepEqual(testcase.eps, testcase.expectedEPS) {
@@ -132,14 +178,359 @@ func Test_dropDisabledFieldsOnCreate(t *testing.T) {
 
 func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 	testcases := []struct {
-		name              string
-		preferSameEnabled bool
-		oldEPS            *discovery.EndpointSlice
-		newEPS            *discovery.EndpointSlice
-		expectedEPS       *discovery.EndpointSlice
+		name                   string
+		terminatingGateEnabled bool
+		hintsGateEnabled       bool
+		oldEPS                 *discovery.EndpointSlice
+		newEPS                 *discovery.EndpointSlice
+		expectedEPS            *discovery.EndpointSlice
 	}{
 		{
-			name: "PreferSameTrafficDistribution disabled, can still set zone hints",
+			name:                   "terminating gate enabled, field should be allowed",
+			terminatingGateEnabled: true,
+			oldEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			newEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+		},
+		{
+			name:                   "terminating gate disabled, and not set on existing EPS",
+			terminatingGateEnabled: false,
+			oldEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			newEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+		},
+		{
+			name:                   "terminating gate disabled, and set on existing EPS",
+			terminatingGateEnabled: false,
+			oldEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			newEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     nil,
+							Terminating: nil,
+						},
+					},
+				},
+			},
+		},
+		{
+			name:                   "terminating gate disabled, and set on existing EPS with new values",
+			terminatingGateEnabled: false,
+			oldEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(false),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Terminating: nil,
+						},
+					},
+				},
+			},
+			newEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(false),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(true),
+							Terminating: utilpointer.BoolPtr(true),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Serving:     utilpointer.BoolPtr(false),
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+					{
+						Conditions: discovery.EndpointConditions{
+							Terminating: utilpointer.BoolPtr(false),
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "node name gate enabled, set on new EPS",
+			oldEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: nil,
+					},
+					{
+						NodeName: nil,
+					},
+				},
+			},
+			newEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2"),
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2"),
+					},
+				},
+			},
+		},
+		{
+			name: "node name gate disabled, set on old and updated EPS",
+			oldEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1-old"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2-old"),
+					},
+				},
+			},
+			newEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2"),
+					},
+				},
+			},
+			expectedEPS: &discovery.EndpointSlice{
+				Endpoints: []discovery.Endpoint{
+					{
+						NodeName: utilpointer.StringPtr("node-1"),
+					},
+					{
+						NodeName: utilpointer.StringPtr("node-2"),
+					},
+				},
+			},
+		},
+		{
+			name:             "hints gate enabled, set on new EPS",
+			hintsGateEnabled: true,
 			oldEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
@@ -180,8 +571,8 @@ func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 			},
 		},
 		{
-			name:              "PreferSameTrafficDistribution gate enabled, set on new EPS",
-			preferSameEnabled: true,
+			name:             "hints gate disabled, set on new EPS",
+			hintsGateEnabled: false,
 			oldEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
@@ -197,13 +588,11 @@ func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 					{
 						Hints: &discovery.EndpointHints{
 							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
 						},
 					},
 					{
 						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
+							ForZones: []discovery.ForZone{{Name: "zone-b"}},
 						},
 					},
 				},
@@ -211,30 +600,28 @@ func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
-						},
+						Hints: nil,
 					},
 					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
-						},
+						Hints: nil,
 					},
 				},
 			},
 		},
 		{
-			name:              "PreferSameTrafficDistribution gate disabled, set on new EPS",
-			preferSameEnabled: false,
+			name:             "hints gate disabled, set on new and old EPS",
+			hintsGateEnabled: false,
 			oldEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hints: nil,
+						Hints: &discovery.EndpointHints{
+							ForZones: []discovery.ForZone{{Name: "zone-a-old"}},
+						},
 					},
 					{
-						Hints: nil,
+						Hints: &discovery.EndpointHints{
+							ForZones: []discovery.ForZone{{Name: "zone-b-old"}},
+						},
 					},
 				},
 			},
@@ -243,13 +630,11 @@ func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 					{
 						Hints: &discovery.EndpointHints{
 							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
 						},
 					},
 					{
 						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
+							ForZones: []discovery.ForZone{{Name: "zone-b"}},
 						},
 					},
 				},
@@ -263,59 +648,7 @@ func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 					},
 					{
 						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-						},
-					},
-				},
-			},
-		},
-		{
-			name:              "PreferSameTrafficDiscovery gate disabled, set on new and old EPS",
-			preferSameEnabled: false,
-			oldEPS: &discovery.EndpointSlice{
-				Endpoints: []discovery.Endpoint{
-					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a-old"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1-old"}},
-						},
-					},
-					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a-old"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2-old"}},
-						},
-					},
-				},
-			},
-			newEPS: &discovery.EndpointSlice{
-				Endpoints: []discovery.Endpoint{
-					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
-						},
-					},
-					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
-						},
-					},
-				},
-			},
-			expectedEPS: &discovery.EndpointSlice{
-				Endpoints: []discovery.Endpoint{
-					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-1"}},
-						},
-					},
-					{
-						Hints: &discovery.EndpointHints{
-							ForZones: []discovery.ForZone{{Name: "zone-a"}},
-							ForNodes: []discovery.ForNode{{Name: "node-2"}},
+							ForZones: []discovery.ForZone{{Name: "zone-b"}},
 						},
 					},
 				},
@@ -325,10 +658,8 @@ func Test_dropDisabledFieldsOnUpdate(t *testing.T) {
 
 	for _, testcase := range testcases {
 		t.Run(testcase.name, func(t *testing.T) {
-			if !testcase.preferSameEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.34"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PreferSameTrafficDistribution, testcase.preferSameEnabled)
-			}
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.EndpointSliceTerminatingCondition, testcase.terminatingGateEnabled)()
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.TopologyAwareHints, testcase.hintsGateEnabled)()
 
 			dropDisabledFieldsOnUpdate(testcase.oldEPS, testcase.newEPS)
 			if !apiequality.Semantic.DeepEqual(testcase.newEPS, testcase.expectedEPS) {
@@ -444,14 +775,14 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			v1Request: true,
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
-					{Hostname: ptr.To("hostname-1")},
-					{Hostname: ptr.To("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
 				},
 			},
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
-					{Hostname: ptr.To("hostname-1")},
-					{Hostname: ptr.To("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
 				},
 			},
 		},
@@ -459,14 +790,14 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			name: "v1beta1 request, without deprecated topology",
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
-					{Hostname: ptr.To("hostname-1")},
-					{Hostname: ptr.To("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
 				},
 			},
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
-					{Hostname: ptr.To("hostname-1")},
-					{Hostname: ptr.To("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
 				},
 			},
 		},
@@ -504,11 +835,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 				},
@@ -519,11 +850,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 				},
 				Endpoints: []discovery.Endpoint{
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 				},
@@ -534,11 +865,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 				},
 				Endpoints: []discovery.Endpoint{
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 				},
@@ -549,11 +880,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 				},
@@ -564,11 +895,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 				},
 				Endpoints: []discovery.Endpoint{
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 				},
@@ -579,11 +910,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 				},
 				Endpoints: []discovery.Endpoint{
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 					{
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 						DeprecatedTopology: map[string]string{"key": "value"},
 					},
 				},
@@ -601,19 +932,19 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
 			},
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
-					{Hostname: ptr.To("hostname-1")},
-					{Hostname: ptr.To("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
+					{Hostname: utilpointer.StringPtr("hostname-1")},
 				},
 			},
 		},
@@ -628,11 +959,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -640,11 +971,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -656,11 +987,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1", "other": "value"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1", "foo": "bar"},
 					},
 				},
@@ -668,11 +999,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1a"),
+						Hostname:           utilpointer.StringPtr("hostname-1a"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1", "other": "value"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1b"),
+						Hostname:           utilpointer.StringPtr("hostname-1b"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1", "foo": "bar"},
 					},
 				},
@@ -680,12 +1011,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 					{
-						Hostname: ptr.To("hostname-1b"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1b"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 				},
 			},
@@ -696,11 +1027,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -708,11 +1039,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1a"),
+						Hostname:           utilpointer.StringPtr("hostname-1a"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1b"),
+						Hostname:           utilpointer.StringPtr("hostname-1b"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -720,12 +1051,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 					{
-						Hostname: ptr.To("hostname-1b"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1b"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 				},
 			},
@@ -736,11 +1067,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-2"},
 					},
 				},
@@ -748,11 +1079,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1a"),
+						Hostname:           utilpointer.StringPtr("hostname-1a"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-2"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1b"),
+						Hostname:           utilpointer.StringPtr("hostname-1b"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -760,12 +1091,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
-						NodeName: ptr.To("node-2"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
+						NodeName: utilpointer.StringPtr("node-2"),
 					},
 					{
-						Hostname: ptr.To("hostname-1b"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1b"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 				},
 			},
@@ -776,11 +1107,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-2"},
 					},
 				},
@@ -788,12 +1119,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
 						// Invalid node name because it did not exist in previous version of EndpointSlice
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-3"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1b"),
+						Hostname:           utilpointer.StringPtr("hostname-1b"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -801,11 +1132,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
 					},
 					{
-						Hostname: ptr.To("hostname-1b"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1b"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 				},
 			},
@@ -816,11 +1147,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -828,12 +1159,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1a"),
+						Hostname:           utilpointer.StringPtr("hostname-1a"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1b"),
-						NodeName:           ptr.To("node-2"),
+						Hostname:           utilpointer.StringPtr("hostname-1b"),
+						NodeName:           utilpointer.StringPtr("node-2"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -841,12 +1172,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 					{
-						Hostname: ptr.To("hostname-1b"),
-						NodeName: ptr.To("node-2"),
+						Hostname: utilpointer.StringPtr("hostname-1b"),
+						NodeName: utilpointer.StringPtr("node-2"),
 					},
 				},
 			},
@@ -857,11 +1188,11 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -869,13 +1200,13 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1a"),
+						Hostname:           utilpointer.StringPtr("hostname-1a"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
-						NodeName:           ptr.To("node-1"),
+						NodeName:           utilpointer.StringPtr("node-1"),
 					},
 					{
-						Hostname:           ptr.To("hostname-1b"),
-						NodeName:           ptr.To("node-2"),
+						Hostname:           utilpointer.StringPtr("hostname-1b"),
+						NodeName:           utilpointer.StringPtr("node-2"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "node-1"},
 					},
 				},
@@ -883,12 +1214,12 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1a"),
-						NodeName: ptr.To("node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1a"),
+						NodeName: utilpointer.StringPtr("node-1"),
 					},
 					{
-						Hostname: ptr.To("hostname-1b"),
-						NodeName: ptr.To("node-2"),
+						Hostname: utilpointer.StringPtr("hostname-1b"),
+						NodeName: utilpointer.StringPtr("node-2"),
 					},
 				},
 			},
@@ -899,19 +1230,19 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			originalEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "valid-node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-2"),
+						Hostname:           utilpointer.StringPtr("hostname-2"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "invalid node-2"},
 					},
 					{
-						Hostname:           ptr.To("hostname-3"),
+						Hostname:           utilpointer.StringPtr("hostname-3"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "valid-node-3"},
 					},
 					{
-						Hostname:           ptr.To("hostname-4"),
+						Hostname:           utilpointer.StringPtr("hostname-4"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "invalid node-4"},
 					},
 				},
@@ -919,39 +1250,39 @@ func Test_dropTopologyOnV1(t *testing.T) {
 			newEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname:           ptr.To("hostname-1"),
+						Hostname:           utilpointer.StringPtr("hostname-1"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "valid-node-1"},
 					},
 					{
-						Hostname:           ptr.To("hostname-2"),
+						Hostname:           utilpointer.StringPtr("hostname-2"),
 						DeprecatedTopology: map[string]string{corev1.LabelHostname: "invalid node-2"},
 					},
 					{
-						Hostname: ptr.To("hostname-3"),
-						NodeName: ptr.To("node-3"),
+						Hostname: utilpointer.StringPtr("hostname-3"),
+						NodeName: utilpointer.StringPtr("node-3"),
 					},
 					{
-						Hostname: ptr.To("hostname-4"),
-						NodeName: ptr.To("node-4"),
+						Hostname: utilpointer.StringPtr("hostname-4"),
+						NodeName: utilpointer.StringPtr("node-4"),
 					},
 				},
 			},
 			expectedEPS: &discovery.EndpointSlice{
 				Endpoints: []discovery.Endpoint{
 					{
-						Hostname: ptr.To("hostname-1"),
-						NodeName: ptr.To("valid-node-1"),
+						Hostname: utilpointer.StringPtr("hostname-1"),
+						NodeName: utilpointer.StringPtr("valid-node-1"),
 					},
 					{
-						Hostname: ptr.To("hostname-2"),
+						Hostname: utilpointer.StringPtr("hostname-2"),
 					},
 					{
-						Hostname: ptr.To("hostname-3"),
-						NodeName: ptr.To("node-3"),
+						Hostname: utilpointer.StringPtr("hostname-3"),
+						NodeName: utilpointer.StringPtr("node-3"),
 					},
 					{
-						Hostname: ptr.To("hostname-4"),
-						NodeName: ptr.To("node-4"),
+						Hostname: utilpointer.StringPtr("hostname-4"),
+						NodeName: utilpointer.StringPtr("node-4"),
 					},
 				},
 			},
@@ -1020,125 +1351,6 @@ func Test_getDeprecatedTopologyNodeNames(t *testing.T) {
 			actualNames := getDeprecatedTopologyNodeNames(tc.endpointSlice)
 			if !tc.expectedNodeNames.Equal(actualNames) {
 				t.Errorf("Expected %+v node names, got %+v", tc.expectedNodeNames, actualNames)
-			}
-		})
-	}
-}
-
-func TestWarningsOnEndpointSliceAddressType(t *testing.T) {
-	tests := []struct {
-		name        string
-		addressType discovery.AddressType
-		wantWarning bool
-	}{
-		{
-			name:        "AddressType = FQDN",
-			addressType: discovery.AddressTypeFQDN,
-			wantWarning: true,
-		},
-		{
-			name:        "AddressType = IPV4",
-			addressType: discovery.AddressTypeIPv4,
-			wantWarning: false,
-		},
-		{
-			name:        "AddressType = IPV6",
-			addressType: discovery.AddressTypeIPv6,
-			wantWarning: false,
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := genericapirequest.WithRequestInfo(genericapirequest.NewContext(), &genericapirequest.RequestInfo{APIGroup: "discovery.k8s.io", APIVersion: "v1", Resource: "endpointslices"})
-			edp := discovery.EndpointSlice{AddressType: tc.addressType}
-			got := Strategy.WarningsOnCreate(ctx, &edp)
-			if tc.wantWarning && len(got) == 0 {
-				t.Fatal("Failed warning was not returned")
-			} else if !tc.wantWarning && len(got) != 0 {
-				t.Fatalf("Failed warning  was returned (%v)", got)
-			}
-		})
-	}
-}
-
-func Test_warnOnBadIPs(t *testing.T) {
-	tests := []struct {
-		name     string
-		slice    *discovery.EndpointSlice
-		warnings []string
-	}{
-		{
-			name:     "empty EndpointSlice",
-			slice:    &discovery.EndpointSlice{},
-			warnings: nil,
-		},
-		{
-			name: "valid EndpointSlice",
-			slice: &discovery.EndpointSlice{
-				Endpoints: []discovery.Endpoint{
-					{
-						Addresses: []string{
-							"1.2.3.4",
-							"fd00::1234",
-						},
-					},
-				},
-			},
-			warnings: nil,
-		},
-		{
-			name: "bad EndpointSlice",
-			slice: &discovery.EndpointSlice{
-				Endpoints: []discovery.Endpoint{
-					{
-						Addresses: []string{
-							"fd00::1234",
-							"01.02.03.04",
-						},
-					},
-					{
-						Addresses: []string{
-							"::ffff:1.2.3.4",
-						},
-					},
-				},
-			},
-			warnings: []string{
-				"endpoints[0].addresses[1]",
-				"endpoints[1].addresses[0]",
-			},
-		},
-		{
-			name: "bad EndpointSlice ignored because of label",
-			slice: &discovery.EndpointSlice{
-				ObjectMeta: metav1.ObjectMeta{
-					Labels: map[string]string{
-						"endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
-					},
-				},
-				Endpoints: []discovery.Endpoint{
-					{
-						Addresses: []string{
-							"fd00::1234",
-							"01.02.03.04",
-						},
-					},
-				},
-			},
-			warnings: nil,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			warnings := warnOnBadIPs(test.slice)
-			if len(warnings) != len(test.warnings) {
-				t.Fatalf("Expected warnings %v, got %v", test.warnings, warnings)
-			}
-			for i := range warnings {
-				if !strings.HasPrefix(warnings[i], test.warnings[i]) {
-					t.Fatalf("Expected warnings %v, got %v", test.warnings, warnings)
-				}
 			}
 		})
 	}

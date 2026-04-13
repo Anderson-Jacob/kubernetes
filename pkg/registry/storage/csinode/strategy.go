@@ -47,7 +47,13 @@ func (csiNodeStrategy) PrepareForCreate(ctx context.Context, obj runtime.Object)
 
 func (csiNodeStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
 	csiNode := obj.(*storage.CSINode)
-	return validation.ValidateCSINode(csiNode)
+	validateOptions := validation.CSINodeValidationOptions{
+		AllowLongNodeID: true,
+	}
+
+	errs := validation.ValidateCSINode(csiNode, validateOptions)
+
+	return errs
 }
 
 // WarningsOnCreate returns warnings for the creation of the given object.
@@ -68,7 +74,12 @@ func (csiNodeStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Ob
 func (csiNodeStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
 	newCSINodeObj := obj.(*storage.CSINode)
 	oldCSINodeObj := old.(*storage.CSINode)
-	return validation.ValidateCSINodeUpdate(newCSINodeObj, oldCSINodeObj)
+	validateOptions := validation.CSINodeValidationOptions{
+		AllowLongNodeID: true,
+	}
+
+	errorList := validation.ValidateCSINode(newCSINodeObj, validateOptions)
+	return append(errorList, validation.ValidateCSINodeUpdate(newCSINodeObj, oldCSINodeObj, validateOptions)...)
 }
 
 // WarningsOnUpdate returns warnings for the given update.

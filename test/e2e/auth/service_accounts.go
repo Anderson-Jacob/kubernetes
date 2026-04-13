@@ -32,14 +32,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
-	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	watch "k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/kubernetes/plugin/pkg/admission/serviceaccount"
-	apimachineryutils "k8s.io/kubernetes/test/e2e/common/apimachinery"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -47,25 +45,24 @@ import (
 	e2eskipper "k8s.io/kubernetes/test/e2e/framework/skipper"
 	imageutils "k8s.io/kubernetes/test/utils/image"
 	admissionapi "k8s.io/pod-security-admission/api"
-	"k8s.io/utils/ptr"
+	utilptr "k8s.io/utils/pointer"
 
 	"github.com/onsi/ginkgo/v2"
-	"github.com/onsi/gomega"
 )
 
 const rootCAConfigMapName = "kube-root-ca.crt"
 
 var _ = SIGDescribe("ServiceAccounts", func() {
 	f := framework.NewDefaultFramework("svcaccounts")
-	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelBaseline
 
-	ginkgo.It("no secret-based service account token should be auto-generated", func(ctx context.Context) {
+	ginkgo.It("no secret-based service account token should be auto-generated", func() {
 		{
 			ginkgo.By("ensuring no secret-based service account token exists")
 			time.Sleep(10 * time.Second)
-			sa, err := f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Get(ctx, "default", metav1.GetOptions{})
+			sa, err := f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Get(context.TODO(), "default", metav1.GetOptions{})
 			framework.ExpectNoError(err)
-			gomega.Expect(sa.Secrets).To(gomega.BeEmpty())
+			framework.ExpectEmpty(sa.Secrets)
 		}
 	})
 
@@ -78,12 +75,12 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 	                Token Mount path. All these three files MUST exist and the Service
 	                Account mount path MUST be auto mounted to the Container.
 	*/
-	framework.ConformanceIt("should mount an API token into pods", func(ctx context.Context) {
-		sa, err := f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Create(ctx, &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "mount-test"}}, metav1.CreateOptions{})
+	framework.ConformanceIt("should mount an API token into pods ", func() {
+		sa, err := f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Create(context.TODO(), &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "mount-test"}}, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 
 		zero := int64(0)
-		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, &v1.Pod{
+		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(context.TODO(), &v1.Pod{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: "pod-service-account-" + string(uuid.NewUUID()),
 			},
@@ -99,13 +96,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			},
 		}, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
-		framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(ctx, f.ClientSet, pod))
-
-		// Read the running pod to get the current node name
-		pod, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).Get(ctx, pod.Name, metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		node, err := f.ClientSet.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
-		framework.ExpectNoError(err)
+		framework.ExpectNoError(e2epod.WaitForPodRunningInNamespace(f.ClientSet, pod))
 
 		tk := e2ekubectl.NewTestKubeconfig(framework.TestContext.CertDir, framework.TestContext.Host, framework.TestContext.KubeConfig, framework.TestContext.KubeContext, framework.TestContext.KubectlPath, f.Namespace.Name)
 		mountedToken, err := tk.ReadFileViaContainer(pod.Name, pod.Spec.Containers[0].Name, path.Join(serviceaccount.DefaultAPITokenMountPath, v1.ServiceAccountTokenKey))
@@ -116,20 +107,20 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		framework.ExpectNoError(err)
 
 		// CA and namespace should be identical
-		rootCA, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
+		rootCA, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(context.TODO(), rootCAConfigMapName, metav1.GetOptions{})
 		framework.ExpectNoError(err)
 		framework.Logf("Got root ca configmap in namespace %q", f.Namespace.Name)
-		gomega.Expect(mountedCA).To(gomega.Equal(rootCA.Data["ca.crt"]))
-		gomega.Expect(mountedNamespace).To(gomega.Equal(f.Namespace.Name))
+		framework.ExpectEqual(mountedCA, rootCA.Data["ca.crt"])
+		framework.ExpectEqual(mountedNamespace, f.Namespace.Name)
 		// Token should be a valid credential that identifies the pod's service account
 		tokenReview := &authenticationv1.TokenReview{Spec: authenticationv1.TokenReviewSpec{Token: mountedToken}}
-		tokenReview, err = f.ClientSet.AuthenticationV1().TokenReviews().Create(ctx, tokenReview, metav1.CreateOptions{})
+		tokenReview, err = f.ClientSet.AuthenticationV1().TokenReviews().Create(context.TODO(), tokenReview, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 		if !tokenReview.Status.Authenticated {
 			framework.Fail("tokenReview is not authenticated")
 		}
-		gomega.Expect(tokenReview.Status.Error).To(gomega.BeEmpty())
-		gomega.Expect(tokenReview.Status.User.Username).To(gomega.Equal("system:serviceaccount:" + f.Namespace.Name + ":" + sa.Name))
+		framework.ExpectEqual(tokenReview.Status.Error, "")
+		framework.ExpectEqual(tokenReview.Status.User.Username, "system:serviceaccount:"+f.Namespace.Name+":"+sa.Name)
 		groups := sets.NewString(tokenReview.Status.User.Groups...)
 		if !groups.Has("system:authenticated") {
 			framework.Failf("expected system:authenticated group, had %v", groups.List())
@@ -139,29 +130,6 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		}
 		if !groups.Has("system:serviceaccounts:" + f.Namespace.Name) {
 			framework.Failf("expected system:serviceaccounts:%s group, had %v", f.Namespace.Name, groups.List())
-		}
-
-		credentialID, ok := tokenReview.Status.User.Extra["authentication.kubernetes.io/credential-id"]
-		if !ok || len(credentialID) != 1 || !strings.HasPrefix(credentialID[0], "JTI=") {
-			framework.Failf("expected single authentication.kubernetes.io/credential-id extra info item starting with 'JTI=', got %v", credentialID)
-		}
-
-		podName, ok := tokenReview.Status.User.Extra["authentication.kubernetes.io/pod-name"]
-		if !ok || len(podName) != 1 || podName[0] != pod.Name {
-			framework.Failf("expected single authentication.kubernetes.io/pod-name extra info item matching %v, got %v", pod.Name, podName)
-		}
-		podUID, ok := tokenReview.Status.User.Extra["authentication.kubernetes.io/pod-uid"]
-		if !ok || len(podUID) != 1 || podUID[0] != string(pod.UID) {
-			framework.Failf("expected single authentication.kubernetes.io/pod-uid extra info item matching %v, got %v", pod.UID, podUID)
-		}
-
-		nodeName, ok := tokenReview.Status.User.Extra["authentication.kubernetes.io/node-name"]
-		if !ok || len(nodeName) != 1 || nodeName[0] != node.Name {
-			framework.Failf("expected single authentication.kubernetes.io/node-name extra info item matching %v, got %v", node.Name, nodeName)
-		}
-		nodeUID, ok := tokenReview.Status.User.Extra["authentication.kubernetes.io/node-uid"]
-		if !ok || len(nodeUID) != 1 || nodeUID[0] != string(node.UID) {
-			framework.Failf("expected single authentication.kubernetes.io/node-uid extra info item matching %v, got %v", node.UID, nodeUID)
 		}
 	})
 
@@ -190,16 +158,16 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 	   include test cases 1a,1b,2a,2b and 2c.
 	   In the test cases 1c,3a,3b and 3c the ServiceTokenVolume MUST not be auto mounted.
 	*/
-	framework.ConformanceIt("should allow opting out of API token automount", func(ctx context.Context) {
+	framework.ConformanceIt("should allow opting out of API token automount ", func() {
 
 		var err error
 		trueValue := true
 		falseValue := false
 		mountSA := &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "mount"}, AutomountServiceAccountToken: &trueValue}
 		nomountSA := &v1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "nomount"}, AutomountServiceAccountToken: &falseValue}
-		mountSA, err = f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Create(ctx, mountSA, metav1.CreateOptions{})
+		mountSA, err = f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Create(context.TODO(), mountSA, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
-		nomountSA, err = f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Create(ctx, nomountSA, metav1.CreateOptions{})
+		nomountSA, err = f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name).Create(context.TODO(), nomountSA, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 
 		testcases := []struct {
@@ -278,7 +246,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 					AutomountServiceAccountToken: tc.AutomountPodSpec,
 				},
 			}
-			createdPod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, pod, metav1.CreateOptions{})
+			createdPod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
 			framework.ExpectNoError(err)
 			framework.Logf("created pod %s", tc.PodName)
 
@@ -304,7 +272,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 	  Testname: TokenRequestProjection should mount a projected volume with token using TokenRequest API.
 	  Description: Ensure that projected service account token is mounted.
 	*/
-	framework.ConformanceIt("should mount projected service account token", func(ctx context.Context) {
+	framework.ConformanceIt("should mount projected service account token", func() {
 
 		var (
 			podName         = "test-pod-" + string(uuid.NewUUID())
@@ -322,7 +290,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 							{
 								ServiceAccountToken: &v1.ServiceAccountTokenProjection{
 									Path:              "token",
-									ExpirationSeconds: ptr.To[int64](60 * 60),
+									ExpirationSeconds: utilptr.Int64Ptr(60 * 60),
 								},
 							},
 						},
@@ -349,7 +317,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			fmt.Sprintf("content of file \"%v\": %s", tokenVolumePath, `[A-Za-z0-9-_=]+\.[A-Za-z0-9-_=]+\.?[A-Za-z0-9-_.+/=]*`),
 		}
 
-		e2eoutput.TestContainerOutputRegexp(ctx, f, "service account token: ", pod, 0, output)
+		e2eoutput.TestContainerOutputRegexp(f, "service account token: ", pod, 0, output)
 	})
 
 	/*
@@ -365,7 +333,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 	   Containers MUST verify that the projected service account token can be
 	   read and has correct file mode set including ownership and permission.
 	*/
-	f.It("should set ownership and permission when RunAsUser or FsGroup is present [LinuxOnly]", func(ctx context.Context) {
+	ginkgo.It("should set ownership and permission when RunAsUser or FsGroup is present [LinuxOnly] [NodeFeature:FSGroup]", func() {
 		e2eskipper.SkipIfNodeOSDistroIs("windows")
 
 		var (
@@ -384,7 +352,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 							{
 								ServiceAccountToken: &v1.ServiceAccountTokenProjection{
 									Path:              "token",
-									ExpirationSeconds: ptr.To[int64](60 * 60),
+									ExpirationSeconds: utilptr.Int64Ptr(60 * 60),
 								},
 							},
 						},
@@ -457,11 +425,11 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 				fmt.Sprintf("owner UID of \"%v\": %d", tokenVolumePath, tc.wantUID),
 				fmt.Sprintf("owner GID of \"%v\": %d", tokenVolumePath, tc.wantGID),
 			}
-			e2eoutput.TestContainerOutputRegexp(ctx, f, "service account token: ", pod, 0, output)
+			e2eoutput.TestContainerOutputRegexp(f, "service account token: ", pod, 0, output)
 		}
 	})
 
-	f.It("should support InClusterConfig with token rotation", f.WithSlow(), func(ctx context.Context) {
+	ginkgo.It("should support InClusterConfig with token rotation [Slow]", func() {
 		tenMin := int64(10 * 60)
 		pod := &v1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "inclusterclient"},
@@ -521,25 +489,27 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 				}},
 			},
 		}
-		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, pod, metav1.CreateOptions{})
+		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 
 		framework.Logf("created pod")
-		framework.ExpectNoError(e2epod.WaitTimeoutForPodReadyInNamespace(ctx, f.ClientSet, pod.Name, f.Namespace.Name, time.Minute))
+		if !e2epod.CheckPodsRunningReady(f.ClientSet, f.Namespace.Name, []string{pod.Name}, time.Minute) {
+			framework.Failf("pod %q in ns %q never became ready", pod.Name, f.Namespace.Name)
+		}
 
 		framework.Logf("pod is ready")
 
 		var logs string
 		if err := wait.Poll(1*time.Minute, 20*time.Minute, func() (done bool, err error) {
 			framework.Logf("polling logs")
-			logs, err = e2epod.GetPodLogs(ctx, f.ClientSet, f.Namespace.Name, "inclusterclient", "inclusterclient")
+			logs, err = e2epod.GetPodLogs(f.ClientSet, f.Namespace.Name, "inclusterclient", "inclusterclient")
 			if err != nil {
 				framework.Logf("Error pulling logs: %v", err)
 				return false, nil
 			}
 			tokenCount, err := ParseInClusterClientLogs(logs)
 			if err != nil {
-				return false, fmt.Errorf("inclusterclient reported an error: %w", err)
+				return false, fmt.Errorf("inclusterclient reported an error: %v", err)
 			}
 			if tokenCount < 2 {
 				framework.Logf("Retrying. Still waiting to see more unique tokens: got=%d, want=2", tokenCount)
@@ -558,7 +528,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 	   endpoints by deploying a Pod that verifies its own
 	   token against these endpoints.
 	*/
-	framework.ConformanceIt("ServiceAccountIssuerDiscovery should support OIDC discovery of service account issuer", func(ctx context.Context) {
+	framework.ConformanceIt("ServiceAccountIssuerDiscovery should support OIDC discovery of service account issuer", func() {
 
 		// Allow the test pod access to the OIDC discovery non-resource URLs.
 		// The role should have already been automatically created as part of the
@@ -568,7 +538,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		const clusterRoleName = "system:service-account-issuer-discovery"
 		crbName := fmt.Sprintf("%s-%s", f.Namespace.Name, clusterRoleName)
 		if crb, err := f.ClientSet.RbacV1().ClusterRoleBindings().Create(
-			ctx,
+			context.TODO(),
 			&rbacv1.ClusterRoleBinding{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: crbName,
@@ -594,7 +564,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			defer func() {
 				framework.ExpectNoError(
 					f.ClientSet.RbacV1().ClusterRoleBindings().Delete(
-						ctx,
+						context.TODO(),
 						crb.Name, metav1.DeleteOptions{}))
 			}()
 		}
@@ -642,17 +612,17 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 				}},
 			},
 		}
-		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, pod, metav1.CreateOptions{})
+		pod, err := f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 
 		framework.Logf("created pod")
-		podErr := e2epod.WaitForPodSuccessInNamespace(ctx, f.ClientSet, pod.Name, f.Namespace.Name)
+		podErr := e2epod.WaitForPodSuccessInNamespace(f.ClientSet, pod.Name, f.Namespace.Name)
 
 		// Get the logs before calling ExpectNoError, so we can debug any errors.
 		var logs string
 		if err := wait.Poll(30*time.Second, 2*time.Minute, func() (done bool, err error) {
 			framework.Logf("polling logs")
-			logs, err = e2epod.GetPodLogs(ctx, f.ClientSet, f.Namespace.Name, pod.Name, pod.Spec.Containers[0].Name)
+			logs, err = e2epod.GetPodLogs(f.ClientSet, f.Namespace.Name, pod.Name, pod.Spec.Containers[0].Name)
 			if err != nil {
 				framework.Logf("Error pulling logs: %v", err)
 				return false, nil
@@ -676,7 +646,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		                        Listing the ServiceAccounts MUST return the test ServiceAccount with it's patched values.
 		                        ServiceAccount will be deleted and MUST find a deleted watch event.
 	*/
-	framework.ConformanceIt("should run through the lifecycle of a ServiceAccount", func(ctx context.Context) {
+	framework.ConformanceIt("should run through the lifecycle of a ServiceAccount", func() {
 		testNamespaceName := f.Namespace.Name
 		testServiceAccountName := "testserviceaccount"
 		testServiceAccountStaticLabels := map[string]string{"test-serviceaccount-static": "true"}
@@ -689,17 +659,16 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 				Labels: testServiceAccountStaticLabels,
 			},
 		}
-		createdServiceAccount, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Create(ctx, &testServiceAccount, metav1.CreateOptions{})
+		createdServiceAccount, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Create(context.TODO(), &testServiceAccount, metav1.CreateOptions{})
 		framework.ExpectNoError(err, "failed to create a ServiceAccount")
-		gomega.Expect(createdServiceAccount).To(apimachineryutils.HaveValidResourceVersion())
 
-		getServiceAccount, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Get(ctx, testServiceAccountName, metav1.GetOptions{})
+		getServiceAccount, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Get(context.TODO(), testServiceAccountName, metav1.GetOptions{})
 		framework.ExpectNoError(err, "failed to fetch the created ServiceAccount")
-		gomega.Expect(createdServiceAccount.UID).To(gomega.Equal(getServiceAccount.UID))
+		framework.ExpectEqual(createdServiceAccount.UID, getServiceAccount.UID)
 
 		ginkgo.By("watching for the ServiceAccount to be added")
 		resourceWatchTimeoutSeconds := int64(180)
-		resourceWatch, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Watch(ctx, metav1.ListOptions{LabelSelector: testServiceAccountStaticLabelsFlat, TimeoutSeconds: &resourceWatchTimeoutSeconds})
+		resourceWatch, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Watch(context.TODO(), metav1.ListOptions{LabelSelector: testServiceAccountStaticLabelsFlat, TimeoutSeconds: &resourceWatchTimeoutSeconds})
 		if err != nil {
 			fmt.Println(err, "failed to setup watch on newly created ServiceAccount")
 			return
@@ -722,10 +691,8 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			AutomountServiceAccountToken: &boolFalse,
 		})
 		framework.ExpectNoError(err, "failed to marshal JSON patch for the ServiceAccount")
-		patchedServiceAccount, err := f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Patch(ctx, testServiceAccountName, types.StrategicMergePatchType, []byte(testServiceAccountPatchData), metav1.PatchOptions{})
+		_, err = f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).Patch(context.TODO(), testServiceAccountName, types.StrategicMergePatchType, []byte(testServiceAccountPatchData), metav1.PatchOptions{})
 		framework.ExpectNoError(err, "failed to patch the ServiceAccount")
-		gomega.Expect(resourceversion.CompareResourceVersion(createdServiceAccount.ResourceVersion, patchedServiceAccount.ResourceVersion)).To(gomega.BeNumerically("==", -1), "patched object should have a larger resource version")
-
 		eventFound = false
 		for watchEvent := range resourceWatchChan {
 			if watchEvent.Type == watch.Modified {
@@ -737,7 +704,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			framework.Failf("failed to find %v event", watch.Modified)
 		}
 		ginkgo.By("finding ServiceAccount in list of all ServiceAccounts (by LabelSelector)")
-		serviceAccountList, err := f.ClientSet.CoreV1().ServiceAccounts("").List(ctx, metav1.ListOptions{LabelSelector: testServiceAccountStaticLabelsFlat})
+		serviceAccountList, err := f.ClientSet.CoreV1().ServiceAccounts("").List(context.TODO(), metav1.ListOptions{LabelSelector: testServiceAccountStaticLabelsFlat})
 		framework.ExpectNoError(err, "failed to list ServiceAccounts by LabelSelector")
 		foundServiceAccount := false
 		for _, serviceAccountItem := range serviceAccountList.Items {
@@ -750,7 +717,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			framework.Fail("failed to find the created ServiceAccount")
 		}
 		ginkgo.By("deleting the ServiceAccount")
-		err = f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{})
+		err = f.ClientSet.CoreV1().ServiceAccounts(testNamespaceName).DeleteCollection(context.TODO(), metav1.DeleteOptions{}, metav1.ListOptions{})
 		framework.ExpectNoError(err, "failed to delete the ServiceAccount by Collection")
 		eventFound = false
 		for watchEvent := range resourceWatchChan {
@@ -772,9 +739,9 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			2. Recreated if deleted
 			3. Reconciled if modified
 	*/
-	framework.ConformanceIt("should guarantee kube-root-ca.crt exist in any namespace", func(ctx context.Context) {
+	framework.ConformanceIt("should guarantee kube-root-ca.crt exist in any namespace", func() {
 		framework.ExpectNoError(wait.PollImmediate(500*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
-			_, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
+			_, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(context.TODO(), rootCAConfigMapName, metav1.GetOptions{})
 			if err == nil {
 				return true, nil
 			}
@@ -786,12 +753,12 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		}))
 		framework.Logf("Got root ca configmap in namespace %q", f.Namespace.Name)
 
-		framework.ExpectNoError(f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Delete(ctx, rootCAConfigMapName, metav1.DeleteOptions{GracePeriodSeconds: ptr.To[int64](0)}))
+		framework.ExpectNoError(f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Delete(context.TODO(), rootCAConfigMapName, metav1.DeleteOptions{GracePeriodSeconds: utilptr.Int64Ptr(0)}))
 		framework.Logf("Deleted root ca configmap in namespace %q", f.Namespace.Name)
 
 		framework.ExpectNoError(wait.Poll(500*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
 			ginkgo.By("waiting for a new root ca configmap created")
-			_, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
+			_, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(context.TODO(), rootCAConfigMapName, metav1.GetOptions{})
 			if err == nil {
 				return true, nil
 			}
@@ -803,7 +770,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		}))
 		framework.Logf("Recreated root ca configmap in namespace %q", f.Namespace.Name)
 
-		_, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Update(ctx, &v1.ConfigMap{
+		_, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Update(context.TODO(), &v1.ConfigMap{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: rootCAConfigMapName,
 			},
@@ -816,7 +783,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 
 		framework.ExpectNoError(wait.Poll(500*time.Millisecond, wait.ForeverTestTimeout, func() (bool, error) {
 			ginkgo.By("waiting for the root ca configmap reconciled")
-			cm, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(ctx, rootCAConfigMapName, metav1.GetOptions{})
+			cm, err := f.ClientSet.CoreV1().ConfigMaps(f.Namespace.Name).Get(context.TODO(), rootCAConfigMapName, metav1.GetOptions{})
 			if err != nil {
 				if apierrors.IsNotFound(err) {
 					ginkgo.By("root ca configmap not found, retrying")
@@ -840,7 +807,7 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 		updating the ServiceAccount it MUST succeed and the field MUST equal
 		the new value.
 	*/
-	framework.ConformanceIt("should update a ServiceAccount", func(ctx context.Context) {
+	framework.ConformanceIt("should update a ServiceAccount", func() {
 		saClient := f.ClientSet.CoreV1().ServiceAccounts(f.Namespace.Name)
 		saName := "e2e-sa-" + utilrand.String(5)
 
@@ -848,62 +815,28 @@ var _ = SIGDescribe("ServiceAccounts", func() {
 			ObjectMeta: metav1.ObjectMeta{
 				Name: saName,
 			},
-			AutomountServiceAccountToken: ptr.To(false),
+			AutomountServiceAccountToken: utilptr.Bool(false),
 		}
 
 		ginkgo.By(fmt.Sprintf("Creating ServiceAccount %q ", saName))
-		createdServiceAccount, err := saClient.Create(ctx, initialServiceAccount, metav1.CreateOptions{})
+		createdServiceAccount, err := saClient.Create(context.TODO(), initialServiceAccount, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
-		gomega.Expect(createdServiceAccount.AutomountServiceAccountToken).To(gomega.Equal(ptr.To(false)), "Failed to set AutomountServiceAccountToken")
+		framework.ExpectEqual(createdServiceAccount.AutomountServiceAccountToken, utilptr.Bool(false), "Failed to set AutomountServiceAccountToken")
 		framework.Logf("AutomountServiceAccountToken: %v", *createdServiceAccount.AutomountServiceAccountToken)
 
 		ginkgo.By(fmt.Sprintf("Updating ServiceAccount %q ", saName))
 		var updatedServiceAccount *v1.ServiceAccount
 
 		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			updateServiceAccount, err := saClient.Get(ctx, saName, metav1.GetOptions{})
+			updateServiceAccount, err := saClient.Get(context.TODO(), saName, metav1.GetOptions{})
 			framework.ExpectNoError(err, "Unable to get ServiceAccount %q", saName)
-			updateServiceAccount.AutomountServiceAccountToken = ptr.To(true)
-			updatedServiceAccount, err = saClient.Update(ctx, updateServiceAccount, metav1.UpdateOptions{})
+			updateServiceAccount.AutomountServiceAccountToken = utilptr.Bool(true)
+			updatedServiceAccount, err = saClient.Update(context.TODO(), updateServiceAccount, metav1.UpdateOptions{})
 			return err
 		})
 		framework.ExpectNoError(err, "Failed to update ServiceAccount")
-		gomega.Expect(updatedServiceAccount.AutomountServiceAccountToken).To(gomega.Equal(ptr.To(true)), "Failed to set AutomountServiceAccountToken")
+		framework.ExpectEqual(updatedServiceAccount.AutomountServiceAccountToken, utilptr.Bool(true), "Failed to set AutomountServiceAccountToken")
 		framework.Logf("AutomountServiceAccountToken: %v", *updatedServiceAccount.AutomountServiceAccountToken)
-	})
-
-	/*
-		Release: v1.32
-		Testname: ServiceAccount, create and review token
-		Description: Creating a ServiceAccount MUST succeed. Creating a ServiceAccountToken
-		MUST succeed. The token MUST not be empty. Creating a TokenReview MUST succeed.
-		The TokenReview MUST be authenticated without any errors.
-	*/
-	framework.ConformanceIt("should create a serviceAccountToken and ensure a successful TokenReview", func(ctx context.Context) {
-		ns := f.Namespace.Name
-		saClient := f.ClientSet.CoreV1().ServiceAccounts(ns)
-		saName := "e2e-sa-" + utilrand.String(5)
-
-		ginkgo.By(fmt.Sprintf("Creating a Serviceaccount %q in namespace %q", saName, ns))
-		_, err := f.ClientSet.CoreV1().ServiceAccounts(ns).Create(context.TODO(), &v1.ServiceAccount{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: saName,
-			},
-		}, metav1.CreateOptions{})
-		framework.ExpectNoError(err, "Unable to create serviceaccount %q", saName)
-
-		ginkgo.By(fmt.Sprintf("Creating a ServiceaccountToken %q in namespace %q", saName, ns))
-		request := &authenticationv1.TokenRequest{}
-		response, err := saClient.CreateToken(context.TODO(), saName, request, metav1.CreateOptions{})
-		framework.ExpectNoError(err, "Unable to create serviceAccountToken")
-		gomega.Expect(response.Status.Token).ToNot(gomega.BeEmpty(), "confirm that a Token has been created")
-
-		ginkgo.By(fmt.Sprintf("Creating a TokenReview for %q in namespace %q", response.Name, ns))
-		tokenReview := &authenticationv1.TokenReview{Spec: authenticationv1.TokenReviewSpec{Token: response.Status.Token}}
-		tokenReview, err = f.ClientSet.AuthenticationV1().TokenReviews().Create(ctx, tokenReview, metav1.CreateOptions{})
-		framework.ExpectNoError(err, "failed to create a TokenReview")
-		gomega.Expect(tokenReview.Status.Authenticated).To(gomega.BeTrueBecause("expect that the TokenReview is authenticated"))
-		gomega.Expect(tokenReview.Status.Error).To(gomega.BeEmpty(), "confirm that there are no TokenReview errors")
 	})
 })
 

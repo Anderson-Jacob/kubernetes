@@ -17,8 +17,6 @@ limitations under the License.
 package filesystem
 
 import (
-	"context"
-
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -30,8 +28,7 @@ type FSWatcher interface {
 
 	// Starts listening for events and errors.
 	// When an event or error occurs, the corresponding handler is called.
-	// The watcher stops and releases resources when ctx is canceled.
-	Run(ctx context.Context)
+	Run()
 
 	// Add a filesystem path to watch
 	AddWatch(path string) error
@@ -73,13 +70,11 @@ func (w *fsnotifyWatcher) Init(eventHandler FSEventHandler, errorHandler FSError
 	return nil
 }
 
-func (w *fsnotifyWatcher) Run(ctx context.Context) {
+func (w *fsnotifyWatcher) Run() {
 	go func() {
 		defer w.watcher.Close()
 		for {
 			select {
-			case <-ctx.Done():
-				return
 			case event := <-w.watcher.Events:
 				if w.eventHandler != nil {
 					w.eventHandler(event)

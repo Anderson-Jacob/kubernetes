@@ -27,11 +27,9 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/klog/v2"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/kubernetes/pkg/kubelet/prober/results"
 	"k8s.io/kubernetes/pkg/probe"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func init() {
@@ -48,7 +46,6 @@ var defaultProbe = &v1.Probe{
 }
 
 func TestAddRemovePods(t *testing.T) {
-	ctx := ktesting.Init(t)
 	noProbePod := v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			UID: "no_probe_pod",
@@ -95,13 +92,13 @@ func TestAddRemovePods(t *testing.T) {
 	}
 
 	// Adding a pod with no probes should be a no-op.
-	m.AddPod(ctx, &noProbePod)
+	m.AddPod(&noProbePod)
 	if err := expectProbes(m, nil); err != nil {
 		t.Error(err)
 	}
 
 	// Adding a pod with probes.
-	m.AddPod(ctx, &probePod)
+	m.AddPod(&probePod)
 	probePaths := []probeKey{
 		{"probe_pod", "readiness", readiness},
 		{"probe_pod", "liveness", liveness},
@@ -133,91 +130,7 @@ func TestAddRemovePods(t *testing.T) {
 	}
 }
 
-func TestAddRemovePodsWithRestartableInitContainer(t *testing.T) {
-	m := newTestManager()
-	defer cleanup(t, m)
-	if err := expectProbes(m, nil); err != nil {
-		t.Error(err)
-	}
-
-	testCases := []struct {
-		desc                        string
-		probePaths                  []probeKey
-		hasRestartableInitContainer bool
-	}{
-		{
-			desc:                        "pod without sidecar",
-			probePaths:                  nil,
-			hasRestartableInitContainer: false,
-		},
-		{
-			desc: "pod with sidecar",
-			probePaths: []probeKey{
-				{"restartable_init_container_pod", "restartable-init", liveness},
-				{"restartable_init_container_pod", "restartable-init", readiness},
-				{"restartable_init_container_pod", "restartable-init", startup},
-			},
-			hasRestartableInitContainer: true,
-		},
-	}
-
-	containerRestartPolicy := func(hasRestartableInitContainer bool) *v1.ContainerRestartPolicy {
-		if !hasRestartableInitContainer {
-			return nil
-		}
-		restartPolicy := v1.ContainerRestartPolicyAlways
-		return &restartPolicy
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.desc, func(t *testing.T) {
-			ctx := ktesting.Init(t)
-			probePod := v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: "restartable_init_container_pod",
-				},
-				Spec: v1.PodSpec{
-					InitContainers: []v1.Container{{
-						Name: "init",
-					}, {
-						Name:           "restartable-init",
-						LivenessProbe:  defaultProbe,
-						ReadinessProbe: defaultProbe,
-						StartupProbe:   defaultProbe,
-						RestartPolicy:  containerRestartPolicy(tc.hasRestartableInitContainer),
-					}},
-					Containers: []v1.Container{{
-						Name: "main",
-					}},
-				},
-			}
-
-			// Adding a pod with probes.
-			m.AddPod(ctx, &probePod)
-			if err := expectProbes(m, tc.probePaths); err != nil {
-				t.Error(err)
-			}
-
-			// Removing probed pod.
-			m.RemovePod(&probePod)
-			if err := waitForWorkerExit(t, m, tc.probePaths); err != nil {
-				t.Fatal(err)
-			}
-			if err := expectProbes(m, nil); err != nil {
-				t.Error(err)
-			}
-
-			// Removing already removed pods should be a no-op.
-			m.RemovePod(&probePod)
-			if err := expectProbes(m, nil); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-}
-
 func TestCleanupPods(t *testing.T) {
-	ctx := ktesting.Init(t)
 	m := newTestManager()
 	defer cleanup(t, m)
 	podToCleanup := v1.Pod{
@@ -254,8 +167,8 @@ func TestCleanupPods(t *testing.T) {
 			}},
 		},
 	}
-	m.AddPod(ctx, &podToCleanup)
-	m.AddPod(ctx, &podToKeep)
+	m.AddPod(&podToCleanup)
+	m.AddPod(&podToKeep)
 
 	desiredPods := map[types.UID]sets.Empty{}
 	desiredPods[podToKeep.UID] = sets.Empty{}
@@ -280,7 +193,6 @@ func TestCleanupPods(t *testing.T) {
 }
 
 func TestCleanupRepeated(t *testing.T) {
-	ctx := ktesting.Init(t)
 	m := newTestManager()
 	defer cleanup(t, m)
 	podTemplate := v1.Pod{
@@ -298,7 +210,7 @@ func TestCleanupRepeated(t *testing.T) {
 	for i := 0; i < numTestPods; i++ {
 		pod := podTemplate
 		pod.UID = types.UID(strconv.Itoa(i))
-		m.AddPod(ctx, &pod)
+		m.AddPod(&pod)
 	}
 
 	for i := 0; i < 10; i++ {
@@ -307,7 +219,6 @@ func TestCleanupRepeated(t *testing.T) {
 }
 
 func TestUpdatePodStatus(t *testing.T) {
-	ctx := ktesting.Init(t)
 	unprobed := v1.ContainerStatus{
 		Name:        "unprobed_container",
 		ContainerID: "test://unprobed_container_id",
@@ -382,22 +293,7 @@ func TestUpdatePodStatus(t *testing.T) {
 	m.startupManager.Set(kubecontainer.ParseContainerID(startedNoReadiness.ContainerID), results.Success, &v1.Pod{})
 	m.readinessManager.Set(kubecontainer.ParseContainerID(terminated.ContainerID), results.Success, &v1.Pod{})
 
-	m.UpdatePodStatus(ctx, &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			UID: testPodUID,
-		},
-		Spec: v1.PodSpec{
-			Containers: []v1.Container{
-				{Name: unprobed.Name},
-				{Name: probedReady.Name},
-				{Name: probedPending.Name},
-				{Name: probedUnready.Name},
-				{Name: notStartedNoReadiness.Name},
-				{Name: startedNoReadiness.Name},
-				{Name: terminated.Name},
-			},
-		},
-	}, &podStatus)
+	m.UpdatePodStatus(testPodUID, &podStatus)
 
 	expectedReadiness := map[probeKey]bool{
 		{testPodUID, unprobed.Name, readiness}:              true,
@@ -420,150 +316,14 @@ func TestUpdatePodStatus(t *testing.T) {
 	}
 }
 
-func TestUpdatePodStatusWithInitContainers(t *testing.T) {
-	notStarted := v1.ContainerStatus{
-		Name:        "not_started_container",
-		ContainerID: "test://not_started_container_id",
-		State: v1.ContainerState{
-			Running: &v1.ContainerStateRunning{},
-		},
-	}
-	started := v1.ContainerStatus{
-		Name:        "started_container",
-		ContainerID: "test://started_container_id",
-		State: v1.ContainerState{
-			Running: &v1.ContainerStateRunning{},
-		},
-	}
-	terminated := v1.ContainerStatus{
-		Name:        "terminated_container",
-		ContainerID: "test://terminated_container_id",
-		State: v1.ContainerState{
-			Terminated: &v1.ContainerStateTerminated{},
-		},
-	}
-
-	m := newTestManager()
-	// no cleanup: using fake workers.
-
-	// Setup probe "workers" and cached results.
-	m.workers = map[probeKey]*worker{
-		{testPodUID, notStarted.Name, startup}: {},
-		{testPodUID, started.Name, startup}:    {},
-	}
-	m.startupManager.Set(kubecontainer.ParseContainerID(started.ContainerID), results.Success, &v1.Pod{})
-
-	testCases := []struct {
-		desc                        string
-		expectedStartup             map[probeKey]bool
-		expectedReadiness           map[probeKey]bool
-		hasRestartableInitContainer bool
-	}{
-		{
-			desc: "init containers",
-			expectedStartup: map[probeKey]bool{
-				{testPodUID, notStarted.Name, startup}: false,
-				{testPodUID, started.Name, startup}:    true,
-				{testPodUID, terminated.Name, startup}: false,
-			},
-			expectedReadiness: map[probeKey]bool{
-				{testPodUID, notStarted.Name, readiness}: false,
-				{testPodUID, started.Name, readiness}:    false,
-				{testPodUID, terminated.Name, readiness}: true,
-			},
-			hasRestartableInitContainer: false,
-		},
-		{
-			desc: "init container with Always restartPolicy",
-			expectedStartup: map[probeKey]bool{
-				{testPodUID, notStarted.Name, startup}: false,
-				{testPodUID, started.Name, startup}:    true,
-				{testPodUID, terminated.Name, startup}: false,
-			},
-			expectedReadiness: map[probeKey]bool{
-				{testPodUID, notStarted.Name, readiness}: false,
-				{testPodUID, started.Name, readiness}:    true,
-				{testPodUID, terminated.Name, readiness}: false,
-			},
-			hasRestartableInitContainer: true,
-		},
-	}
-
-	containerRestartPolicy := func(enableSidecarContainers bool) *v1.ContainerRestartPolicy {
-		if !enableSidecarContainers {
-			return nil
-		}
-		restartPolicy := v1.ContainerRestartPolicyAlways
-		return &restartPolicy
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.desc, func(t *testing.T) {
-			ctx := ktesting.Init(t)
-			podStatus := v1.PodStatus{
-				Phase: v1.PodRunning,
-				InitContainerStatuses: []v1.ContainerStatus{
-					notStarted, started, terminated,
-				},
-			}
-
-			m.UpdatePodStatus(ctx, &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					UID: testPodUID,
-				},
-				Spec: v1.PodSpec{
-					InitContainers: []v1.Container{
-						{
-							Name:          notStarted.Name,
-							RestartPolicy: containerRestartPolicy(tc.hasRestartableInitContainer),
-						},
-						{
-							Name:          started.Name,
-							RestartPolicy: containerRestartPolicy(tc.hasRestartableInitContainer),
-						},
-						{
-							Name:          terminated.Name,
-							RestartPolicy: containerRestartPolicy(tc.hasRestartableInitContainer),
-						},
-					},
-				},
-			}, &podStatus)
-
-			for _, c := range podStatus.InitContainerStatuses {
-				{
-					expected, ok := tc.expectedStartup[probeKey{testPodUID, c.Name, startup}]
-					if !ok {
-						t.Fatalf("Missing expectation for test case: %v", c.Name)
-					}
-					if expected != *c.Started {
-						t.Errorf("Unexpected startup for container %v: Expected %v but got %v",
-							c.Name, expected, *c.Started)
-					}
-				}
-				{
-					expected, ok := tc.expectedReadiness[probeKey{testPodUID, c.Name, readiness}]
-					if !ok {
-						t.Fatalf("Missing expectation for test case: %v", c.Name)
-					}
-					if expected != c.Ready {
-						t.Errorf("Unexpected readiness for container %v: Expected %v but got %v",
-							c.Name, expected, c.Ready)
-					}
-				}
-			}
-		})
-	}
-}
-
-func (m *manager) extractedReadinessHandling(logger klog.Logger) {
+func (m *manager) extractedReadinessHandling() {
 	update := <-m.readinessManager.Updates()
 	// This code corresponds to an extract from kubelet.syncLoopIteration()
 	ready := update.Result == results.Success
-	m.statusManager.SetContainerReadiness(logger, update.PodUID, update.ContainerID, ready)
+	m.statusManager.SetContainerReadiness(update.PodUID, update.ContainerID, ready)
 }
 
 func TestUpdateReadiness(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
 	testPod := getTestPod()
 	setTestProbe(testPod, readiness, v1.Probe{})
 	m := newTestManager()
@@ -571,7 +331,7 @@ func TestUpdateReadiness(t *testing.T) {
 
 	// Start syncing readiness without leaking goroutine.
 	stopCh := make(chan struct{})
-	go wait.Until(func() { m.extractedReadinessHandling(logger) }, 0, stopCh)
+	go wait.Until(m.extractedReadinessHandling, 0, stopCh)
 	defer func() {
 		close(stopCh)
 		// Send an update to exit extractedReadinessHandling()
@@ -582,9 +342,9 @@ func TestUpdateReadiness(t *testing.T) {
 	exec.set(probe.Success, nil)
 	m.prober.exec = &exec
 
-	m.statusManager.SetPodStatus(logger, testPod, getTestRunningStatus())
+	m.statusManager.SetPodStatus(testPod, getTestRunningStatus())
 
-	m.AddPod(ctx, testPod)
+	m.AddPod(testPod)
 	probePaths := []probeKey{{testPodUID, testContainerName, readiness}}
 	if err := expectProbes(m, probePaths); err != nil {
 		t.Error(err)

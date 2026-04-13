@@ -26,7 +26,6 @@ import (
 	"k8s.io/apiserver/pkg/apis/audit"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
-	"k8s.io/utils/ptr"
 )
 
 var (
@@ -84,17 +83,6 @@ var (
 			ResourceRequest: true,
 			Path:            "/api/v1/namespaces/default/pods/busybox",
 		},
-		"ClusterRoleUpdate": &authorizer.AttributesRecord{
-			User:            tim,
-			Verb:            "update",
-			APIGroup:        "rbac.authorization.k8s.io",
-			APIVersion:      "v1beta1",
-			Resource:        "clusterroles",
-			Subresource:     "status",
-			Name:            "somerole",
-			ResourceRequest: true,
-			Path:            "/apis/rbac.authorization.k8s.io/v1beta1/clusterroles/somerole",
-		},
 	}
 
 	rules = map[string]audit.PolicyRule{
@@ -150,14 +138,6 @@ var (
 				Resources: []string{"clusterroles"},
 			}},
 			Namespaces: []string{""},
-		},
-		"getGroupWildCardMatchingWithSubresourceWildcardMatching": {
-			Level: audit.LevelRequestResponse,
-			Verbs: []string{"update"},
-			Resources: []audit.GroupResources{{
-				Group:     "*",
-				Resources: []string{"*/status"},
-			}},
 		},
 		"getLogs": {
 			Level: audit.LevelRequestResponse,
@@ -261,7 +241,6 @@ func testAuditLevel(t *testing.T, stages []audit.Stage) {
 	test(t, "Unauthorized", audit.LevelMetadata, stages, stages, "tims", "default")
 	test(t, "Unauthorized", audit.LevelNone, stages, stages, "humans")
 	test(t, "Unauthorized", audit.LevelMetadata, stages, stages, "humans", "default")
-	test(t, "ClusterRoleUpdate", audit.LevelRequestResponse, stages, stages, "getGroupWildCardMatchingWithSubresourceWildcardMatching")
 }
 
 func TestChecker(t *testing.T) {
@@ -380,6 +359,10 @@ func TestOmitManagedFields(t *testing.T) {
 		},
 	}
 
+	boolPtr := func(v bool) *bool {
+		return &v
+	}
+
 	tests := []struct {
 		name   string
 		policy func() audit.Policy
@@ -412,7 +395,7 @@ func TestOmitManagedFields(t *testing.T) {
 			name: "global policy default is true, rule overrides to false",
 			policy: func() audit.Policy {
 				rule := matchingPolicyRule.DeepCopy()
-				rule.OmitManagedFields = ptr.To(false)
+				rule.OmitManagedFields = boolPtr(false)
 				return audit.Policy{
 					OmitManagedFields: true,
 					Rules:             []audit.PolicyRule{*rule},
@@ -424,7 +407,7 @@ func TestOmitManagedFields(t *testing.T) {
 			name: "global policy default is false, rule overrides to true",
 			policy: func() audit.Policy {
 				rule := matchingPolicyRule.DeepCopy()
-				rule.OmitManagedFields = ptr.To(true)
+				rule.OmitManagedFields = boolPtr(true)
 				return audit.Policy{
 					OmitManagedFields: false,
 					Rules:             []audit.PolicyRule{*rule},

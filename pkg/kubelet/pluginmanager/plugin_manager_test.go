@@ -34,7 +34,6 @@ import (
 
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 var (
@@ -55,23 +54,23 @@ func newFakePluginHandler() *fakePluginHandler {
 func (f *fakePluginHandler) ValidatePlugin(pluginName string, endpoint string, versions []string) error {
 	f.Lock()
 	defer f.Unlock()
-	f.events = append(f.events, "validate "+pluginName+" "+endpoint)
+	f.events = append(f.events, "validate "+pluginName)
 	return nil
 }
 
 // RegisterPlugin is a fake method
-func (f *fakePluginHandler) RegisterPlugin(pluginName, endpoint string, versions []string, pluginClientTimeout *time.Duration) error {
+func (f *fakePluginHandler) RegisterPlugin(pluginName, endpoint string, versions []string) error {
 	f.Lock()
 	defer f.Unlock()
-	f.events = append(f.events, "register "+pluginName+" "+endpoint)
+	f.events = append(f.events, "register "+pluginName)
 	return nil
 }
 
 // DeRegisterPlugin is a fake method
-func (f *fakePluginHandler) DeRegisterPlugin(pluginName, endpoint string) {
+func (f *fakePluginHandler) DeRegisterPlugin(pluginName string) {
 	f.Lock()
 	defer f.Unlock()
-	f.events = append(f.events, "deregister "+pluginName+" "+endpoint)
+	f.events = append(f.events, "deregister "+pluginName)
 }
 
 func (f *fakePluginHandler) Reset() {
@@ -94,24 +93,8 @@ func cleanup(t *testing.T) {
 	os.MkdirAll(socketDir, 0755)
 }
 
-func waitForRegistration(t *testing.T, fakePluginHandler *fakePluginHandler, pluginName, endpoint string) {
-	t.Helper()
-	waitFor(t, fakePluginHandler,
-		[]string{"validate " + pluginName + " " + endpoint, "register " + pluginName + " " + endpoint},
-		"Timed out waiting for plugin to be added to actual state of world cache.",
-	)
-}
-
-func waitForDeRegistration(t *testing.T, fakePluginHandler *fakePluginHandler, pluginName, endpoint string) {
-	t.Helper()
-	waitFor(t, fakePluginHandler,
-		[]string{"deregister " + pluginName + " " + endpoint},
-		"Timed out waiting for plugin to be removed from actual state of the world cache.",
-	)
-}
-
-func waitFor(t *testing.T, fakePluginHandler *fakePluginHandler, expected []string, what string) {
-	t.Helper()
+func waitForRegistration(t *testing.T, fakePluginHandler *fakePluginHandler, pluginName string) {
+	expected := []string{"validate " + pluginName, "register " + pluginName}
 	err := retryWithExponentialBackOff(
 		100*time.Millisecond,
 		func() (bool, error) {
@@ -125,7 +108,7 @@ func waitFor(t *testing.T, fakePluginHandler *fakePluginHandler, expected []stri
 		},
 	)
 	if err != nil {
-		t.Fatal(what)
+		t.Fatalf("Timed out waiting for plugin to be added to actual state of world cache.")
 	}
 }
 
@@ -139,18 +122,17 @@ func retryWithExponentialBackOff(initialDuration time.Duration, fn wait.Conditio
 	return wait.ExponentialBackoff(backoff, fn)
 }
 
-func TestPluginManager(t *testing.T) {
+func TestPluginRegistration(t *testing.T) {
 	defer cleanup(t)
 
-	tCtx := ktesting.Init(t)
 	pluginManager := newTestPluginManager(socketDir)
 
 	// Start the plugin manager
 	stopChan := make(chan struct{})
 	defer close(stopChan)
 	go func() {
-		sourcesReady := config.NewSourcesReady(func(_ sets.Set[string]) bool { return true })
-		pluginManager.Run(tCtx, sourcesReady, stopChan)
+		sourcesReady := config.NewSourcesReady(func(_ sets.String) bool { return true })
+		pluginManager.Run(sourcesReady, stopChan)
 	}()
 
 	// Add handler for device plugin
@@ -172,15 +154,10 @@ func TestPluginManager(t *testing.T) {
 		// Add a new plugin
 		pluginName := fmt.Sprintf("example-plugin-%d", i)
 		p := pluginwatcher.NewTestExamplePlugin(pluginName, registerapi.DevicePlugin, socketPath, supportedVersions...)
-		require.NoError(t, p.Serve(tCtx, "v1beta1", "v1beta2"))
+		require.NoError(t, p.Serve("v1beta1", "v1beta2"))
 
 		// Verify that the plugin is registered
-		waitForRegistration(t, fakeHandler, pluginName, socketPath)
-
-		// And unregister.
-		fakeHandler.Reset()
-		require.NoError(t, p.Stop(tCtx))
-		waitForDeRegistration(t, fakeHandler, pluginName, socketPath)
+		waitForRegistration(t, fakeHandler, pluginName)
 	}
 }
 

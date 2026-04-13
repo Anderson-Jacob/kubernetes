@@ -28,31 +28,22 @@ import (
 	"time"
 
 	"github.com/onsi/ginkgo/v2"
-	"github.com/onsi/gomega"
 	"github.com/prometheus/common/expfmt"
 	"github.com/prometheus/common/model"
 
-	flowcontrol "k8s.io/api/flowcontrol/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	flowcontrol "k8s.io/api/flowcontrol/v1beta3"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
-	utilrand "k8s.io/apimachinery/pkg/util/rand"
-	"k8s.io/apimachinery/pkg/util/resourceversion"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/apiserver/pkg/util/apihelpers"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	clientsideflowcontrol "k8s.io/client-go/util/flowcontrol"
-	"k8s.io/client-go/util/retry"
-	apimachineryutils "k8s.io/kubernetes/test/e2e/common/apimachinery"
 	"k8s.io/kubernetes/test/e2e/framework"
 	admissionapi "k8s.io/pod-security-admission/api"
-	"k8s.io/utils/ptr"
 )
 
 const (
-	nominalConcurrencyLimitMetricName = "apiserver_flowcontrol_nominal_limit_seats"
+	requestConcurrencyLimitMetricName = "apiserver_flowcontrol_request_concurrency_limit"
 	priorityLevelLabelName            = "priority_level"
 )
 
@@ -62,22 +53,24 @@ var (
 
 var _ = SIGDescribe("API priority and fairness", func() {
 	f := framework.NewDefaultFramework("apf")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 
-	ginkgo.It("should ensure that requests can be classified by adding FlowSchema and PriorityLevelConfiguration", func(ctx context.Context) {
+	ginkgo.It("should ensure that requests can be classified by adding FlowSchema and PriorityLevelConfiguration", func() {
 		testingFlowSchemaName := "e2e-testing-flowschema"
 		testingPriorityLevelName := "e2e-testing-prioritylevel"
 		matchingUsername := "noxu"
 		nonMatchingUsername := "foo"
 
 		ginkgo.By("creating a testing PriorityLevelConfiguration object")
-		createdPriorityLevel := createPriorityLevel(ctx, f, testingPriorityLevelName, 1)
+		createdPriorityLevel, cleanup := createPriorityLevel(f, testingPriorityLevelName, 1)
+		defer cleanup()
 
 		ginkgo.By("creating a testing FlowSchema object")
-		createdFlowSchema := createFlowSchema(ctx, f, testingFlowSchemaName, 1000, testingPriorityLevelName, []string{matchingUsername})
+		createdFlowSchema, cleanup := createFlowSchema(f, testingFlowSchemaName, 1000, testingPriorityLevelName, []string{matchingUsername})
+		defer cleanup()
 
 		ginkgo.By("waiting for testing FlowSchema and PriorityLevelConfiguration to reach steady state")
-		waitForSteadyState(ctx, f, testingFlowSchemaName, testingPriorityLevelName)
+		waitForSteadyState(f, testingFlowSchemaName, testingPriorityLevelName)
 
 		var response *http.Response
 		ginkgo.By("response headers should contain the UID of the appropriate FlowSchema and PriorityLevelConfiguration for a matching user")
@@ -104,7 +97,7 @@ var _ = SIGDescribe("API priority and fairness", func() {
 	// clients making requests at different rates, we test to make sure that the
 	// higher QPS client cannot drown out the other one despite having higher
 	// priority.
-	ginkgo.It("should ensure that requests can't be drowned out (priority)", func(ctx context.Context) {
+	ginkgo.It("should ensure that requests can't be drowned out (priority)", func() {
 		// See https://github.com/kubernetes/kubernetes/issues/96710
 		ginkgo.Skip("skipping test until flakiness is resolved")
 
@@ -139,19 +132,21 @@ var _ = SIGDescribe("API priority and fairness", func() {
 		for i := range clients {
 			clients[i].priorityLevelName = fmt.Sprintf("%s-%s", priorityLevelNamePrefix, clients[i].username)
 			framework.Logf("creating PriorityLevel %q", clients[i].priorityLevelName)
-			createPriorityLevel(ctx, f, clients[i].priorityLevelName, 1)
+			_, cleanup := createPriorityLevel(f, clients[i].priorityLevelName, 1)
+			defer cleanup()
 
 			clients[i].flowSchemaName = fmt.Sprintf("%s-%s", flowSchemaNamePrefix, clients[i].username)
 			framework.Logf("creating FlowSchema %q", clients[i].flowSchemaName)
-			createFlowSchema(ctx, f, clients[i].flowSchemaName, clients[i].matchingPrecedence, clients[i].priorityLevelName, []string{clients[i].username})
+			_, cleanup = createFlowSchema(f, clients[i].flowSchemaName, clients[i].matchingPrecedence, clients[i].priorityLevelName, []string{clients[i].username})
+			defer cleanup()
 
 			ginkgo.By("waiting for testing FlowSchema and PriorityLevelConfiguration to reach steady state")
-			waitForSteadyState(ctx, f, clients[i].flowSchemaName, clients[i].priorityLevelName)
+			waitForSteadyState(f, clients[i].flowSchemaName, clients[i].priorityLevelName)
 		}
 
 		ginkgo.By("getting request concurrency from metrics")
 		for i := range clients {
-			realConcurrency, err := getPriorityLevelNominalConcurrency(ctx, f.ClientSet, clients[i].priorityLevelName)
+			realConcurrency, err := getPriorityLevelConcurrency(f.ClientSet, clients[i].priorityLevelName)
 			framework.ExpectNoError(err)
 			clients[i].concurrency = int32(float64(realConcurrency) * clients[i].concurrencyMultiplier)
 			if clients[i].concurrency < 1 {
@@ -189,7 +184,7 @@ var _ = SIGDescribe("API priority and fairness", func() {
 	// and priority level. We expect APF's "ByUser" flow distinguisher to isolate
 	// the two clients and not allow one client to drown out the other despite
 	// having a higher QPS.
-	ginkgo.It("should ensure that requests can't be drowned out (fairness)", func(ctx context.Context) {
+	ginkgo.It("should ensure that requests can't be drowned out (fairness)", func() {
 		// See https://github.com/kubernetes/kubernetes/issues/96710
 		ginkgo.Skip("skipping test until flakiness is resolved")
 
@@ -198,15 +193,17 @@ var _ = SIGDescribe("API priority and fairness", func() {
 		loadDuration := 10 * time.Second
 
 		framework.Logf("creating PriorityLevel %q", priorityLevelName)
-		createPriorityLevel(ctx, f, priorityLevelName, 1)
+		_, cleanup := createPriorityLevel(f, priorityLevelName, 1)
+		defer cleanup()
 
 		highQPSClientName := "highqps-" + f.UniqueName
 		lowQPSClientName := "lowqps-" + f.UniqueName
 		framework.Logf("creating FlowSchema %q", flowSchemaName)
-		createFlowSchema(ctx, f, flowSchemaName, 1000, priorityLevelName, []string{highQPSClientName, lowQPSClientName})
+		_, cleanup = createFlowSchema(f, flowSchemaName, 1000, priorityLevelName, []string{highQPSClientName, lowQPSClientName})
+		defer cleanup()
 
 		ginkgo.By("waiting for testing flow schema and priority level to reach steady state")
-		waitForSteadyState(ctx, f, flowSchemaName, priorityLevelName)
+		waitForSteadyState(f, flowSchemaName, priorityLevelName)
 
 		type client struct {
 			username                    string
@@ -222,7 +219,7 @@ var _ = SIGDescribe("API priority and fairness", func() {
 		}
 
 		framework.Logf("getting real concurrency")
-		realConcurrency, err := getPriorityLevelNominalConcurrency(ctx, f.ClientSet, priorityLevelName)
+		realConcurrency, err := getPriorityLevelConcurrency(f.ClientSet, priorityLevelName)
 		framework.ExpectNoError(err)
 		for i := range clients {
 			clients[i].concurrency = int32(float64(realConcurrency) * clients[i].concurrencyMultiplier)
@@ -255,486 +252,13 @@ var _ = SIGDescribe("API priority and fairness", func() {
 			}
 		}
 	})
-
-	/*
-	   Release: v1.29
-	   Testname: Priority and Fairness FlowSchema API
-	   Description:
-	   The flowcontrol.apiserver.k8s.io API group MUST exist in the
-	     /apis discovery document.
-	   The flowcontrol.apiserver.k8s.io/v1 API group/version MUST exist
-	     in the /apis/flowcontrol.apiserver.k8s.io discovery document.
-	   The flowschemas and flowschemas/status resources MUST exist
-	     in the /apis/flowcontrol.apiserver.k8s.io/v1 discovery document.
-	   The flowschema resource must support create, get, list, watch,
-	     update, patch, delete, and deletecollection.
-	*/
-	framework.ConformanceIt("should support FlowSchema API operations", func(ctx context.Context) {
-		fsVersion := "v1"
-		ginkgo.By("getting /apis")
-		{
-			discoveryGroups, err := f.ClientSet.Discovery().ServerGroups()
-			framework.ExpectNoError(err)
-			found := false
-			for _, group := range discoveryGroups.Groups {
-				if group.Name == flowcontrol.GroupName {
-					for _, version := range group.Versions {
-						if version.Version == fsVersion {
-							found = true
-							break
-						}
-					}
-				}
-			}
-			if !found {
-				framework.Failf("expected flowcontrol API group/version, got %#v", discoveryGroups.Groups)
-			}
-		}
-
-		ginkgo.By("getting /apis/flowcontrol.apiserver.k8s.io")
-		{
-			group := &metav1.APIGroup{}
-			err := f.ClientSet.Discovery().RESTClient().Get().AbsPath("/apis/flowcontrol.apiserver.k8s.io").Do(ctx).Into(group)
-			framework.ExpectNoError(err)
-			found := false
-			for _, version := range group.Versions {
-				if version.Version == fsVersion {
-					found = true
-					break
-				}
-			}
-			if !found {
-				framework.Failf("expected flowschemas API version, got %#v", group.Versions)
-			}
-		}
-
-		ginkgo.By("getting /apis/flowcontrol.apiserver.k8s.io/" + fsVersion)
-		{
-			resources, err := f.ClientSet.Discovery().ServerResourcesForGroupVersion(flowcontrol.SchemeGroupVersion.String())
-			framework.ExpectNoError(err)
-			foundFS, foundFSStatus := false, false
-			for _, resource := range resources.APIResources {
-				switch resource.Name {
-				case "flowschemas":
-					foundFS = true
-				case "flowschemas/status":
-					foundFSStatus = true
-				}
-			}
-			if !foundFS {
-				framework.Failf("expected flowschemas, got %#v", resources.APIResources)
-			}
-			if !foundFSStatus {
-				framework.Failf("expected flowschemas/status, got %#v", resources.APIResources)
-			}
-		}
-
-		client := f.ClientSet.FlowcontrolV1().FlowSchemas()
-		labelKey, labelValue := "example-e2e-fs-label", utilrand.String(8)
-		label := fmt.Sprintf("%s=%s", labelKey, labelValue)
-
-		template := &flowcontrol.FlowSchema{
-			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: "e2e-example-fs-",
-				Labels: map[string]string{
-					labelKey: labelValue,
-				},
-			},
-			Spec: flowcontrol.FlowSchemaSpec{
-				MatchingPrecedence: 10000,
-				PriorityLevelConfiguration: flowcontrol.PriorityLevelConfigurationReference{
-					Name: "global-default",
-				},
-				DistinguisherMethod: &flowcontrol.FlowDistinguisherMethod{
-					Type: flowcontrol.FlowDistinguisherMethodByUserType,
-				},
-				Rules: []flowcontrol.PolicyRulesWithSubjects{
-					{
-						Subjects: []flowcontrol.Subject{
-							{
-								Kind: flowcontrol.SubjectKindUser,
-								User: &flowcontrol.UserSubject{
-									Name: "example-e2e-non-existent-user",
-								},
-							},
-						},
-						NonResourceRules: []flowcontrol.NonResourcePolicyRule{
-							{
-								Verbs:           []string{flowcontrol.VerbAll},
-								NonResourceURLs: []string{flowcontrol.NonResourceAll},
-							},
-						},
-					},
-				},
-			},
-		}
-
-		ginkgo.DeferCleanup(func(ctx context.Context) {
-			err := client.DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{LabelSelector: label})
-			framework.ExpectNoError(err)
-		})
-
-		ginkgo.By("creating")
-		_, err := client.Create(ctx, template, metav1.CreateOptions{})
-		framework.ExpectNoError(err)
-		_, err = client.Create(ctx, template, metav1.CreateOptions{})
-		framework.ExpectNoError(err)
-		fsCreated, err := client.Create(ctx, template, metav1.CreateOptions{})
-		framework.ExpectNoError(err)
-
-		ginkgo.By("getting")
-		fsRead, err := client.Get(ctx, fsCreated.Name, metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		gomega.Expect(fsRead.UID).To(gomega.Equal(fsCreated.UID))
-		gomega.Expect(fsRead).To(apimachineryutils.HaveValidResourceVersion())
-
-		ginkgo.By("listing")
-		list, err := client.List(ctx, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-		gomega.Expect(list.Items).To(gomega.HaveLen(3), "filtered list should have 3 items")
-
-		ginkgo.By("watching")
-		framework.Logf("starting watch")
-		fsWatch, err := client.Watch(ctx, metav1.ListOptions{ResourceVersion: list.ResourceVersion, LabelSelector: label})
-		framework.ExpectNoError(err)
-
-		ginkgo.By("patching")
-		patchBytes := []byte(`{"metadata":{"annotations":{"patched":"true"}},"spec":{"matchingPrecedence":9999}}`)
-		fsPatched, err := client.Patch(ctx, fsCreated.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-		framework.ExpectNoError(err)
-		gomega.Expect(fsPatched.Annotations).To(gomega.HaveKeyWithValue("patched", "true"), "patched object should have the applied annotation")
-		gomega.Expect(fsPatched.Spec.MatchingPrecedence).To(gomega.Equal(int32(9999)), "patched object should have the applied spec")
-		gomega.Expect(resourceversion.CompareResourceVersion(fsCreated.ResourceVersion, fsPatched.ResourceVersion)).To(gomega.BeNumerically("==", -1), "patched object should have a larger resource version")
-
-		ginkgo.By("updating")
-		var fsUpdated *flowcontrol.FlowSchema
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			fs, err := client.Get(ctx, fsCreated.Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
-
-			fsToUpdate := fs.DeepCopy()
-			fsToUpdate.Annotations["updated"] = "true"
-			fsToUpdate.Spec.MatchingPrecedence = int32(9000)
-
-			fsUpdated, err = client.Update(ctx, fsToUpdate, metav1.UpdateOptions{})
-			return err
-		})
-		framework.ExpectNoError(err, "failed to update flowschema %q", fsCreated.Name)
-		gomega.Expect(fsUpdated.Annotations).To(gomega.HaveKeyWithValue("updated", "true"), "updated object should have the applied annotation")
-		gomega.Expect(fsUpdated.Spec.MatchingPrecedence).To(gomega.Equal(int32(9000)), "updated object should have the applied spec")
-
-		framework.Logf("waiting for watch events with expected annotations")
-		for sawAnnotation := false; !sawAnnotation; {
-			select {
-			case evt, ok := <-fsWatch.ResultChan():
-				if !ok {
-					framework.Fail("watch channel should not close")
-				}
-				gomega.Expect(evt.Type).To(gomega.Equal(watch.Modified))
-				fsWatched, isFS := evt.Object.(*flowcontrol.FlowSchema)
-				if !isFS {
-					framework.Failf("expected an object of type: %T, but got %T", &flowcontrol.FlowSchema{}, evt.Object)
-				}
-				if fsWatched.Annotations["patched"] == "true" {
-					sawAnnotation = true
-					fsWatch.Stop()
-				} else {
-					framework.Logf("missing expected annotations, waiting: %#v", fsWatched.Annotations)
-				}
-			case <-time.After(wait.ForeverTestTimeout):
-				framework.Fail("timed out waiting for watch event")
-			}
-		}
-
-		ginkgo.By("getting /status")
-		resource := flowcontrol.SchemeGroupVersion.WithResource("flowschemas")
-		fsStatusRead, err := f.DynamicClient.Resource(resource).Get(ctx, fsCreated.Name, metav1.GetOptions{}, "status")
-		framework.ExpectNoError(err)
-		gomega.Expect(fsStatusRead.GetObjectKind().GroupVersionKind()).To(gomega.Equal(flowcontrol.SchemeGroupVersion.WithKind("FlowSchema")))
-		gomega.Expect(fsStatusRead.GetUID()).To(gomega.Equal(fsCreated.UID))
-
-		ginkgo.By("patching /status")
-		patchBytes = []byte(`{"status":{"conditions":[{"type":"PatchStatusFailed","status":"False","reason":"e2e"}]}}`)
-		fsStatusPatched, err := client.Patch(ctx, fsCreated.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}, "status")
-		framework.ExpectNoError(err)
-		condition := apihelpers.GetFlowSchemaConditionByType(fsStatusPatched, flowcontrol.FlowSchemaConditionType("PatchStatusFailed"))
-		gomega.Expect(condition).NotTo(gomega.BeNil())
-
-		ginkgo.By("updating /status")
-		var fsStatusUpdated *flowcontrol.FlowSchema
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			fs, err := client.Get(ctx, fsCreated.Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
-
-			fsStatusToUpdate := fs.DeepCopy()
-			fsStatusToUpdate.Status.Conditions = append(fsStatusToUpdate.Status.Conditions, flowcontrol.FlowSchemaCondition{
-				Type:    "StatusUpdateFailed",
-				Status:  flowcontrol.ConditionFalse,
-				Reason:  "E2E",
-				Message: "Set from an e2e test",
-			})
-			fsStatusUpdated, err = client.UpdateStatus(ctx, fsStatusToUpdate, metav1.UpdateOptions{})
-			return err
-		})
-		framework.ExpectNoError(err, "failed to update status of flowschema %q", fsCreated.Name)
-		condition = apihelpers.GetFlowSchemaConditionByType(fsStatusUpdated, flowcontrol.FlowSchemaConditionType("StatusUpdateFailed"))
-		gomega.Expect(condition).NotTo(gomega.BeNil())
-
-		ginkgo.By("deleting")
-		err = client.Delete(ctx, fsCreated.Name, metav1.DeleteOptions{})
-		framework.ExpectNoError(err)
-		_, err = client.Get(ctx, fsCreated.Name, metav1.GetOptions{})
-		if !apierrors.IsNotFound(err) {
-			framework.Failf("expected 404, got %#v", err)
-		}
-
-		list, err = client.List(ctx, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-		gomega.Expect(list.Items).To(gomega.HaveLen(2), "filtered list should have 2 items")
-
-		ginkgo.By("deleting a collection")
-		err = client.DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-
-		list, err = client.List(ctx, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-		gomega.Expect(list.Items).To(gomega.BeEmpty(), "filtered list should have 0 items")
-	})
-
-	/*
-	   Release: v1.29
-	   Testname: Priority and Fairness PriorityLevelConfiguration API
-	   Description:
-	   The flowcontrol.apiserver.k8s.io API group MUST exist in the
-	     /apis discovery document.
-	   The flowcontrol.apiserver.k8s.io/v1 API group/version MUST exist
-	     in the /apis/flowcontrol.apiserver.k8s.io discovery document.
-	   The prioritylevelconfiguration and prioritylevelconfiguration/status
-	     resources MUST exist in the
-	     /apis/flowcontrol.apiserver.k8s.io/v1 discovery document.
-	   The prioritylevelconfiguration resource must support create, get,
-	     list, watch, update, patch, delete, and deletecollection.
-	*/
-	framework.ConformanceIt("should support PriorityLevelConfiguration API operations", func(ctx context.Context) {
-		plVersion := "v1"
-		ginkgo.By("getting /apis")
-		{
-			discoveryGroups, err := f.ClientSet.Discovery().ServerGroups()
-			framework.ExpectNoError(err)
-			found := false
-			for _, group := range discoveryGroups.Groups {
-				if group.Name == flowcontrol.GroupName {
-					for _, version := range group.Versions {
-						if version.Version == plVersion {
-							found = true
-							break
-						}
-					}
-				}
-			}
-			if !found {
-				framework.Failf("expected flowcontrol API group/version, got %#v", discoveryGroups.Groups)
-			}
-		}
-
-		ginkgo.By("getting /apis/flowcontrol.apiserver.k8s.io")
-		{
-			group := &metav1.APIGroup{}
-			err := f.ClientSet.Discovery().RESTClient().Get().AbsPath("/apis/flowcontrol.apiserver.k8s.io").Do(ctx).Into(group)
-			framework.ExpectNoError(err)
-			found := false
-			for _, version := range group.Versions {
-				if version.Version == plVersion {
-					found = true
-					break
-				}
-			}
-			if !found {
-				framework.Failf("expected flowcontrol API version, got %#v", group.Versions)
-			}
-		}
-
-		ginkgo.By("getting /apis/flowcontrol.apiserver.k8s.io/" + plVersion)
-		{
-			resources, err := f.ClientSet.Discovery().ServerResourcesForGroupVersion(flowcontrol.SchemeGroupVersion.String())
-			framework.ExpectNoError(err)
-			foundPL, foundPLStatus := false, false
-			for _, resource := range resources.APIResources {
-				switch resource.Name {
-				case "prioritylevelconfigurations":
-					foundPL = true
-				case "prioritylevelconfigurations/status":
-					foundPLStatus = true
-				}
-			}
-			if !foundPL {
-				framework.Failf("expected prioritylevelconfigurations, got %#v", resources.APIResources)
-			}
-			if !foundPLStatus {
-				framework.Failf("expected prioritylevelconfigurations/status, got %#v", resources.APIResources)
-			}
-		}
-
-		client := f.ClientSet.FlowcontrolV1().PriorityLevelConfigurations()
-		labelKey, labelValue := "example-e2e-pl-label", utilrand.String(8)
-		label := fmt.Sprintf("%s=%s", labelKey, labelValue)
-
-		template := &flowcontrol.PriorityLevelConfiguration{
-			ObjectMeta: metav1.ObjectMeta{
-				GenerateName: "e2e-example-pl-",
-				Labels: map[string]string{
-					labelKey: labelValue,
-				},
-			},
-			Spec: flowcontrol.PriorityLevelConfigurationSpec{
-				Type: flowcontrol.PriorityLevelEnablementLimited,
-				Limited: &flowcontrol.LimitedPriorityLevelConfiguration{
-					NominalConcurrencyShares: ptr.To(int32(2)),
-					LimitResponse: flowcontrol.LimitResponse{
-						Type: flowcontrol.LimitResponseTypeReject,
-					},
-				},
-			},
-		}
-
-		ginkgo.DeferCleanup(func(ctx context.Context) {
-			err := client.DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{LabelSelector: label})
-			framework.ExpectNoError(err)
-		})
-
-		ginkgo.By("creating")
-		_, err := client.Create(ctx, template, metav1.CreateOptions{})
-		framework.ExpectNoError(err)
-		_, err = client.Create(ctx, template, metav1.CreateOptions{})
-		framework.ExpectNoError(err)
-		plCreated, err := client.Create(ctx, template, metav1.CreateOptions{})
-		framework.ExpectNoError(err)
-
-		ginkgo.By("getting")
-		plRead, err := client.Get(ctx, plCreated.Name, metav1.GetOptions{})
-		framework.ExpectNoError(err)
-		gomega.Expect(plRead.UID).To(gomega.Equal(plCreated.UID))
-		gomega.Expect(plRead).To(apimachineryutils.HaveValidResourceVersion())
-
-		ginkgo.By("listing")
-		list, err := client.List(ctx, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-		gomega.Expect(list.Items).To(gomega.HaveLen(3), "filtered list should have 3 items")
-
-		ginkgo.By("watching")
-		framework.Logf("starting watch")
-		plWatch, err := client.Watch(ctx, metav1.ListOptions{ResourceVersion: list.ResourceVersion, LabelSelector: label})
-		framework.ExpectNoError(err)
-
-		ginkgo.By("patching")
-		patchBytes := []byte(`{"metadata":{"annotations":{"patched":"true"}},"spec":{"limited":{"nominalConcurrencyShares":4}}}`)
-		plPatched, err := client.Patch(ctx, plCreated.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
-		framework.ExpectNoError(err)
-		gomega.Expect(plPatched.Annotations).To(gomega.HaveKeyWithValue("patched", "true"), "patched object should have the applied annotation")
-		gomega.Expect(plPatched.Spec.Limited.NominalConcurrencyShares).To(gomega.Equal(ptr.To(int32(4))), "patched object should have the applied spec")
-		gomega.Expect(resourceversion.CompareResourceVersion(plCreated.ResourceVersion, plPatched.ResourceVersion)).To(gomega.BeNumerically("==", -1), "patched object should have a larger resource version")
-
-		ginkgo.By("updating")
-		var plUpdated *flowcontrol.PriorityLevelConfiguration
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			pl, err := client.Get(ctx, plCreated.Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
-
-			plToUpdate := pl.DeepCopy()
-			plToUpdate.Annotations["updated"] = "true"
-			plToUpdate.Spec.Limited.NominalConcurrencyShares = ptr.To(int32(6))
-
-			plUpdated, err = client.Update(ctx, plToUpdate, metav1.UpdateOptions{})
-			return err
-		})
-		framework.ExpectNoError(err, "failed to update prioritylevelconfiguration %q", plCreated.Name)
-		gomega.Expect(plUpdated.Annotations).To(gomega.HaveKeyWithValue("updated", "true"), "updated object should have the applied annotation")
-		gomega.Expect(plUpdated.Spec.Limited.NominalConcurrencyShares).To(gomega.Equal(ptr.To(int32(6))), "updated object should have the applied spec")
-
-		framework.Logf("waiting for watch events with expected annotations")
-		for sawAnnotation := false; !sawAnnotation; {
-			select {
-			case evt, ok := <-plWatch.ResultChan():
-				if !ok {
-					framework.Fail("watch channel should not close")
-				}
-				gomega.Expect(evt.Type).To(gomega.Equal(watch.Modified))
-				plWatched, isPL := evt.Object.(*flowcontrol.PriorityLevelConfiguration)
-				if !isPL {
-					framework.Failf("expected an object of type: %T, but got %T", &flowcontrol.PriorityLevelConfiguration{}, evt.Object)
-				}
-				if plWatched.Annotations["patched"] == "true" {
-					sawAnnotation = true
-					plWatch.Stop()
-				} else {
-					framework.Logf("missing expected annotations, waiting: %#v", plWatched.Annotations)
-				}
-			case <-time.After(wait.ForeverTestTimeout):
-				framework.Fail("timed out waiting for watch event")
-			}
-		}
-
-		ginkgo.By("getting /status")
-		resource := flowcontrol.SchemeGroupVersion.WithResource("prioritylevelconfigurations")
-		plStatusRead, err := f.DynamicClient.Resource(resource).Get(ctx, plCreated.Name, metav1.GetOptions{}, "status")
-		framework.ExpectNoError(err)
-		gomega.Expect(plStatusRead.GetObjectKind().GroupVersionKind()).To(gomega.Equal(flowcontrol.SchemeGroupVersion.WithKind("PriorityLevelConfiguration")))
-		gomega.Expect(plStatusRead.GetUID()).To(gomega.Equal(plCreated.UID))
-
-		ginkgo.By("patching /status")
-		patchBytes = []byte(`{"status":{"conditions":[{"type":"PatchStatusFailed","status":"False","reason":"e2e"}]}}`)
-		plStatusPatched, err := client.Patch(ctx, plCreated.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}, "status")
-		framework.ExpectNoError(err)
-		condition := apihelpers.GetPriorityLevelConfigurationConditionByType(plStatusPatched, flowcontrol.PriorityLevelConfigurationConditionType("PatchStatusFailed"))
-		gomega.Expect(condition).NotTo(gomega.BeNil())
-
-		ginkgo.By("updating /status")
-		var plStatusUpdated *flowcontrol.PriorityLevelConfiguration
-		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			pl, err := client.Get(ctx, plCreated.Name, metav1.GetOptions{})
-			framework.ExpectNoError(err)
-
-			plStatusToUpdate := pl.DeepCopy()
-			plStatusToUpdate.Status.Conditions = append(plStatusToUpdate.Status.Conditions, flowcontrol.PriorityLevelConfigurationCondition{
-				Type:    "StatusUpdateFailed",
-				Status:  flowcontrol.ConditionFalse,
-				Reason:  "E2E",
-				Message: "Set from an e2e test",
-			})
-			plStatusUpdated, err = client.UpdateStatus(ctx, plStatusToUpdate, metav1.UpdateOptions{})
-			return err
-		})
-		framework.ExpectNoError(err, "failed to update status of prioritylevelconfiguration %q", plCreated.Name)
-		condition = apihelpers.GetPriorityLevelConfigurationConditionByType(plStatusUpdated, flowcontrol.PriorityLevelConfigurationConditionType("StatusUpdateFailed"))
-		gomega.Expect(condition).NotTo(gomega.BeNil())
-
-		ginkgo.By("deleting")
-		err = client.Delete(ctx, plCreated.Name, metav1.DeleteOptions{})
-		framework.ExpectNoError(err)
-		_, err = client.Get(ctx, plCreated.Name, metav1.GetOptions{})
-		if !apierrors.IsNotFound(err) {
-			framework.Failf("expected 404, got %#v", err)
-		}
-
-		list, err = client.List(ctx, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-		gomega.Expect(list.Items).To(gomega.HaveLen(2), "filtered list should have 2 items")
-
-		ginkgo.By("deleting a collection")
-		err = client.DeleteCollection(ctx, metav1.DeleteOptions{}, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-
-		list, err = client.List(ctx, metav1.ListOptions{LabelSelector: label})
-		framework.ExpectNoError(err)
-		gomega.Expect(list.Items).To(gomega.BeEmpty(), "filtered list should have 0 items")
-	})
 })
 
 // createPriorityLevel creates a priority level with the provided assured
 // concurrency share.
-func createPriorityLevel(ctx context.Context, f *framework.Framework, priorityLevelName string, nominalConcurrencyShares int32) *flowcontrol.PriorityLevelConfiguration {
-	createdPriorityLevel, err := f.ClientSet.FlowcontrolV1().PriorityLevelConfigurations().Create(
-		ctx,
+func createPriorityLevel(f *framework.Framework, priorityLevelName string, nominalConcurrencyShares int32) (*flowcontrol.PriorityLevelConfiguration, func()) {
+	createdPriorityLevel, err := f.ClientSet.FlowcontrolV1beta3().PriorityLevelConfigurations().Create(
+		context.TODO(),
 		&flowcontrol.PriorityLevelConfiguration{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: priorityLevelName,
@@ -742,7 +266,7 @@ func createPriorityLevel(ctx context.Context, f *framework.Framework, priorityLe
 			Spec: flowcontrol.PriorityLevelConfigurationSpec{
 				Type: flowcontrol.PriorityLevelEnablementLimited,
 				Limited: &flowcontrol.LimitedPriorityLevelConfiguration{
-					NominalConcurrencyShares: ptr.To(nominalConcurrencyShares),
+					NominalConcurrencyShares: nominalConcurrencyShares,
 					LimitResponse: flowcontrol.LimitResponse{
 						Type: flowcontrol.LimitResponseTypeReject,
 					},
@@ -751,18 +275,18 @@ func createPriorityLevel(ctx context.Context, f *framework.Framework, priorityLe
 		},
 		metav1.CreateOptions{})
 	framework.ExpectNoError(err)
-	ginkgo.DeferCleanup(f.ClientSet.FlowcontrolV1().PriorityLevelConfigurations().Delete, priorityLevelName, metav1.DeleteOptions{})
-	return createdPriorityLevel
+	return createdPriorityLevel, func() {
+		framework.ExpectNoError(f.ClientSet.FlowcontrolV1beta3().PriorityLevelConfigurations().Delete(context.TODO(), priorityLevelName, metav1.DeleteOptions{}))
+	}
 }
 
-func getPriorityLevelNominalConcurrency(ctx context.Context, c clientset.Interface, priorityLevelName string) (int32, error) {
-	req := c.CoreV1().RESTClient().Get().AbsPath("/metrics")
-	resp, err := req.DoRaw(ctx)
+func getPriorityLevelConcurrency(c clientset.Interface, priorityLevelName string) (int32, error) {
+	resp, err := c.CoreV1().RESTClient().Get().RequestURI("/metrics").DoRaw(context.TODO())
 	if err != nil {
-		return 0, fmt.Errorf("error requesting metrics; request=%#+v, request.URL()=%s: %w", req, req.URL(), err)
+		return 0, err
 	}
 	sampleDecoder := expfmt.SampleDecoder{
-		Dec:  expfmt.NewDecoder(bytes.NewBuffer(resp), expfmt.NewFormat(expfmt.TypeTextPlain)),
+		Dec:  expfmt.NewDecoder(bytes.NewBuffer(resp), expfmt.FmtText),
 		Opts: &expfmt.DecodeOptions{},
 	}
 	for {
@@ -775,7 +299,7 @@ func getPriorityLevelNominalConcurrency(ctx context.Context, c clientset.Interfa
 			return 0, err
 		}
 		for _, metric := range v {
-			if string(metric.Metric[model.MetricNameLabel]) != nominalConcurrencyLimitMetricName {
+			if string(metric.Metric[model.MetricNameLabel]) != requestConcurrencyLimitMetricName {
 				continue
 			}
 			if string(metric.Metric[priorityLevelLabelName]) != priorityLevelName {
@@ -789,7 +313,7 @@ func getPriorityLevelNominalConcurrency(ctx context.Context, c clientset.Interfa
 
 // createFlowSchema creates a flow schema referring to a particular priority
 // level and matching the username provided.
-func createFlowSchema(ctx context.Context, f *framework.Framework, flowSchemaName string, matchingPrecedence int32, priorityLevelName string, matchingUsernames []string) *flowcontrol.FlowSchema {
+func createFlowSchema(f *framework.Framework, flowSchemaName string, matchingPrecedence int32, priorityLevelName string, matchingUsernames []string) (*flowcontrol.FlowSchema, func()) {
 	var subjects []flowcontrol.Subject
 	for _, matchingUsername := range matchingUsernames {
 		subjects = append(subjects, flowcontrol.Subject{
@@ -800,8 +324,8 @@ func createFlowSchema(ctx context.Context, f *framework.Framework, flowSchemaNam
 		})
 	}
 
-	createdFlowSchema, err := f.ClientSet.FlowcontrolV1().FlowSchemas().Create(
-		ctx,
+	createdFlowSchema, err := f.ClientSet.FlowcontrolV1beta3().FlowSchemas().Create(
+		context.TODO(),
 		&flowcontrol.FlowSchema{
 			ObjectMeta: metav1.ObjectMeta{
 				Name: flowSchemaName,
@@ -829,17 +353,18 @@ func createFlowSchema(ctx context.Context, f *framework.Framework, flowSchemaNam
 		},
 		metav1.CreateOptions{})
 	framework.ExpectNoError(err)
-	ginkgo.DeferCleanup(f.ClientSet.FlowcontrolV1().FlowSchemas().Delete, flowSchemaName, metav1.DeleteOptions{})
-	return createdFlowSchema
+	return createdFlowSchema, func() {
+		framework.ExpectNoError(f.ClientSet.FlowcontrolV1beta3().FlowSchemas().Delete(context.TODO(), flowSchemaName, metav1.DeleteOptions{}))
+	}
 }
 
 // waitForSteadyState repeatedly polls the API server to check if the newly
 // created flow schema and priority level have been seen by the APF controller
 // by checking: (1) the dangling priority level reference condition in the flow
 // schema status, and (2) metrics. The function times out after 30 seconds.
-func waitForSteadyState(ctx context.Context, f *framework.Framework, flowSchemaName string, priorityLevelName string) {
-	framework.ExpectNoError(wait.PollUntilContextTimeout(ctx, time.Second, 30*time.Second, false, func(ctx context.Context) (bool, error) {
-		fs, err := f.ClientSet.FlowcontrolV1().FlowSchemas().Get(ctx, flowSchemaName, metav1.GetOptions{})
+func waitForSteadyState(f *framework.Framework, flowSchemaName string, priorityLevelName string) {
+	framework.ExpectNoError(wait.Poll(time.Second, 30*time.Second, func() (bool, error) {
+		fs, err := f.ClientSet.FlowcontrolV1beta3().FlowSchemas().Get(context.TODO(), flowSchemaName, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
@@ -851,7 +376,7 @@ func waitForSteadyState(ctx context.Context, f *framework.Framework, flowSchemaN
 			// hasn't been achieved.
 			return false, nil
 		}
-		_, err = getPriorityLevelNominalConcurrency(ctx, f.ClientSet, priorityLevelName)
+		_, err = getPriorityLevelConcurrency(f.ClientSet, priorityLevelName)
 		if err != nil {
 			if err == errPriorityLevelNotFound {
 				return false, nil
@@ -891,7 +416,7 @@ func getFlowSchemaUID(response *http.Response) string {
 // for <loadDuration> time. The number of successfully completed requests is
 // returned.
 func uniformQPSLoadSingle(f *framework.Framework, username string, qps float64, loadDuration time.Duration) int32 {
-	var completed atomic.Int32
+	var completed int32
 	var wg sync.WaitGroup
 	ticker := time.NewTicker(time.Duration(float64(time.Second) / qps))
 	defer ticker.Stop()
@@ -911,11 +436,11 @@ func uniformQPSLoadSingle(f *framework.Framework, username string, qps float64, 
 			go func() {
 				defer wg.Done()
 				makeRequest(f, username)
-				completed.Add(1)
+				atomic.AddInt32(&completed, 1)
 			}()
 		case <-timer.C:
 			// Still in-flight requests should not contribute to the completed count.
-			totalCompleted := completed.Load()
+			totalCompleted := atomic.LoadInt32(&completed)
 			wg.Wait() // do not leak goroutines
 			return totalCompleted
 		}
@@ -927,15 +452,15 @@ func uniformQPSLoadSingle(f *framework.Framework, username string, qps float64, 
 // rate defined by <qps>. The sum of number of successfully completed requests
 // across all concurrent clients is returned.
 func uniformQPSLoadConcurrent(f *framework.Framework, username string, concurrency int32, qps float64, loadDuration time.Duration) int32 {
-	var completed atomic.Int32
+	var completed int32
 	var wg sync.WaitGroup
 	wg.Add(int(concurrency))
-	for range concurrency {
+	for i := int32(0); i < concurrency; i++ {
 		go func() {
 			defer wg.Done()
-			completed.Add(uniformQPSLoadSingle(f, username, qps, loadDuration))
+			atomic.AddInt32(&completed, uniformQPSLoadSingle(f, username, qps, loadDuration))
 		}()
 	}
 	wg.Wait()
-	return completed.Load()
+	return completed
 }

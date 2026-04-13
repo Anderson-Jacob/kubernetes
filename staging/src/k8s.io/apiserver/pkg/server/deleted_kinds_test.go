@@ -21,55 +21,61 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/davecgh/go-spew/spew"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
-	apimachineryversion "k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/apiserver/pkg/registry/rest"
-	"k8s.io/apiserver/pkg/server/resourceconfig"
-	serverstorage "k8s.io/apiserver/pkg/server/storage"
-	"k8s.io/utils/dump"
-
-	"github.com/stretchr/testify/require"
 )
 
 func Test_newResourceExpirationEvaluator(t *testing.T) {
 	tests := []struct {
 		name           string
-		currentVersion string
+		currentVersion version.Info
 		expected       resourceExpirationEvaluator
 		expectedErr    string
 	}{
 		{
-			name:           "beta",
-			currentVersion: "v1.20.0-beta.0.62+a5d22854a2ac21",
-			expected:       resourceExpirationEvaluator{currentVersion: apimachineryversion.MajorMinor(1, 20)},
+			name: "beta",
+			currentVersion: version.Info{
+				Major:      "1",
+				Minor:      "20+",
+				GitVersion: "v1.20.0-beta.0.62+a5d22854a2ac21",
+			},
+			expected: resourceExpirationEvaluator{currentMajor: 1, currentMinor: 20},
 		},
 		{
-			name:           "alpha .0",
-			currentVersion: "v1.20.0-alpha.0.62+a5d22854a2ac21",
-			expected:       resourceExpirationEvaluator{currentVersion: apimachineryversion.MajorMinor(1, 20), isAlpha: true, isAlphaZero: true},
+			name: "alpha",
+			currentVersion: version.Info{
+				Major:      "1",
+				Minor:      "20+",
+				GitVersion: "v1.20.0-alpha.0.62+a5d22854a2ac21",
+			},
+			expected: resourceExpirationEvaluator{currentMajor: 1, currentMinor: 20, isAlpha: true},
 		},
 		{
-			name:           "alpha not .0",
-			currentVersion: "v1.20.0-alpha.1.62+a5d22854a2ac21",
-			expected:       resourceExpirationEvaluator{currentVersion: apimachineryversion.MajorMinor(1, 20), isAlpha: true, isAlphaZero: false},
-		},
-
-		{
-			name:           "maintenance",
-			currentVersion: "v1.20.1",
-			expected:       resourceExpirationEvaluator{currentVersion: apimachineryversion.MajorMinor(1, 20)},
+			name: "maintenance",
+			currentVersion: version.Info{
+				Major:      "1",
+				Minor:      "20+",
+				GitVersion: "v1.20.1",
+			},
+			expected: resourceExpirationEvaluator{currentMajor: 1, currentMinor: 20},
 		},
 		{
-			name:           "no v prefix",
-			currentVersion: "1.20.1",
-			expected:       resourceExpirationEvaluator{currentVersion: apimachineryversion.MajorMinor(1, 20)},
+			name: "bad",
+			currentVersion: version.Info{
+				Major:      "1",
+				Minor:      "20something+",
+				GitVersion: "v1.20.1",
+			},
+			expectedErr: `strconv.ParseInt: parsing "20something": invalid syntax`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			actual, actualErr := NewResourceExpirationEvaluator(apimachineryversion.MustParse(tt.currentVersion))
+			actual, actualErr := NewResourceExpirationEvaluator(tt.currentVersion)
 
 			checkErr(t, actualErr, tt.expectedErr)
 			if actualErr != nil {
@@ -84,13 +90,36 @@ func Test_newResourceExpirationEvaluator(t *testing.T) {
 	}
 }
 
-type defaultObj struct {
+func storageRemovedIn(major, minor int) removedInStorage {
+	return removedInStorage{major: major, minor: minor}
 }
 
-func (r *defaultObj) GetObjectKind() schema.ObjectKind {
+func storageNeverRemoved() removedInStorage {
+	return removedInStorage{neverRemoved: true}
+}
+
+type removedInStorage struct {
+	major, minor int
+	neverRemoved bool
+}
+
+func (r removedInStorage) New() runtime.Object {
+	if r.neverRemoved {
+		return neverRemovedObj{}
+	}
+	return removedInObj{major: r.major, minor: r.minor}
+}
+
+func (r removedInStorage) Destroy() {
+}
+
+type neverRemovedObj struct {
+}
+
+func (r neverRemovedObj) GetObjectKind() schema.ObjectKind {
 	panic("don't do this")
 }
-func (r *defaultObj) DeepCopyObject() runtime.Object {
+func (r neverRemovedObj) DeepCopyObject() runtime.Object {
 	panic("don't do this either")
 }
 
@@ -98,85 +127,17 @@ type removedInObj struct {
 	major, minor int
 }
 
-func (r *removedInObj) GetObjectKind() schema.ObjectKind {
+func (r removedInObj) GetObjectKind() schema.ObjectKind {
 	panic("don't do this")
 }
-func (r *removedInObj) DeepCopyObject() runtime.Object {
+func (r removedInObj) DeepCopyObject() runtime.Object {
 	panic("don't do this either")
 }
-func (r *removedInObj) APILifecycleRemoved() (major, minor int) {
+func (r removedInObj) APILifecycleRemoved() (major, minor int) {
 	return r.major, r.minor
 }
 
-type IntroducedInObj struct {
-	major, minor int
-}
-
-func (r *IntroducedInObj) GetObjectKind() schema.ObjectKind {
-	panic("don't do this")
-}
-func (r *IntroducedInObj) DeepCopyObject() runtime.Object {
-	panic("don't do this either")
-}
-func (r *IntroducedInObj) APILifecycleIntroduced() (major, minor int) {
-	return r.major, r.minor
-}
-
-type introducedAndRemovedInObj struct {
-	majorIntroduced, minorIntroduced int
-	majorRemoved, minorRemoved       int
-}
-
-func (r *introducedAndRemovedInObj) GetObjectKind() schema.ObjectKind {
-	panic("don't do this")
-}
-func (r *introducedAndRemovedInObj) DeepCopyObject() runtime.Object {
-	panic("don't do this either")
-}
-func (r *introducedAndRemovedInObj) APILifecycleIntroduced() (major, minor int) {
-	return r.majorIntroduced, r.minorIntroduced
-}
-func (r *introducedAndRemovedInObj) APILifecycleRemoved() (major, minor int) {
-	return r.majorRemoved, r.minorRemoved
-}
-
-func storageRemovedIn(major, minor int) *introducedAndRemovedInStorage {
-	return &introducedAndRemovedInStorage{majorRemoved: major, minorRemoved: minor}
-}
-
-func storageNeverRemoved() *introducedAndRemovedInStorage {
-	return &introducedAndRemovedInStorage{}
-}
-
-func storageIntroducedIn(major, minor int) *introducedAndRemovedInStorage {
-	return &introducedAndRemovedInStorage{majorIntroduced: major, minorIntroduced: minor}
-}
-
-func storageIntroducedAndRemovedIn(majorIntroduced, minorIntroduced, majorRemoved, minorRemoved int) *introducedAndRemovedInStorage {
-	return &introducedAndRemovedInStorage{majorIntroduced: majorIntroduced, minorIntroduced: minorIntroduced, majorRemoved: majorRemoved, minorRemoved: minorRemoved}
-}
-
-type introducedAndRemovedInStorage struct {
-	majorIntroduced, minorIntroduced int
-	majorRemoved, minorRemoved       int
-}
-
-func (r *introducedAndRemovedInStorage) New() runtime.Object {
-	if r.majorIntroduced == 0 && r.minorIntroduced == 0 && r.majorRemoved == 0 && r.minorRemoved == 0 {
-		return &defaultObj{}
-	}
-	if r.majorIntroduced == 0 && r.minorIntroduced == 0 {
-		return &removedInObj{major: r.majorRemoved, minor: r.minorRemoved}
-	}
-	if r.majorRemoved == 0 && r.minorRemoved == 0 {
-		return &IntroducedInObj{major: r.majorIntroduced, minor: r.minorIntroduced}
-	}
-	return &introducedAndRemovedInObj{majorIntroduced: r.majorIntroduced, minorIntroduced: r.minorIntroduced, majorRemoved: r.majorRemoved, minorRemoved: r.minorRemoved}
-}
-
-func (r *introducedAndRemovedInStorage) Destroy() {}
-
-func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
+func Test_resourceExpirationEvaluator_shouldServe(t *testing.T) {
 	tests := []struct {
 		name                        string
 		resourceExpirationEvaluator resourceExpirationEvaluator
@@ -186,7 +147,8 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "removed-in-curr",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
+				currentMajor: 1,
+				currentMinor: 20,
 			},
 			restStorage: storageRemovedIn(1, 20),
 			expected:    false,
@@ -194,7 +156,8 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "removed-in-curr-but-deferred",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                 apimachineryversion.MajorMinor(1, 20),
+				currentMajor:                   1,
+				currentMinor:                   20,
 				serveRemovedAPIsOneMoreRelease: true,
 			},
 			restStorage: storageRemovedIn(1, 20),
@@ -203,8 +166,9 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "removed-in-curr-but-alpha",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-				isAlpha:        true,
+				currentMajor: 1,
+				currentMinor: 20,
+				isAlpha:      true,
 			},
 			restStorage: storageRemovedIn(1, 20),
 			expected:    true,
@@ -212,7 +176,8 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "removed-in-curr-but-alpha-but-strict",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:               apimachineryversion.MajorMinor(1, 20),
+				currentMajor:                 1,
+				currentMinor:                 20,
 				isAlpha:                      true,
 				strictRemovedHandlingInAlpha: true,
 			},
@@ -220,20 +185,10 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 			expected:    false,
 		},
 		{
-			name: "removed-in-curr-but-alpha-but-strict-and-alpha-zero",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:               apimachineryversion.MajorMinor(1, 20),
-				isAlpha:                      true,
-				isAlphaZero:                  true,
-				strictRemovedHandlingInAlpha: true,
-			},
-			restStorage: storageRemovedIn(1, 20),
-			expected:    true,
-		},
-		{
 			name: "removed-in-prev-deferral-does-not-help",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                 apimachineryversion.MajorMinor(1, 21),
+				currentMajor:                   1,
+				currentMinor:                   21,
 				serveRemovedAPIsOneMoreRelease: true,
 			},
 			restStorage: storageRemovedIn(1, 20),
@@ -242,7 +197,8 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "removed-in-prev-major",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                 apimachineryversion.MajorMinor(2, 20),
+				currentMajor:                   2,
+				currentMinor:                   20,
 				serveRemovedAPIsOneMoreRelease: true,
 			},
 			restStorage: storageRemovedIn(1, 20),
@@ -251,7 +207,8 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "removed-in-future",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
+				currentMajor: 1,
+				currentMinor: 20,
 			},
 			restStorage: storageRemovedIn(1, 21),
 			expected:    true,
@@ -259,7 +216,8 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 		{
 			name: "never-removed",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
+				currentMajor: 1,
+				currentMinor: 20,
 			},
 			restStorage: storageNeverRemoved(),
 			expected:    true,
@@ -268,9 +226,9 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			gv := schema.GroupVersion{Group: "mygroup", Version: "myversion"}
-			convertor := &dummyConvertor{prioritizedVersions: []schema.GroupVersion{gv}}
-			if actual := tt.resourceExpirationEvaluator.isNotRemoved(gv, convertor, tt.restStorage); actual != tt.expected {
-				t.Errorf("isRemoved() = %v, want %v", actual, tt.expected)
+			convertor := &dummyConvertor{}
+			if actual := tt.resourceExpirationEvaluator.shouldServe(gv, convertor, tt.restStorage); actual != tt.expected {
+				t.Errorf("shouldServe() = %v, want %v", actual, tt.expected)
 			}
 			if !reflect.DeepEqual(convertor.called, gv) {
 				t.Errorf("expected converter to be called with %#v, got %#v", gv, convertor.called)
@@ -280,29 +238,12 @@ func Test_resourceExpirationEvaluator_isNotRemoved(t *testing.T) {
 }
 
 type dummyConvertor struct {
-	called              runtime.GroupVersioner
-	prioritizedVersions []schema.GroupVersion
+	called runtime.GroupVersioner
 }
 
 func (d *dummyConvertor) ConvertToVersion(in runtime.Object, gv runtime.GroupVersioner) (runtime.Object, error) {
 	d.called = gv
 	return in, nil
-}
-
-func (d *dummyConvertor) PrioritizedVersionsForGroup(group string) []schema.GroupVersion {
-	return d.prioritizedVersions
-}
-
-func (d *dummyConvertor) IsGroupRegistered(group string) bool {
-	return true
-}
-
-func (d *dummyConvertor) IsVersionRegistered(v schema.GroupVersion) bool {
-	return true
-}
-
-func (d *dummyConvertor) PrioritizedVersionsAllGroups() []schema.GroupVersion {
-	return d.prioritizedVersions
 }
 
 func checkErr(t *testing.T, actual error, expected string) {
@@ -319,7 +260,6 @@ func checkErr(t *testing.T, actual error, expected string) {
 }
 
 func Test_removeDeletedKinds(t *testing.T) {
-	groupName := "group.name"
 	tests := []struct {
 		name                         string
 		resourceExpirationEvaluator  resourceExpirationEvaluator
@@ -329,7 +269,8 @@ func Test_removeDeletedKinds(t *testing.T) {
 		{
 			name: "remove-one-of-two",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
+				currentMajor: 1,
+				currentMinor: 20,
 			},
 			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
 				"v1": {
@@ -346,7 +287,8 @@ func Test_removeDeletedKinds(t *testing.T) {
 		{
 			name: "remove-nested-not-expired",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
+				currentMajor: 1,
+				currentMinor: 20,
 			},
 			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
 				"v1": {
@@ -364,7 +306,8 @@ func Test_removeDeletedKinds(t *testing.T) {
 		{
 			name: "remove-all-of-version",
 			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
+				currentMajor: 1,
+				currentMinor: 20,
 			},
 			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
 				"v1": {
@@ -384,1166 +327,10 @@ func Test_removeDeletedKinds(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			convertor := &dummyConvertor{prioritizedVersions: []schema.GroupVersion{
-				{Group: groupName, Version: "v2"}, {Group: groupName, Version: "v1"}}}
-			tt.resourceExpirationEvaluator.removeDeletedKinds(groupName, convertor, tt.versionedResourcesStorageMap)
+			convertor := &dummyConvertor{}
+			tt.resourceExpirationEvaluator.RemoveDeletedKinds("group.name", convertor, tt.versionedResourcesStorageMap)
 			if !reflect.DeepEqual(tt.expectedStorage, tt.versionedResourcesStorageMap) {
-				t.Fatal(dump.Pretty(tt.versionedResourcesStorageMap))
-			}
-		})
-	}
-}
-
-func Test_removeUnIntroducedKinds(t *testing.T) {
-	groupName := "group.name"
-	resource1 := "resource1"
-	resource2 := "resource2"
-	tests := []struct {
-		name                         string
-		resourceExpirationEvaluator  resourceExpirationEvaluator
-		runtimeConfig                map[string]string
-		expectErr                    bool
-		versionedResourcesStorageMap map[string]map[string]rest.Storage
-		expectedStorage              map[string]map[string]rest.Storage
-	}{
-		{
-			name: "remove-future-version",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 21),
-			},
-			runtimeConfig: map[string]string{
-				"api/beta":             "true",
-				groupName + "/v2beta1": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-			},
-		},
-		{
-			name: "missing-introduced-version",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageRemovedIn(1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageRemovedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-ga-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 19),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-alpha-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-beta1-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 21),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-new-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 22),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-enable-future-version-err",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			expectErr: true,
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-enable-future-resource-err",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2/resource2": "true",
-			},
-			expectErr: true,
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-emulation-forward-compatible-beta2-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-emulation-forward-compatible-beta2-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2/resource2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-runtime-config-beta2-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectErr: true,
-		},
-		{
-			name: "both-runtime-config-and-emulation-forward-compatible-runtime-config-beta2-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible:              true,
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "both-runtime-config-and-emulation-forward-compatible-runtime-config-alpha-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 19),
-				runtimeConfigEmulationForwardCompatible: true,
-				emulationForwardCompatible:              true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2alpha1": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 19),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-					resource2: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 19),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-					resource2: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "both-runtime-config-and-emulation-forward-compatible-runtime-config-alpha-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 19),
-				runtimeConfigEmulationForwardCompatible: true,
-				emulationForwardCompatible:              true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2alpha1/resource2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 19),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-					resource2: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 19),
-				},
-				"v2alpha1": {
-					resource2: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-beta1-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 21),
-				emulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta1": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-beta1-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 21),
-				emulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta1/resource2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "both-runtime-config-and-emulation-forward-compatible-runtime-config-beta1-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible:              true,
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta1": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "both-runtime-config-and-emulation-forward-compatible-runtime-config-beta1-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible:              true,
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta1/resource2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource2: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resourceConfig := serverstorage.NewResourceConfig()
-			convertor := &dummyConvertor{prioritizedVersions: []schema.GroupVersion{
-				{Group: groupName, Version: "v2"}, {Group: groupName, Version: "v1"},
-				{Group: groupName, Version: "v2beta1"},
-				{Group: groupName, Version: "v2beta2"},
-				{Group: groupName, Version: "v2alpha1"}}}
-			resourceConfig.EnableVersions(convertor.PrioritizedVersionsForGroup(groupName)...)
-			resourceConfig, err := resourceconfig.MergeAPIResourceConfigs(resourceConfig, tt.runtimeConfig, convertor)
-			require.NoError(t, err)
-			err = tt.resourceExpirationEvaluator.removeUnintroducedKinds(groupName, convertor, tt.versionedResourcesStorageMap, resourceConfig)
-			if tt.expectErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			if !reflect.DeepEqual(tt.expectedStorage, tt.versionedResourcesStorageMap) {
-				t.Fatal(dump.Pretty(tt.versionedResourcesStorageMap))
-			}
-		})
-	}
-}
-
-func Test_RemoveUnavailableKinds(t *testing.T) {
-	groupName := "group.name"
-	resource1 := "resource1"
-	resource2 := "resource2"
-	tests := []struct {
-		name                         string
-		resourceExpirationEvaluator  resourceExpirationEvaluator
-		runtimeConfig                map[string]string
-		expectErr                    bool
-		versionedResourcesStorageMap map[string]map[string]rest.Storage
-		expectedStorage              map[string]map[string]rest.Storage
-	}{
-		{
-			name: "remove-future-version",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 21),
-			},
-			runtimeConfig: map[string]string{
-				"api/beta":             "true",
-				groupName + "/v2beta1": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-			},
-		},
-		{
-			name: "missing-introduced-version",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageRemovedIn(1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageRemovedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-ga-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 19),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-alpha-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 18),
-				},
-				"v2alpha1": {
-					resource1: storageIntroducedAndRemovedIn(1, 20, 1, 21),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-beta1-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 21),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-new-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 22),
-				emulationForwardCompatible: true,
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-enable-future-version-err",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			expectErr: true,
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-enable-future-resource-err",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion: apimachineryversion.MajorMinor(1, 20),
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2/resource2": "true",
-			},
-			expectErr: true,
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-emulation-forward-compatible-beta2-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-			},
-		},
-		{
-			name: "runtime-config-emulation-forward-compatible-beta2-resource",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2/resource2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-runtime-config-beta2-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectErr: true,
-		},
-		{
-			name: "both-runtime-config-and-emulation-forward-compatible-runtime-config-beta2-api",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:                          apimachineryversion.MajorMinor(1, 20),
-				emulationForwardCompatible:              true,
-				runtimeConfigEmulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-		{
-			name: "emulation-forward-compatible-runtime-config-beta2-api-resource1-ok",
-			resourceExpirationEvaluator: resourceExpirationEvaluator{
-				currentVersion:             apimachineryversion.MajorMinor(1, 21),
-				emulationForwardCompatible: true,
-			},
-			runtimeConfig: map[string]string{
-				groupName + "/v2beta2": "true",
-			},
-			versionedResourcesStorageMap: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-					resource2: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-					resource2: storageIntroducedIn(1, 23),
-				},
-			},
-			expectedStorage: map[string]map[string]rest.Storage{
-				"v1": {
-					resource1: storageIntroducedIn(1, 20),
-				},
-				"v2beta1": {
-					resource1: storageIntroducedAndRemovedIn(1, 21, 1, 22),
-				},
-				"v2beta2": {
-					resource1: storageIntroducedAndRemovedIn(1, 22, 1, 23),
-				},
-				"v2": {
-					resource1: storageIntroducedIn(1, 23),
-				},
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resourceConfig := serverstorage.NewResourceConfig()
-			convertor := &dummyConvertor{prioritizedVersions: []schema.GroupVersion{
-				{Group: groupName, Version: "v2"}, {Group: groupName, Version: "v1"},
-				{Group: groupName, Version: "v2beta2"}, {Group: groupName, Version: "v2beta1"},
-				{Group: groupName, Version: "v2alpha1"}}}
-			resourceConfig.EnableVersions(convertor.PrioritizedVersionsForGroup(groupName)...)
-			resourceConfig, err := resourceconfig.MergeAPIResourceConfigs(resourceConfig, tt.runtimeConfig, convertor)
-			require.NoError(t, err)
-			err = tt.resourceExpirationEvaluator.RemoveUnavailableKinds(groupName, convertor, tt.versionedResourcesStorageMap, resourceConfig)
-			if tt.expectErr {
-				require.Error(t, err)
-				return
-			}
-			require.NoError(t, err)
-			if !reflect.DeepEqual(tt.expectedStorage, tt.versionedResourcesStorageMap) {
-				t.Fatal(dump.Pretty(tt.versionedResourcesStorageMap))
+				t.Fatal(spew.Sdump(tt.versionedResourcesStorageMap))
 			}
 		})
 	}

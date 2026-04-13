@@ -26,42 +26,23 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
-	"time"
-
-	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/component-base/logs/kube-log-runner/internal/logrotation"
 )
-
-type OpenFunc func(filePath string, flushInterval time.Duration, maxSize int64, maxAge time.Duration) (io.WriteCloser, error)
 
 var (
-	flushInterval  *time.Duration
-	logFilePath    *string
-	logFileSize    *resource.QuantityValue
-	logFileAge     *time.Duration
-	alsoToStdOut   *bool
-	redirectStderr *bool
+	logFilePath    = flag.String("log-file", "", "If non-empty, save stdout to this file")
+	alsoToStdOut   = flag.Bool("also-stdout", false, "useful with log-file, log to standard output as well as the log file")
+	redirectStderr = flag.Bool("redirect-stderr", true, "treat stderr same as stdout")
 )
 
-func initFlags() {
-	logFileSize = &resource.QuantityValue{}
-	flushInterval = flag.Duration("flush-interval", 0, "interval to flush log file to disk, default value 0, if non-zero, flush log file every interval")
-	logFilePath = flag.String("log-file", "", "If non-empty, save stdout to this file")
-	flag.Var(logFileSize, "log-file-size", "useful with log-file, in format of resource.quantity, default value 0, if non-zero, rotate log file when it reaches this size")
-	logFileAge = flag.Duration("log-file-age", 0, "useful with log-file-size, in format of timeDuration, if non-zero, remove log files older than this duration")
-	alsoToStdOut = flag.Bool("also-stdout", false, "useful with log-file, log to standard output as well as the log file")
-	redirectStderr = flag.Bool("redirect-stderr", true, "treat stderr same as stdout")
-}
-
 func main() {
-	initFlags()
 	flag.Parse()
 
-	if err := configureAndRun(logrotation.Open); err != nil {
+	if err := configureAndRun(); err != nil {
 		log.Fatal(err)
 	}
 }
-func configureAndRun(open OpenFunc) error {
+
+func configureAndRun() error {
 	var (
 		outputStream io.Writer = os.Stdout
 		errStream    io.Writer = os.Stderr
@@ -72,19 +53,8 @@ func configureAndRun(open OpenFunc) error {
 		return fmt.Errorf("not enough arguments to run")
 	}
 
-	maxSize := logFileSize.Value()
-	if maxSize < 0 {
-		return fmt.Errorf("log-file-size must be non-negative quantity")
-	}
-
-	// Check the time.duration is not negative
-	if *logFileAge < 0 {
-		return fmt.Errorf("log-file-age must be non-negative")
-	}
-
 	if logFilePath != nil && *logFilePath != "" {
-		logFile, err := open(*logFilePath, *flushInterval, maxSize, *logFileAge)
-
+		logFile, err := os.OpenFile(*logFilePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
 			return fmt.Errorf("failed to create log file %v: %w", *logFilePath, err)
 		}
@@ -125,10 +95,10 @@ func configureAndRun(open OpenFunc) error {
 // cmdInfo generates a useful look at what the command is for printing/debug.
 func cmdInfo(cmd *exec.Cmd) string {
 	return fmt.Sprintf(
-		`Command env: (enable-flush=%v, log-file=%v, log-file-size=%v, log-file-age=%v, also-stdout=%v, redirect-stderr=%v)
+		`Command env: (log-file=%v, also-stdout=%v, redirect-stderr=%v)
 Run from directory: %v
 Executable path: %v
-Args (comma-delimited): %v`, *flushInterval, *logFilePath, logFileSize.Value(), *logFileAge, *alsoToStdOut, *redirectStderr,
+Args (comma-delimited): %v`, *logFilePath, *alsoToStdOut, *redirectStderr,
 		cmd.Dir, cmd.Path, strings.Join(cmd.Args, ","),
 	)
 }

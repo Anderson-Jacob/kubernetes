@@ -1,4 +1,5 @@
 //go:build !linux
+// +build !linux
 
 /*
 Copyright 2015 The Kubernetes Authors.
@@ -18,12 +19,9 @@ limitations under the License.
 
 package app
 
-import (
-	"context"
-	"errors"
-)
+import "errors"
 
-func watchForLockfileContention(ctx context.Context, path string, done chan struct{}) error {
+func watchForLockfileContention(path string, done chan struct{}) error {
 	return errors.New("kubelet unsupported in this build")
 }
 

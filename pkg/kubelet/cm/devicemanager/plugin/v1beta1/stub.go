@@ -20,11 +20,10 @@ import (
 	"context"
 	"net"
 	"os"
-	"path/filepath"
+	"path"
 	"sync"
 	"time"
 
-	"github.com/fsnotify/fsnotify"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
@@ -54,66 +53,43 @@ type Stub struct {
 	// getPreferredAllocFunc is used for handling getPreferredAllocation request
 	getPreferredAllocFunc stubGetPreferredAllocFunc
 
-	// registerControlFunc is used for controlling auto-registration of requests
-	registerControlFunc stubRegisterControlFunc
-
 	registrationStatus chan watcherapi.RegistrationStatus // for testing
 	endpoint           string                             // for testing
 
-	kubeletRestartWatcher *fsnotify.Watcher
-
-	pluginapi.UnsafeDevicePluginServer
-	watcherapi.UnsafeRegistrationServer
 }
 
 // stubGetPreferredAllocFunc is the function called when a getPreferredAllocation request is received from Kubelet
-type stubGetPreferredAllocFunc func(r *pluginapi.PreferredAllocationRequest, devs map[string]*pluginapi.Device) (*pluginapi.PreferredAllocationResponse, error)
+type stubGetPreferredAllocFunc func(r *pluginapi.PreferredAllocationRequest, devs map[string]pluginapi.Device) (*pluginapi.PreferredAllocationResponse, error)
 
-func defaultGetPreferredAllocFunc(r *pluginapi.PreferredAllocationRequest, devs map[string]*pluginapi.Device) (*pluginapi.PreferredAllocationResponse, error) {
+func defaultGetPreferredAllocFunc(r *pluginapi.PreferredAllocationRequest, devs map[string]pluginapi.Device) (*pluginapi.PreferredAllocationResponse, error) {
 	var response pluginapi.PreferredAllocationResponse
 
 	return &response, nil
 }
 
 // stubAllocFunc is the function called when an allocation request is received from Kubelet
-type stubAllocFunc func(r *pluginapi.AllocateRequest, devs map[string]*pluginapi.Device) (*pluginapi.AllocateResponse, error)
+type stubAllocFunc func(r *pluginapi.AllocateRequest, devs map[string]pluginapi.Device) (*pluginapi.AllocateResponse, error)
 
-func defaultAllocFunc(r *pluginapi.AllocateRequest, devs map[string]*pluginapi.Device) (*pluginapi.AllocateResponse, error) {
+func defaultAllocFunc(r *pluginapi.AllocateRequest, devs map[string]pluginapi.Device) (*pluginapi.AllocateResponse, error) {
 	var response pluginapi.AllocateResponse
 
 	return &response, nil
 }
 
-// stubRegisterControlFunc is the function called when a registration request is received from Kubelet
-type stubRegisterControlFunc func() bool
-
-func defaultRegisterControlFunc() bool {
-	return true
-}
-
 // NewDevicePluginStub returns an initialized DevicePlugin Stub.
-func NewDevicePluginStub(logger klog.Logger, devs []*pluginapi.Device, socket string, name string, preStartContainerFlag bool, getPreferredAllocationFlag bool) *Stub {
-
-	watcher, err := fsnotify.NewWatcher()
-	if err != nil {
-		logger.Error(err, "Watcher creation failed")
-		panic(err)
-	}
-
+func NewDevicePluginStub(devs []*pluginapi.Device, socket string, name string, preStartContainerFlag bool, getPreferredAllocationFlag bool) *Stub {
 	return &Stub{
 		devs:                       devs,
 		socket:                     socket,
 		resourceName:               name,
 		preStartContainerFlag:      preStartContainerFlag,
 		getPreferredAllocationFlag: getPreferredAllocationFlag,
-		registerControlFunc:        defaultRegisterControlFunc,
 
 		stop:   make(chan interface{}),
 		update: make(chan []*pluginapi.Device),
 
 		allocFunc:             defaultAllocFunc,
 		getPreferredAllocFunc: defaultGetPreferredAllocFunc,
-		kubeletRestartWatcher: watcher,
 	}
 }
 
@@ -127,16 +103,9 @@ func (m *Stub) SetAllocFunc(f stubAllocFunc) {
 	m.allocFunc = f
 }
 
-// SetRegisterControlFunc sets RegisterControlFunc of the device plugin
-func (m *Stub) SetRegisterControlFunc(f stubRegisterControlFunc) {
-	m.registerControlFunc = f
-}
-
 // Start starts the gRPC server of the device plugin. Can only
 // be called once.
-func (m *Stub) Start(ctx context.Context) error {
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting device plugin server")
+func (m *Stub) Start() error {
 	err := m.cleanup()
 	if err != nil {
 		return err
@@ -152,23 +121,15 @@ func (m *Stub) Start(ctx context.Context) error {
 	pluginapi.RegisterDevicePluginServer(m.server, m)
 	watcherapi.RegisterRegistrationServer(m.server, m)
 
-	err = m.kubeletRestartWatcher.Add(filepath.Dir(m.socket))
-	if err != nil {
-		logger.Error(err, "Failed to add watch", "devicePluginPath", pluginapi.DevicePluginPath)
-		return err
-	}
-
 	go func() {
 		defer m.wg.Done()
-		if err = m.server.Serve(sock); err != nil {
-			logger.Error(err, "Error while serving device plugin registration grpc server")
-		}
+		m.server.Serve(sock)
 	}()
 
 	var lastDialErr error
 	wait.PollImmediate(1*time.Second, 10*time.Second, func() (bool, error) {
 		var conn *grpc.ClientConn
-		_, conn, lastDialErr = dial(ctx, m.socket)
+		_, conn, lastDialErr = dial(m.socket)
 		if lastDialErr != nil {
 			return false, nil
 		}
@@ -179,33 +140,17 @@ func (m *Stub) Start(ctx context.Context) error {
 		return lastDialErr
 	}
 
-	logger.Info("Starting to serve on socket", "socket", m.socket)
+	klog.InfoS("Starting to serve on socket", "socket", m.socket)
 	return nil
-}
-
-func (m *Stub) Restart(ctx context.Context) error {
-	klog.FromContext(ctx).Info("Restarting Device Plugin server")
-	if m.server == nil {
-		return nil
-	}
-
-	m.server.Stop()
-	m.server = nil
-
-	return m.Start(ctx)
 }
 
 // Stop stops the gRPC server. Can be called without a prior Start
 // and more than once. Not safe to be called concurrently by different
 // goroutines!
-func (m *Stub) Stop(logger klog.Logger) error {
-	logger.Info("Stopping device plugin server")
+func (m *Stub) Stop() error {
 	if m.server == nil {
 		return nil
 	}
-
-	m.kubeletRestartWatcher.Close()
-
 	m.server.Stop()
 	m.wg.Wait()
 	m.server = nil
@@ -214,50 +159,9 @@ func (m *Stub) Stop(logger klog.Logger) error {
 	return m.cleanup()
 }
 
-func (m *Stub) Watch(ctx context.Context, kubeletEndpoint, resourceName, pluginSockDir string) {
-	logger := klog.FromContext(ctx)
-	for {
-		select {
-		// Detect a kubelet restart by watching for a newly created
-		// 'pluginapi.KubeletSocket' file. When this occurs, restart
-		// the device plugin server
-		case event := <-m.kubeletRestartWatcher.Events:
-			if event.Name == kubeletEndpoint && event.Op&fsnotify.Create == fsnotify.Create {
-				logger.Info("inotify: file created, restarting", "kubeletEndpoint", kubeletEndpoint)
-				var lastErr error
-
-				err := wait.PollUntilContextTimeout(ctx, 10*time.Second, 2*time.Minute, false, func(context.Context) (done bool, err error) {
-					restartErr := m.Restart(ctx)
-					if restartErr == nil {
-						return true, nil
-					}
-					logger.Error(restartErr, "Retrying after error")
-					lastErr = restartErr
-					return false, nil
-				})
-				if err != nil {
-					logger.Error(err, "Unable to restart server: wait timed out", "lastErr", lastErr.Error())
-					panic(err)
-				}
-
-				if ok := m.registerControlFunc(); ok {
-					if err := m.Register(ctx, kubeletEndpoint, resourceName, pluginSockDir); err != nil {
-						logger.Error(err, "Unable to register to kubelet")
-						panic(err)
-					}
-				}
-			}
-
-		// Watch for any other fs errors and log them.
-		case err := <-m.kubeletRestartWatcher.Errors:
-			logger.Error(err, "inotify error")
-		}
-	}
-}
-
 // GetInfo is the RPC which return pluginInfo
 func (m *Stub) GetInfo(ctx context.Context, req *watcherapi.InfoRequest) (*watcherapi.PluginInfo, error) {
-	klog.FromContext(ctx).Info("GetInfo")
+	klog.InfoS("GetInfo")
 	return &watcherapi.PluginInfo{
 		Type:              watcherapi.DevicePlugin,
 		Name:              m.resourceName,
@@ -267,33 +171,28 @@ func (m *Stub) GetInfo(ctx context.Context, req *watcherapi.InfoRequest) (*watch
 
 // NotifyRegistrationStatus receives the registration notification from watcher
 func (m *Stub) NotifyRegistrationStatus(ctx context.Context, status *watcherapi.RegistrationStatus) (*watcherapi.RegistrationStatusResponse, error) {
-	logger := klog.FromContext(ctx)
 	if m.registrationStatus != nil {
 		m.registrationStatus <- *status
 	}
 	if !status.PluginRegistered {
-		logger.Info("Registration failed", "err", status.Error)
+		klog.InfoS("Registration failed", "err", status.Error)
 	}
 	return &watcherapi.RegistrationStatusResponse{}, nil
 }
 
 // Register registers the device plugin for the given resourceName with Kubelet.
-func (m *Stub) Register(ctx context.Context, kubeletEndpoint, resourceName string, pluginSockDir string) error {
-	logger := klog.FromContext(ctx)
-	logger.Info("Register", "kubeletEndpoint", kubeletEndpoint, "resourceName", resourceName, "socket", pluginSockDir)
-
+func (m *Stub) Register(kubeletEndpoint, resourceName string, pluginSockDir string) error {
 	if pluginSockDir != "" {
 		if _, err := os.Stat(pluginSockDir + "DEPRECATION"); err == nil {
-			logger.Info("Deprecation file found. Skip registration")
+			klog.InfoS("Deprecation file found. Skip registration")
 			return nil
 		}
 	}
-	logger.Info("Deprecation file not found. Invoke registration")
-	ctxDial, cancel := context.WithTimeout(ctx, 10*time.Second)
+	klog.InfoS("Deprecation file not found. Invoke registration")
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	//nolint:staticcheck // SA1019: grpc.DialContext is deprecated: use NewClient instead.
-	conn, err := grpc.DialContext(ctxDial, kubeletEndpoint,
+	conn, err := grpc.DialContext(ctx, kubeletEndpoint,
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithBlock(),
 		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
@@ -306,7 +205,7 @@ func (m *Stub) Register(ctx context.Context, kubeletEndpoint, resourceName strin
 	client := pluginapi.NewRegistrationClient(conn)
 	reqt := &pluginapi.RegisterRequest{
 		Version:      pluginapi.Version,
-		Endpoint:     filepath.Base(m.socket),
+		Endpoint:     path.Base(m.socket),
 		ResourceName: resourceName,
 		Options: &pluginapi.DevicePluginOptions{
 			PreStartRequired:                m.preStartContainerFlag,
@@ -314,14 +213,7 @@ func (m *Stub) Register(ctx context.Context, kubeletEndpoint, resourceName strin
 		},
 	}
 
-	_, err = client.Register(ctx, reqt)
-	if err != nil {
-		// Stop server
-		m.server.Stop()
-		logger.Error(err, "Client unable to register to kubelet")
-		return err
-	}
-	logger.Info("Device Plugin registered with the Kubelet")
+	_, err = client.Register(context.Background(), reqt)
 	return err
 }
 
@@ -336,15 +228,13 @@ func (m *Stub) GetDevicePluginOptions(ctx context.Context, e *pluginapi.Empty) (
 
 // PreStartContainer resets the devices received
 func (m *Stub) PreStartContainer(ctx context.Context, r *pluginapi.PreStartContainerRequest) (*pluginapi.PreStartContainerResponse, error) {
-	klog.FromContext(ctx).Info("PreStartContainer", "request", r)
+	klog.InfoS("PreStartContainer", "request", r)
 	return &pluginapi.PreStartContainerResponse{}, nil
 }
 
 // ListAndWatch lists devices and update that list according to the Update call
 func (m *Stub) ListAndWatch(e *pluginapi.Empty, s pluginapi.DevicePlugin_ListAndWatchServer) error {
-	// Use klog.TODO() because we currently do not have a proper logger to pass in.
-	// Replace this with an appropriate context when refactoring this function to accept a logger parameter.
-	klog.TODO().Info("ListAndWatch")
+	klog.InfoS("ListAndWatch")
 
 	s.Send(&pluginapi.ListAndWatchResponse{Devices: m.devs})
 
@@ -365,12 +255,12 @@ func (m *Stub) Update(devs []*pluginapi.Device) {
 
 // GetPreferredAllocation gets the preferred allocation from a set of available devices
 func (m *Stub) GetPreferredAllocation(ctx context.Context, r *pluginapi.PreferredAllocationRequest) (*pluginapi.PreferredAllocationResponse, error) {
-	klog.FromContext(ctx).Info("GetPreferredAllocation", "request", r)
+	klog.InfoS("GetPreferredAllocation", "request", r)
 
-	devs := make(map[string]*pluginapi.Device)
+	devs := make(map[string]pluginapi.Device)
 
 	for _, dev := range m.devs {
-		devs[dev.ID] = dev
+		devs[dev.ID] = *dev
 	}
 
 	return m.getPreferredAllocFunc(r, devs)
@@ -378,12 +268,12 @@ func (m *Stub) GetPreferredAllocation(ctx context.Context, r *pluginapi.Preferre
 
 // Allocate does a mock allocation
 func (m *Stub) Allocate(ctx context.Context, r *pluginapi.AllocateRequest) (*pluginapi.AllocateResponse, error) {
-	klog.FromContext(ctx).Info("Allocate", "request", r)
+	klog.InfoS("Allocate", "request", r)
 
-	devs := make(map[string]*pluginapi.Device)
+	devs := make(map[string]pluginapi.Device)
 
 	for _, dev := range m.devs {
-		devs[dev.ID] = dev
+		devs[dev.ID] = *dev
 	}
 
 	return m.allocFunc(r, devs)

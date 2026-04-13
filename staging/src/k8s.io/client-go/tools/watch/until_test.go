@@ -19,7 +19,6 @@ package watch
 import (
 	"context"
 	"errors"
-	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -116,7 +115,7 @@ func TestUntilMultipleConditionsFail(t *testing.T) {
 	defer cancel()
 
 	lastEvent, err := UntilWithoutRetry(ctx, fw, conditions...)
-	if !wait.Interrupted(err) {
+	if err != wait.ErrWaitTimeout {
 		t.Fatalf("expected ErrWaitTimeout error, got %#v", err)
 	}
 	if lastEvent == nil {
@@ -189,7 +188,7 @@ func TestUntilWithSync(t *testing.T) {
 	// FIXME: test preconditions
 	tt := []struct {
 		name             string
-		lw               cache.ListerWatcher
+		lw               *cache.ListWatch
 		preconditionFunc PreconditionFunc
 		conditionFunc    ConditionFunc
 		expectedErr      error
@@ -197,53 +196,53 @@ func TestUntilWithSync(t *testing.T) {
 	}{
 		{
 			name: "doesn't wait for sync with no precondition",
-			lw: toListWatcherWithUnSupportedWatchListSemantics(&cache.ListWatch{
+			lw: &cache.ListWatch{
 				ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 					select {}
 				},
 				WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 					select {}
 				},
-			}),
+			},
 			preconditionFunc: nil,
 			conditionFunc: func(e watch.Event) (bool, error) {
 				return true, nil
 			},
-			expectedErr:   wait.ErrorInterrupted(nil),
+			expectedErr:   errors.New("timed out waiting for the condition"),
 			expectedEvent: nil,
 		},
 		{
 			name: "waits indefinitely with precondition if it can't sync",
-			lw: toListWatcherWithUnSupportedWatchListSemantics(&cache.ListWatch{
+			lw: &cache.ListWatch{
 				ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 					select {}
 				},
 				WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 					select {}
 				},
-			}),
+			},
 			preconditionFunc: func(store cache.Store) (bool, error) {
 				return true, nil
 			},
 			conditionFunc: func(e watch.Event) (bool, error) {
 				return true, nil
 			},
-			expectedErr:   fmt.Errorf("UntilWithSync: unable to sync caches: %w", context.DeadlineExceeded),
+			expectedErr:   errors.New("UntilWithSync: unable to sync caches: context deadline exceeded"),
 			expectedEvent: nil,
 		},
 		{
 			name: "precondition can stop the loop",
-			lw: func() cache.ListerWatcher {
+			lw: func() *cache.ListWatch {
 				fakeclient := fakeclient.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "first"}})
 
-				return toListWatcherWithUnSupportedWatchListSemantics(&cache.ListWatch{
+				return &cache.ListWatch{
 					ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 						return fakeclient.CoreV1().Secrets("").List(context.TODO(), options)
 					},
 					WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 						return fakeclient.CoreV1().Secrets("").Watch(context.TODO(), options)
 					},
-				})
+				}
 			}(),
 			preconditionFunc: func(store cache.Store) (bool, error) {
 				_, exists, err := store.Get(&metav1.ObjectMeta{Namespace: "", Name: "first"})
@@ -263,17 +262,17 @@ func TestUntilWithSync(t *testing.T) {
 		},
 		{
 			name: "precondition lets it proceed to regular condition",
-			lw: func() cache.ListerWatcher {
+			lw: func() *cache.ListWatch {
 				fakeclient := fakeclient.NewSimpleClientset(&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "first"}})
 
-				return toListWatcherWithUnSupportedWatchListSemantics(&cache.ListWatch{
+				return &cache.ListWatch{
 					ListFunc: func(options metav1.ListOptions) (runtime.Object, error) {
 						return fakeclient.CoreV1().Secrets("").List(context.TODO(), options)
 					},
 					WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
 						return fakeclient.CoreV1().Secrets("").Watch(context.TODO(), options)
 					},
-				})
+				}
 			}(),
 			preconditionFunc: func(store cache.Store) (bool, error) {
 				return false, nil

@@ -12,14 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
 package common
 
 import (
-	"errors"
 	"fmt"
-	"io/fs"
+	"io/ioutil"
 	"math"
 	"os"
 	"path"
@@ -27,7 +24,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/opencontainers/cgroups"
+	"github.com/karrick/godirwalk"
+	"github.com/opencontainers/runc/libcontainer/cgroups"
+	"github.com/pkg/errors"
 	"golang.org/x/sys/unix"
 
 	"github.com/google/cadvisor/container"
@@ -77,11 +76,7 @@ func getSpecInternal(cgroupPaths map[string]string, machineInfoFactory info.Mach
 		dir, err := os.Stat(cgroupPathDir)
 		if err == nil && dir.ModTime().Before(lowestTime) {
 			lowestTime = dir.ModTime()
-		} else if os.IsNotExist(err) {
-			// Directory does not exist, skip checking for files within.
-			continue
 		}
-
 		// The modified time of the cgroup directory sometimes changes whenever a subcontainer is created.
 		// eg. /docker will have creation time matching the creation of latest docker container.
 		// Use clone_children/events as a workaround as it isn't usually modified. It is only likely changed
@@ -177,7 +172,7 @@ func getSpecInternal(cgroupPaths map[string]string, machineInfoFactory info.Mach
 		if cgroup2UnifiedMode {
 			if utils.FileExists(path.Join(memoryRoot, "memory.max")) {
 				spec.HasMemory = true
-				spec.Memory.Reservation = readUInt64(memoryRoot, "memory.min")
+				spec.Memory.Reservation = readUInt64(memoryRoot, "memory.high")
 				spec.Memory.Limit = readUInt64(memoryRoot, "memory.max")
 				spec.Memory.SwapLimit = readUInt64(memoryRoot, "memory.swap.max")
 			}
@@ -240,7 +235,7 @@ func readString(dirpath string, file string) string {
 	cgroupFile := path.Join(dirpath, file)
 
 	// Read
-	out, err := os.ReadFile(cgroupFile)
+	out, err := ioutil.ReadFile(cgroupFile)
 	if err != nil {
 		// Ignore non-existent files
 		if !os.IsNotExist(err) {
@@ -302,11 +297,16 @@ func readUInt64(dirpath string, file string) uint64 {
 
 // Lists all directories under "path" and outputs the results as children of "parent".
 func ListDirectories(dirpath string, parent string, recursive bool, output map[string]struct{}) error {
-	dirents, err := os.ReadDir(dirpath)
+	buf := make([]byte, godirwalk.MinimumScratchBufferSize)
+	return listDirectories(dirpath, parent, recursive, output, buf)
+}
+
+func listDirectories(dirpath string, parent string, recursive bool, output map[string]struct{}, buf []byte) error {
+	dirents, err := godirwalk.ReadDirents(dirpath, buf)
 	if err != nil {
 		// Ignore if this hierarchy does not exist.
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil
+		if os.IsNotExist(errors.Cause(err)) {
+			err = nil
 		}
 		return err
 	}
@@ -322,7 +322,8 @@ func ListDirectories(dirpath string, parent string, recursive bool, output map[s
 
 		// List subcontainers if asked to.
 		if recursive {
-			if err := ListDirectories(path.Join(dirpath, dirname), name, true, output); err != nil {
+			err := listDirectories(path.Join(dirpath, dirname), name, true, output, buf)
+			if err != nil {
 				return err
 			}
 		}
@@ -382,10 +383,6 @@ func AssignDeviceNamesToDiskStats(namer DeviceNamer, stats *info.DiskIoStats) {
 		stats.IoTime,
 		stats.IoWaitTime,
 		stats.Sectors,
-		stats.IoCostUsage,
-		stats.IoCostWait,
-		stats.IoCostIndebt,
-		stats.IoCostIndelay,
 	)
 }
 
@@ -439,21 +436,4 @@ func (m deviceIdentifierMap) Find(major, minor uint64, namer DeviceNamer) string
 	s, _ := namer.DeviceName(major, minor)
 	m[d] = s
 	return s
-}
-
-// RemoveNetMetrics is used to remove any network metrics from the given MetricSet.
-// It returns the original set as is if remove is false, or if there are no metrics
-// to remove.
-func RemoveNetMetrics(metrics container.MetricSet, remove bool) container.MetricSet {
-	if !remove {
-		return metrics
-	}
-
-	// Check if there is anything we can remove, to avoid useless copying.
-	if !metrics.HasAny(container.AllNetworkMetrics) {
-		return metrics
-	}
-
-	// A copy of all metrics except for network ones.
-	return metrics.Difference(container.AllNetworkMetrics)
 }

@@ -29,13 +29,13 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/httpstream"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/portforward"
 	"k8s.io/client-go/transport/spdy"
 	"k8s.io/klog/v2"
-	"k8s.io/streaming/pkg/httpstream"
 )
 
 // Maximum number of forwarded connections. In practice we don't
@@ -97,9 +97,9 @@ func Listen(ctx context.Context, clientset kubernetes.Interface, restConfig *res
 		SubResource("portforward")
 	transport, upgrader, err := spdy.RoundTripperFor(restConfig)
 	if err != nil {
-		return nil, fmt.Errorf("create round tripper: %w", err)
+		return nil, fmt.Errorf("create round tripper: %v", err)
 	}
-	dialer := spdy.NewDialerForStreaming(upgrader, &http.Client{Transport: transport}, "POST", req.URL())
+	dialer := spdy.NewDialer(upgrader, &http.Client{Transport: transport}, "POST", req.URL())
 
 	prefix := fmt.Sprintf("port forwarding for %s", addr)
 	ctx, cancel := context.WithCancel(ctx)
@@ -128,11 +128,10 @@ func Listen(ctx context.Context, clientset kubernetes.Interface, restConfig *res
 
 					for i, c := range l.connections {
 						if c == nil {
-							// This can fail repeatedly while the apiserver is down. This is nothing to worry about.
-							klog.V(7).Infof("%s: trying to create a new connection #%d", prefix, connectionsCreated)
+							klog.V(5).Infof("%s: trying to create a new connection #%d", prefix, connectionsCreated)
 							stream, err := dial(ctx, fmt.Sprintf("%s #%d", prefix, connectionsCreated), dialer, addr.Port)
 							if err != nil {
-								klog.V(7).Infof("%s: no connection: %v", prefix, err)
+								klog.Errorf("%s: no connection: %v", prefix, err)
 								return
 							}
 							// Make the connection available to Accept below.
@@ -213,7 +212,7 @@ type stream struct {
 func dial(ctx context.Context, prefix string, dialer httpstream.Dialer, port int) (s *stream, finalErr error) {
 	streamConn, _, err := dialer.Dial(portforward.PortForwardProtocolV1Name)
 	if err != nil {
-		return nil, fmt.Errorf("dialer failed: %w", err)
+		return nil, fmt.Errorf("dialer failed: %v", err)
 	}
 	requestID := "1"
 	defer func() {
@@ -232,7 +231,7 @@ func dial(ctx context.Context, prefix string, dialer httpstream.Dialer, port int
 	// This happens asynchronously.
 	errorStream, err := streamConn.CreateStream(headers)
 	if err != nil {
-		return nil, fmt.Errorf("error creating error stream: %w", err)
+		return nil, fmt.Errorf("error creating error stream: %v", err)
 	}
 	errorStream.Close()
 	go func() {
@@ -249,7 +248,7 @@ func dial(ctx context.Context, prefix string, dialer httpstream.Dialer, port int
 	headers.Set(v1.StreamType, v1.StreamTypeData)
 	dataStream, err := streamConn.CreateStream(headers)
 	if err != nil {
-		return nil, fmt.Errorf("error creating data stream: %w", err)
+		return nil, fmt.Errorf("error creating data stream: %v", err)
 	}
 
 	return &stream{

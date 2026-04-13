@@ -20,17 +20,15 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	apimachineryvalidation "k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/networking"
-	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func makeValidNetworkPolicy() *networking.NetworkPolicy {
@@ -59,11 +57,11 @@ func makePort(proto *api.Protocol, port intstr.IntOrString, endPort int32) netwo
 		Protocol: proto,
 		Port:     nil,
 	}
-	if port != intstr.FromInt32(0) && port != intstr.FromString("") && port != intstr.FromString("0") {
+	if port != intstr.FromInt(0) && port != intstr.FromString("") && port != intstr.FromString("0") {
 		r.Port = &port
 	}
 	if endPort != 0 {
-		r.EndPort = ptr.To[int32](endPort)
+		r.EndPort = utilpointer.Int32Ptr(endPort)
 	}
 	return r
 }
@@ -215,11 +213,11 @@ func TestValidateNetworkPolicy(t *testing.T) {
 		makeNetworkPolicyCustom(setIngressEmptyFirstElement),
 		makeNetworkPolicyCustom(setIngressFromEmptyFirstElement, setIngressEmptyPorts),
 		makeNetworkPolicyCustom(setIngressPorts(
-			makePort(nil, intstr.FromInt32(80), 0),
-			makePort(&protocolTCP, intstr.FromInt32(0), 0),
-			makePort(&protocolTCP, intstr.FromInt32(443), 0),
+			makePort(nil, intstr.FromInt(80), 0),
+			makePort(&protocolTCP, intstr.FromInt(0), 0),
+			makePort(&protocolTCP, intstr.FromInt(443), 0),
 			makePort(&protocolUDP, intstr.FromString("dns"), 0),
-			makePort(&protocolSCTP, intstr.FromInt32(7777), 0),
+			makePort(&protocolSCTP, intstr.FromInt(7777), 0),
 		)),
 		makeNetworkPolicyCustom(setIngressFromPodSelector("c", "d")),
 		makeNetworkPolicyCustom(setIngressFromNamespaceSelector),
@@ -229,49 +227,33 @@ func TestValidateNetworkPolicy(t *testing.T) {
 		makeNetworkPolicyCustom(setEgressToIPBlockIPV4, setPolicyTypesEgress),
 		makeNetworkPolicyCustom(setEgressToIPBlockIPV4, setPolicyTypesIngressEgress),
 		makeNetworkPolicyCustom(setEgressPorts(
-			makePort(nil, intstr.FromInt32(80), 0),
-			makePort(&protocolTCP, intstr.FromInt32(0), 0),
-			makePort(&protocolTCP, intstr.FromInt32(443), 0),
+			makePort(nil, intstr.FromInt(80), 0),
+			makePort(&protocolTCP, intstr.FromInt(0), 0),
+			makePort(&protocolTCP, intstr.FromInt(443), 0),
 			makePort(&protocolUDP, intstr.FromString("dns"), 0),
-			makePort(&protocolSCTP, intstr.FromInt32(7777), 0),
+			makePort(&protocolSCTP, intstr.FromInt(7777), 0),
 		)),
 		makeNetworkPolicyCustom(setEgressToNamespaceSelector, setIngressFromIPBlockIPV6),
 		makeNetworkPolicyCustom(setIngressFromIPBlockIPV6),
 		makeNetworkPolicyCustom(setEgressToIPBlockIPV6, setPolicyTypesEgress),
 		makeNetworkPolicyCustom(setEgressToIPBlockIPV6, setPolicyTypesIngressEgress),
-		makeNetworkPolicyCustom(setEgressPorts(makePort(nil, intstr.FromInt32(32000), 32768), makePort(&protocolUDP, intstr.FromString("dns"), 0))),
+		makeNetworkPolicyCustom(setEgressPorts(makePort(nil, intstr.FromInt(32000), 32768), makePort(&protocolUDP, intstr.FromString("dns"), 0))),
 		makeNetworkPolicyCustom(
 			setEgressToNamespaceSelector,
 			setEgressPorts(
-				makePort(nil, intstr.FromInt32(30000), 32768),
-				makePort(nil, intstr.FromInt32(32000), 32768),
+				makePort(nil, intstr.FromInt(30000), 32768),
+				makePort(nil, intstr.FromInt(32000), 32768),
 			),
 			setIngressFromPodSelector("e", "f"),
-			setIngressPorts(makePort(&protocolTCP, intstr.FromInt32(32768), 32768))),
+			setIngressPorts(makePort(&protocolTCP, intstr.FromInt(32768), 32768))),
 	}
 
 	// Success cases are expected to pass validation.
-	for _, v := range successCases {
-		t.Run("", func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
-			if errs := ValidateNetworkPolicy(v, NetworkPolicyValidationOptions{AllowInvalidLabelValueInSelector: true}); len(errs) != 0 {
-				t.Errorf("Expected success, got %v", errs)
-			}
-		})
-	}
 
-	legacyValidationCases := []*networking.NetworkPolicy{
-		makeNetworkPolicyCustom(setIngressFromIPBlockIPV4, func(networkPolicy *networking.NetworkPolicy) {
-			networkPolicy.Spec.Ingress[0].From[0].IPBlock.CIDR = "001.002.003.000/0"
-		}),
-	}
-	for _, v := range legacyValidationCases {
-		t.Run("", func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, false)
-			if errs := ValidateNetworkPolicy(v, NetworkPolicyValidationOptions{AllowInvalidLabelValueInSelector: true}); len(errs) != 0 {
-				t.Errorf("Expected success, got %v", errs)
-			}
-		})
+	for k, v := range successCases {
+		if errs := ValidateNetworkPolicy(v); len(errs) != 0 {
+			t.Errorf("Expected success for the success validation test number %d, got %v", k, errs)
+		}
 	}
 
 	invalidSelector := map[string]string{"NoUppercaseOrSpecialCharsLike=Equals": "b"}
@@ -287,8 +269,8 @@ func TestValidateNetworkPolicy(t *testing.T) {
 				},
 			}
 		}),
-		"invalid ingress.ports.protocol":   makeNetworkPolicyCustom(setIngressPorts(makePort(&protocolICMP, intstr.FromInt32(80), 0))),
-		"invalid ingress.ports.port (int)": makeNetworkPolicyCustom(setIngressPorts(makePort(&protocolTCP, intstr.FromInt32(123456789), 0))),
+		"invalid ingress.ports.protocol":   makeNetworkPolicyCustom(setIngressPorts(makePort(&protocolICMP, intstr.FromInt(80), 0))),
+		"invalid ingress.ports.port (int)": makeNetworkPolicyCustom(setIngressPorts(makePort(&protocolTCP, intstr.FromInt(123456789), 0))),
 		"invalid ingress.ports.port (str)": makeNetworkPolicyCustom(
 			setIngressPorts(makePort(&protocolTCP, intstr.FromString("!@#$"), 0))),
 		"invalid ingress.from.podSelector": makeNetworkPolicyCustom(setIngressFromEmptyFirstElement, func(networkPolicy *networking.NetworkPolicy) {
@@ -301,8 +283,8 @@ func TestValidateNetworkPolicy(t *testing.T) {
 				MatchLabels: invalidSelector,
 			}
 		}),
-		"invalid egress.ports.protocol":   makeNetworkPolicyCustom(setEgressPorts(makePort(&protocolICMP, intstr.FromInt32(80), 0))),
-		"invalid egress.ports.port (int)": makeNetworkPolicyCustom(setEgressPorts(makePort(&protocolTCP, intstr.FromInt32(123456789), 0))),
+		"invalid egress.ports.protocol":   makeNetworkPolicyCustom(setEgressPorts(makePort(&protocolICMP, intstr.FromInt(80), 0))),
+		"invalid egress.ports.port (int)": makeNetworkPolicyCustom(setEgressPorts(makePort(&protocolTCP, intstr.FromInt(123456789), 0))),
 		"invalid egress.ports.port (str)": makeNetworkPolicyCustom(setEgressPorts(makePort(&protocolTCP, intstr.FromString("!@#$"), 0))),
 		"invalid ingress.from.namespaceSelector": makeNetworkPolicyCustom(setIngressFromEmptyFirstElement, func(networkPolicy *networking.NetworkPolicy) {
 			networkPolicy.Spec.Ingress[0].From[0].NamespaceSelector = &metav1.LabelSelector{
@@ -318,9 +300,6 @@ func TestValidateNetworkPolicy(t *testing.T) {
 		"invalid ipv6 cidr format": makeNetworkPolicyCustom(setIngressFromIPBlockIPV6, func(networkPolicy *networking.NetworkPolicy) {
 			networkPolicy.Spec.Ingress[0].From[0].IPBlock.CIDR = "fd00:192:168::"
 		}),
-		"legacy cidr format with strict validation": makeNetworkPolicyCustom(setIngressFromIPBlockIPV4, func(networkPolicy *networking.NetworkPolicy) {
-			networkPolicy.Spec.Ingress[0].From[0].IPBlock.CIDR = "001.002.003.000/0"
-		}),
 		"except field is an empty string": makeNetworkPolicyCustom(setIngressFromIPBlockIPV4, func(networkPolicy *networking.NetworkPolicy) {
 			networkPolicy.Spec.Ingress[0].From[0].IPBlock.Except = []string{""}
 		}),
@@ -333,7 +312,7 @@ func TestValidateNetworkPolicy(t *testing.T) {
 		"except IP is outside of CIDR range": makeNetworkPolicyCustom(setIngressFromEmptyFirstElement, func(networkPolicy *networking.NetworkPolicy) {
 			networkPolicy.Spec.Ingress[0].From[0].IPBlock = &networking.IPBlock{
 				CIDR:   "192.168.8.0/24",
-				Except: []string{"192.168.9.1/32"},
+				Except: []string{"192.168.9.1/24"},
 			}
 		}),
 		"except IP is not strictly within CIDR range": makeNetworkPolicyCustom(setIngressFromEmptyFirstElement, func(networkPolicy *networking.NetworkPolicy) {
@@ -357,44 +336,41 @@ func TestValidateNetworkPolicy(t *testing.T) {
 		"multiple ports defined, one port range is invalid": makeNetworkPolicyCustom(
 			setEgressToNamespaceSelector,
 			setEgressPorts(
-				makePort(&protocolUDP, intstr.FromInt32(35000), 32768),
-				makePort(nil, intstr.FromInt32(32000), 32768),
+				makePort(&protocolUDP, intstr.FromInt(35000), 32768),
+				makePort(nil, intstr.FromInt(32000), 32768),
 			),
 		),
 		"endPort defined with named/string port": makeNetworkPolicyCustom(
 			setEgressToNamespaceSelector,
 			setEgressPorts(
 				makePort(&protocolUDP, intstr.FromString("dns"), 32768),
-				makePort(nil, intstr.FromInt32(32000), 32768),
+				makePort(nil, intstr.FromInt(32000), 32768),
 			),
 		),
 		"endPort defined without port defined": makeNetworkPolicyCustom(
 			setEgressToNamespaceSelector,
-			setEgressPorts(makePort(&protocolTCP, intstr.FromInt32(0), 32768)),
+			setEgressPorts(makePort(&protocolTCP, intstr.FromInt(0), 32768)),
 		),
 		"port is greater than endPort": makeNetworkPolicyCustom(
 			setEgressToNamespaceSelector,
-			setEgressPorts(makePort(&protocolSCTP, intstr.FromInt32(35000), 32768)),
+			setEgressPorts(makePort(&protocolSCTP, intstr.FromInt(35000), 32768)),
 		),
 		"multiple invalid port ranges defined": makeNetworkPolicyCustom(
 			setEgressToNamespaceSelector,
 			setEgressPorts(
-				makePort(&protocolUDP, intstr.FromInt32(35000), 32768),
-				makePort(&protocolTCP, intstr.FromInt32(0), 32768),
+				makePort(&protocolUDP, intstr.FromInt(35000), 32768),
+				makePort(&protocolTCP, intstr.FromInt(0), 32768),
 				makePort(&protocolTCP, intstr.FromString("https"), 32768),
 			),
 		),
-		"invalid endport range defined": makeNetworkPolicyCustom(setEgressToNamespaceSelector, setEgressPorts(makePort(&protocolTCP, intstr.FromInt32(30000), 65537))),
+		"invalid endport range defined": makeNetworkPolicyCustom(setEgressToNamespaceSelector, setEgressPorts(makePort(&protocolTCP, intstr.FromInt(30000), 65537))),
 	}
 
 	// Error cases are not expected to pass validation.
 	for testName, networkPolicy := range errorCases {
-		t.Run(testName, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
-			if errs := ValidateNetworkPolicy(networkPolicy, NetworkPolicyValidationOptions{AllowInvalidLabelValueInSelector: true}); len(errs) == 0 {
-				t.Errorf("Expected failure")
-			}
-		})
+		if errs := ValidateNetworkPolicy(networkPolicy); len(errs) == 0 {
+			t.Errorf("Expected failure for test: %s", testName)
+		}
 	}
 }
 
@@ -442,98 +418,14 @@ func TestValidateNetworkPolicyUpdate(t *testing.T) {
 				},
 			},
 		},
-		"fix pre-existing invalid CIDR": {
-			old: networking.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
-				Spec: networking.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{
-						MatchLabels: map[string]string{"a": "b"},
-					},
-					Ingress: []networking.NetworkPolicyIngressRule{{
-						From: []networking.NetworkPolicyPeer{{
-							IPBlock: &networking.IPBlock{
-								CIDR: "192.168.0.0/16",
-								Except: []string{
-									"192.168.2.0/24",
-									"192.168.3.1/24",
-								},
-							},
-						}},
-					}},
-				},
-			},
-			update: networking.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
-				Spec: networking.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{
-						MatchLabels: map[string]string{"a": "b"},
-					},
-					Ingress: []networking.NetworkPolicyIngressRule{{
-						From: []networking.NetworkPolicyPeer{{
-							IPBlock: &networking.IPBlock{
-								CIDR: "192.168.0.0/16",
-								Except: []string{
-									"192.168.2.0/24",
-									"192.168.3.0/24",
-								},
-							},
-						}},
-					}},
-				},
-			},
-		},
-		"fail to fix pre-existing invalid CIDR": {
-			old: networking.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
-				Spec: networking.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{
-						MatchLabels: map[string]string{"a": "b"},
-					},
-					Ingress: []networking.NetworkPolicyIngressRule{{
-						From: []networking.NetworkPolicyPeer{{
-							IPBlock: &networking.IPBlock{
-								CIDR: "192.168.0.0/16",
-								Except: []string{
-									"192.168.2.0/24",
-									"192.168.3.1/24",
-								},
-							},
-						}},
-					}},
-				},
-			},
-			update: networking.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
-				Spec: networking.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{
-						MatchLabels: map[string]string{"a": "b"},
-					},
-					Ingress: []networking.NetworkPolicyIngressRule{{
-						From: []networking.NetworkPolicyPeer{{
-							IPBlock: &networking.IPBlock{
-								CIDR: "192.168.0.0/16",
-								Except: []string{
-									"192.168.1.0/24",
-									"192.168.2.0/24",
-									"192.168.3.1/24",
-								},
-							},
-						}},
-					}},
-				},
-			},
-		},
 	}
 
 	for testName, successCase := range successCases {
-		t.Run(testName, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
-			successCase.old.ObjectMeta.ResourceVersion = "1"
-			successCase.update.ObjectMeta.ResourceVersion = "1"
-			if errs := ValidateNetworkPolicyUpdate(&successCase.update, &successCase.old, NetworkPolicyValidationOptions{}); len(errs) != 0 {
-				t.Errorf("expected success, but got %v", errs)
-			}
-		})
+		successCase.old.ObjectMeta.ResourceVersion = "1"
+		successCase.update.ObjectMeta.ResourceVersion = "1"
+		if errs := ValidateNetworkPolicyUpdate(&successCase.update, &successCase.old); len(errs) != 0 {
+			t.Errorf("expected success (%s): %v", testName, errs)
+		}
 	}
 
 	errorCases := map[string]npUpdateTest{
@@ -553,78 +445,159 @@ func TestValidateNetworkPolicyUpdate(t *testing.T) {
 				},
 			},
 		},
-		"add new invalid CIDR": {
-			old: networking.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
-				Spec: networking.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{
-						MatchLabels: map[string]string{"a": "b"},
+	}
+
+	for testName, errorCase := range errorCases {
+		errorCase.old.ObjectMeta.ResourceVersion = "1"
+		errorCase.update.ObjectMeta.ResourceVersion = "1"
+		if errs := ValidateNetworkPolicyUpdate(&errorCase.update, &errorCase.old); len(errs) == 0 {
+			t.Errorf("expected failure: %s", testName)
+		}
+	}
+}
+
+func TestValidateNetworkPolicyStatusUpdate(t *testing.T) {
+
+	type netpolStatusCases struct {
+		obj          networking.NetworkPolicyStatus
+		expectedErrs field.ErrorList
+	}
+
+	testCases := map[string]netpolStatusCases{
+		"valid conditions": {
+			obj: networking.NetworkPolicyStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:   string(networking.NetworkPolicyConditionStatusAccepted),
+						Status: metav1.ConditionTrue,
+						LastTransitionTime: metav1.Time{
+							Time: time.Now().Add(-5 * time.Minute),
+						},
+						Reason:             "RuleApplied",
+						Message:            "rule was successfully applied",
+						ObservedGeneration: 2,
 					},
-					Ingress: []networking.NetworkPolicyIngressRule{{
-						From: []networking.NetworkPolicyPeer{{
-							IPBlock: &networking.IPBlock{
-								CIDR: "192.168.0.0/16",
-								Except: []string{
-									"192.168.2.0/24",
-									"192.168.3.0/24",
-								},
-							},
-						}},
-					}},
+					{
+						Type:   string(networking.NetworkPolicyConditionStatusFailure),
+						Status: metav1.ConditionFalse,
+						LastTransitionTime: metav1.Time{
+							Time: time.Now().Add(-5 * time.Minute),
+						},
+						Reason:             "RuleApplied",
+						Message:            "no error was found",
+						ObservedGeneration: 2,
+					},
 				},
 			},
-			update: networking.NetworkPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo", Namespace: "bar"},
-				Spec: networking.NetworkPolicySpec{
-					PodSelector: metav1.LabelSelector{
-						MatchLabels: map[string]string{"a": "b"},
+			expectedErrs: field.ErrorList{},
+		},
+		"duplicate type": {
+			obj: networking.NetworkPolicyStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:   string(networking.NetworkPolicyConditionStatusAccepted),
+						Status: metav1.ConditionTrue,
+						LastTransitionTime: metav1.Time{
+							Time: time.Now().Add(-5 * time.Minute),
+						},
+						Reason:             "RuleApplied",
+						Message:            "rule was successfully applied",
+						ObservedGeneration: 2,
 					},
-					Ingress: []networking.NetworkPolicyIngressRule{{
-						From: []networking.NetworkPolicyPeer{{
-							IPBlock: &networking.IPBlock{
-								CIDR: "192.168.0.0/16",
-								Except: []string{
-									"192.168.1.1/24",
-									"192.168.2.0/24",
-									"192.168.3.0/24",
-								},
-							},
-						}},
-					}},
+					{
+						Type:   string(networking.NetworkPolicyConditionStatusAccepted),
+						Status: metav1.ConditionFalse,
+						LastTransitionTime: metav1.Time{
+							Time: time.Now().Add(-5 * time.Minute),
+						},
+						Reason:             string(networking.NetworkPolicyConditionReasonFeatureNotSupported),
+						Message:            "endport is not supported",
+						ObservedGeneration: 2,
+					},
 				},
+			},
+			expectedErrs: field.ErrorList{field.Duplicate(field.NewPath("status").Child("conditions").Index(1).Child("type"),
+				string(networking.NetworkPolicyConditionStatusAccepted))},
+		},
+		"invalid generation": {
+			obj: networking.NetworkPolicyStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:   string(networking.NetworkPolicyConditionStatusAccepted),
+						Status: metav1.ConditionTrue,
+						LastTransitionTime: metav1.Time{
+							Time: time.Now().Add(-5 * time.Minute),
+						},
+						Reason:             "RuleApplied",
+						Message:            "rule was successfully applied",
+						ObservedGeneration: -1,
+					},
+				},
+			},
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("status").Child("conditions").Index(0).Child("observedGeneration"),
+				int64(-1), "must be greater than or equal to zero")},
+		},
+		"invalid null transition time": {
+			obj: networking.NetworkPolicyStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(networking.NetworkPolicyConditionStatusAccepted),
+						Status:             metav1.ConditionTrue,
+						Reason:             "RuleApplied",
+						Message:            "rule was successfully applied",
+						ObservedGeneration: 3,
+					},
+				},
+			},
+			expectedErrs: field.ErrorList{field.Required(field.NewPath("status").Child("conditions").Index(0).Child("lastTransitionTime"),
+				"must be set")},
+		},
+		"multiple condition errors": {
+			obj: networking.NetworkPolicyStatus{
+				Conditions: []metav1.Condition{
+					{
+						Type:               string(networking.NetworkPolicyConditionStatusAccepted),
+						Status:             metav1.ConditionTrue,
+						Reason:             "RuleApplied",
+						Message:            "rule was successfully applied",
+						ObservedGeneration: -1,
+					},
+				},
+			},
+			expectedErrs: field.ErrorList{
+				field.Invalid(field.NewPath("status").Child("conditions").Index(0).Child("observedGeneration"),
+					int64(-1), "must be greater than or equal to zero"),
+				field.Required(field.NewPath("status").Child("conditions").Index(0).Child("lastTransitionTime"),
+					"must be set"),
 			},
 		},
 	}
 
-	for testName, errorCase := range errorCases {
-		t.Run(testName, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
-			errorCase.old.ObjectMeta.ResourceVersion = "1"
-			errorCase.update.ObjectMeta.ResourceVersion = "1"
-			if errs := ValidateNetworkPolicyUpdate(&errorCase.update, &errorCase.old, NetworkPolicyValidationOptions{}); len(errs) == 0 {
-				t.Errorf("expected failure")
+	for testName, testCase := range testCases {
+		errs := ValidateNetworkPolicyStatusUpdate(testCase.obj, networking.NetworkPolicyStatus{}, field.NewPath("status"))
+		if len(errs) != len(testCase.expectedErrs) {
+			t.Errorf("Test %s: Expected %d errors, got %d (%+v)", testName, len(testCase.expectedErrs), len(errs), errs)
+		}
+
+		for i, err := range errs {
+			if err.Error() != testCase.expectedErrs[i].Error() {
+				t.Errorf("Test %s: Expected error: %v, got %v", testName, testCase.expectedErrs[i], err)
 			}
-		})
+		}
 	}
+
 }
 
 func TestValidateIngress(t *testing.T) {
-	servicePort := networking.ServiceBackendPort{
-		Number: 80,
-	}
-	serviceName := networking.ServiceBackendPort{
-		Name: "http",
-	}
-	servicePortBackend := &networking.IngressServiceBackend{
+	serviceBackend := &networking.IngressServiceBackend{
 		Name: "defaultbackend",
-		Port: servicePort,
-	}
-	serviceNameBackend := &networking.IngressServiceBackend{
-		Name: "defaultbackend",
-		Port: serviceName,
+		Port: networking.ServiceBackendPort{
+			Name:   "",
+			Number: 80,
+		},
 	}
 	defaultBackend := networking.IngressBackend{
-		Service: servicePortBackend,
+		Service: serviceBackend,
 	}
 	pathTypePrefix := networking.PathTypePrefix
 	pathTypeImplementationSpecific := networking.PathTypeImplementationSpecific
@@ -637,18 +610,22 @@ func TestValidateIngress(t *testing.T) {
 		},
 		Spec: networking.IngressSpec{
 			DefaultBackend: &defaultBackend,
-			Rules: []networking.IngressRule{{
-				Host: "foo.bar.com",
-				IngressRuleValue: networking.IngressRuleValue{
-					HTTP: &networking.HTTPIngressRuleValue{
-						Paths: []networking.HTTPIngressPath{{
-							Path:     "/foo",
-							PathType: &pathTypeImplementationSpecific,
-							Backend:  defaultBackend,
-						}},
+			Rules: []networking.IngressRule{
+				{
+					Host: "foo.bar.com",
+					IngressRuleValue: networking.IngressRuleValue{
+						HTTP: &networking.HTTPIngressRuleValue{
+							Paths: []networking.HTTPIngressPath{
+								{
+									Path:     "/foo",
+									PathType: &pathTypeImplementationSpecific,
+									Backend:  defaultBackend,
+								},
+							},
+						},
 					},
 				},
-			}},
+			},
 		},
 		Status: networking.IngressStatus{
 			LoadBalancer: networking.IngressLoadBalancerStatus{
@@ -709,27 +686,6 @@ func TestValidateIngress(t *testing.T) {
 				"spec.rules[0].http.paths",
 			},
 		},
-		"no rules": {
-			tweakIngress: func(ing *networking.Ingress) {
-				ing.Spec.Rules = nil
-			},
-			expectErrsOnFields: []string{},
-		},
-		"no defaultBackend": {
-			tweakIngress: func(ing *networking.Ingress) {
-				ing.Spec.DefaultBackend = nil
-			},
-			expectErrsOnFields: []string{},
-		},
-		"no defaultBackend or rules specified": {
-			tweakIngress: func(ing *networking.Ingress) {
-				ing.Spec.DefaultBackend = nil
-				ing.Spec.Rules = []networking.IngressRule{}
-			},
-			expectErrsOnFields: []string{
-				"spec",
-			},
-		},
 		"invalid host (foobar:80)": {
 			tweakIngress: func(ing *networking.Ingress) {
 				ing.Spec.Rules[0].Host = "foobar:80"
@@ -772,18 +728,20 @@ func TestValidateIngress(t *testing.T) {
 			tweakIngress: func(ing *networking.Ingress) {
 				ing.Spec.Rules[0].IngressRuleValue = networking.IngressRuleValue{
 					HTTP: &networking.HTTPIngressRuleValue{
-						Paths: []networking.HTTPIngressPath{{
-							Path:     "/foo",
-							PathType: &pathTypeImplementationSpecific,
-							Backend: networking.IngressBackend{
-								Service: serviceNameBackend,
-								Resource: &api.TypedLocalObjectReference{
-									APIGroup: ptr.To("example.com"),
-									Kind:     "foo",
-									Name:     "bar",
+						Paths: []networking.HTTPIngressPath{
+							{
+								Path:     "/foo",
+								PathType: &pathTypeImplementationSpecific,
+								Backend: networking.IngressBackend{
+									Service: serviceBackend,
+									Resource: &api.TypedLocalObjectReference{
+										APIGroup: utilpointer.StringPtr("example.com"),
+										Kind:     "foo",
+										Name:     "bar",
+									},
 								},
 							},
-						}},
+						},
 					},
 				}
 			},
@@ -795,18 +753,20 @@ func TestValidateIngress(t *testing.T) {
 			tweakIngress: func(ing *networking.Ingress) {
 				ing.Spec.Rules[0].IngressRuleValue = networking.IngressRuleValue{
 					HTTP: &networking.HTTPIngressRuleValue{
-						Paths: []networking.HTTPIngressPath{{
-							Path:     "/foo",
-							PathType: &pathTypeImplementationSpecific,
-							Backend: networking.IngressBackend{
-								Service: servicePortBackend,
-								Resource: &api.TypedLocalObjectReference{
-									APIGroup: ptr.To("example.com"),
-									Kind:     "foo",
-									Name:     "bar",
+						Paths: []networking.HTTPIngressPath{
+							{
+								Path:     "/foo",
+								PathType: &pathTypeImplementationSpecific,
+								Backend: networking.IngressBackend{
+									Service: serviceBackend,
+									Resource: &api.TypedLocalObjectReference{
+										APIGroup: utilpointer.StringPtr("example.com"),
+										Kind:     "foo",
+										Name:     "bar",
+									},
 								},
 							},
-						}},
+						},
 					},
 				}
 			},
@@ -817,9 +777,9 @@ func TestValidateIngress(t *testing.T) {
 		"spec.backend resource and service name are not allowed together": {
 			tweakIngress: func(ing *networking.Ingress) {
 				ing.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: serviceNameBackend,
+					Service: serviceBackend,
 					Resource: &api.TypedLocalObjectReference{
-						APIGroup: ptr.To("example.com"),
+						APIGroup: utilpointer.StringPtr("example.com"),
 						Kind:     "foo",
 						Name:     "bar",
 					},
@@ -832,9 +792,9 @@ func TestValidateIngress(t *testing.T) {
 		"spec.backend resource and service port are not allowed together": {
 			tweakIngress: func(ing *networking.Ingress) {
 				ing.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: servicePortBackend,
+					Service: serviceBackend,
 					Resource: &api.TypedLocalObjectReference{
-						APIGroup: ptr.To("example.com"),
+						APIGroup: utilpointer.StringPtr("example.com"),
 						Kind:     "foo",
 						Name:     "bar",
 					},
@@ -963,13 +923,15 @@ func TestValidateIngressRuleValue(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			irv := &networking.IngressRuleValue{
 				HTTP: &networking.HTTPIngressRuleValue{
-					Paths: []networking.HTTPIngressPath{{
-						Path:     testCase.path,
-						PathType: &testCase.pathType,
-						Backend: networking.IngressBackend{
-							Service: &serviceBackend,
+					Paths: []networking.HTTPIngressPath{
+						{
+							Path:     testCase.path,
+							PathType: &testCase.pathType,
+							Backend: networking.IngressBackend{
+								Service: &serviceBackend,
+							},
 						},
-					}},
+					},
 				},
 			}
 			errs := validateIngressRuleValue(irv, field.NewPath("testing"), IngressValidationOptions{})
@@ -999,7 +961,7 @@ func TestValidateIngressCreate(t *testing.T) {
 		Service: serviceBackend,
 	}
 	resourceBackend := &api.TypedLocalObjectReference{
-		APIGroup: ptr.To("example.com"),
+		APIGroup: utilpointer.StringPtr("example.com"),
 		Kind:     "foo",
 		Name:     "bar",
 	}
@@ -1016,13 +978,12 @@ func TestValidateIngressCreate(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		tweakIngress       func(ingress *networking.Ingress)
-		expectedErrs       field.ErrorList
-		relaxedServiceName bool
+		tweakIngress func(ingress *networking.Ingress)
+		expectedErrs field.ErrorList
 	}{
 		"class field set": {
 			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.IngressClassName = ptr.To("bar")
+				ingress.Spec.IngressClassName = utilpointer.StringPtr("bar")
 			},
 			expectedErrs: field.ErrorList{},
 		},
@@ -1032,19 +993,12 @@ func TestValidateIngressCreate(t *testing.T) {
 			},
 			expectedErrs: field.ErrorList{},
 		},
-		"class field and annotation set with same value": {
+		"class field and annotation set": {
 			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.IngressClassName = ptr.To("foo")
+				ingress.Spec.IngressClassName = utilpointer.StringPtr("bar")
 				ingress.Annotations = map[string]string{annotationIngressClass: "foo"}
 			},
-			expectedErrs: field.ErrorList{},
-		},
-		"class field and annotation set with different value": {
-			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.IngressClassName = ptr.To("bar")
-				ingress.Annotations = map[string]string{annotationIngressClass: "foo"}
-			},
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("annotations").Child(annotationIngressClass), "foo", "must match `ingressClassName` when both are specified")},
+			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("annotations").Child(annotationIngressClass), "foo", "can not be set when the class field is also set")},
 		},
 		"valid regex path": {
 			tweakIngress: func(ingress *networking.Ingress) {
@@ -1151,76 +1105,10 @@ func TestValidateIngressCreate(t *testing.T) {
 			},
 			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec").Child("rules").Index(0).Child("http").Child("paths").Index(0).Child("path"), "foo", `must be an absolute path`)},
 		},
-		"create service name with RelaxedServiceNameValidation feature gate enabled": {
-			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.Rules = []networking.IngressRule{{
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &exactPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "1test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-			},
-			relaxedServiceName: true,
-		},
-		"create default service name with RelaxedServiceNameValidation feature gate enabled": {
-			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "1-test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-			},
-			relaxedServiceName: true,
-		},
-		"create service name with RelaxedServiceNameValidation feature gate disabled": {
-			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.Rules = []networking.IngressRule{{
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &exactPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "1-test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-			},
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec").Child("rules").Index(0).Child("http").Child("paths").Index(0).Child("backend").Child("service").Child("name"), "1-test-service", `a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')`)},
-		},
-		"create default service name with RelaxedServiceNameValidation feature gate disabled": {
-			tweakIngress: func(ingress *networking.Ingress) {
-				ingress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "1-test-default-backend",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-			},
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec").Child("defaultBackend").Child("service").Child("name"), "1-test-default-backend", `a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')`)},
-		},
 	}
 
 	for name, testCase := range testCases {
 		t.Run(name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RelaxedServiceNameValidation, testCase.relaxedServiceName)
-
 			newIngress := baseIngress.DeepCopy()
 			testCase.tweakIngress(newIngress)
 			errs := ValidateIngressCreate(newIngress)
@@ -1250,7 +1138,7 @@ func TestValidateIngressUpdate(t *testing.T) {
 		Service: serviceBackend,
 	}
 	resourceBackend := &api.TypedLocalObjectReference{
-		APIGroup: ptr.To("example.com"),
+		APIGroup: utilpointer.StringPtr("example.com"),
 		Kind:     "foo",
 		Name:     "bar",
 	}
@@ -1266,13 +1154,12 @@ func TestValidateIngressUpdate(t *testing.T) {
 	}
 
 	testCases := map[string]struct {
-		tweakIngresses     func(newIngress, oldIngress *networking.Ingress)
-		expectedErrs       field.ErrorList
-		relaxedServiceName bool
+		tweakIngresses func(newIngress, oldIngress *networking.Ingress)
+		expectedErrs   field.ErrorList
 	}{
 		"class field set": {
 			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				newIngress.Spec.IngressClassName = ptr.To("bar")
+				newIngress.Spec.IngressClassName = utilpointer.StringPtr("bar")
 			},
 			expectedErrs: field.ErrorList{},
 		},
@@ -1284,7 +1171,7 @@ func TestValidateIngressUpdate(t *testing.T) {
 		},
 		"class field and annotation set": {
 			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				newIngress.Spec.IngressClassName = ptr.To("bar")
+				newIngress.Spec.IngressClassName = utilpointer.StringPtr("bar")
 				newIngress.Annotations = map[string]string{annotationIngressClass: "foo"}
 			},
 			expectedErrs: field.ErrorList{},
@@ -1624,226 +1511,6 @@ func TestValidateIngressUpdate(t *testing.T) {
 				}}
 			},
 		},
-		"update service to conform to relaxed service name - RelaxedServiceNameValidation disabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-				newIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "1-test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-			},
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec").Child("rules").Index(0).Child("http").Child("paths").Index(0).Child("backend").Child("service").Child("name"), "1-test-service", `a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')`)},
-		},
-		"update defaultBackend service to conform to relaxed service name - RelaxedServiceNameValidation disabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-				newIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "1-test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-			},
-			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec").Child("defaultBackend").Child("service").Child("name"), "1-test-service", `a DNS-1035 label must consist of lower case alphanumeric characters or '-', start with an alphabetic character, and end with an alphanumeric character (e.g. 'my-name',  or 'abc-123', regex used for validation is '[a-z]([-a-z0-9]*[a-z0-9])?')`)},
-		},
-		"update service to conform to relaxed service name - RelaxedServiceNameValidation enabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-				newIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "1-test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-			},
-			relaxedServiceName: true,
-		},
-		"update defaultBackend service to conform to relaxed service name - RelaxedServiceNameValidation enabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-				newIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "1-test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-			},
-			relaxedServiceName: true,
-		},
-		"updating an already existing relaxed validation service name with RelaxedServiceNameValidation disabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "1-test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-				newIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "2-test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-			},
-		},
-		"updating an already existing relaxed validation defaultBackend service name with RelaxedServiceNameValidation disabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "1-test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-				newIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "2-test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-			},
-		},
-		"updating an already existing relaxed validation service name to a non-relaxed name with RelaxedServiceNameValidation disabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "1-test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-				newIngress.Spec.Rules = []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/",
-								PathType: &implementationPathType,
-								Backend: networking.IngressBackend{
-									Service: &networking.IngressServiceBackend{
-										Name: "test-service",
-										Port: networking.ServiceBackendPort{Number: 80},
-									},
-								},
-							}},
-						},
-					},
-				}}
-			},
-		},
-		"updating an already existing relaxed validation defaultBackend service name to a non-relaxed name with RelaxedServiceNameValidation disabled": {
-			tweakIngresses: func(newIngress, oldIngress *networking.Ingress) {
-				oldIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "1-test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-				newIngress.Spec.DefaultBackend = &networking.IngressBackend{
-					Service: &networking.IngressServiceBackend{
-						Name: "test-service",
-						Port: networking.ServiceBackendPort{Number: 80},
-					},
-				}
-			},
-		},
 	}
 
 	for name, testCase := range testCases {
@@ -1851,7 +1518,6 @@ func TestValidateIngressUpdate(t *testing.T) {
 			newIngress := baseIngress.DeepCopy()
 			oldIngress := baseIngress.DeepCopy()
 			testCase.tweakIngresses(newIngress, oldIngress)
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RelaxedServiceNameValidation, testCase.relaxedServiceName)
 
 			errs := ValidateIngressUpdate(newIngress, oldIngress)
 
@@ -1925,48 +1591,48 @@ func TestValidateIngressClass(t *testing.T) {
 		},
 		"valid name, controller too long": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/"+strings.Repeat("a", 244)),
-			expectedErrs: field.ErrorList{field.TooLong(field.NewPath("spec.controller"), "" /*unused*/, 250)},
+			expectedErrs: field.ErrorList{field.TooLong(field.NewPath("spec.controller"), "", 250)},
 		},
 		"valid name, valid controller, valid params": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(ptr.To("example.com"), "foo", "bar", ptr.To("Cluster"), nil)),
+				setParams(makeIngressClassParams(utilpointer.StringPtr("example.com"), "foo", "bar", utilpointer.StringPtr("Cluster"), nil)),
 			),
 			expectedErrs: field.ErrorList{},
 		},
 		"valid name, valid controller, invalid params (no kind)": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(ptr.To("example.com"), "", "bar", ptr.To("Cluster"), nil)),
+				setParams(makeIngressClassParams(utilpointer.StringPtr("example.com"), "", "bar", utilpointer.StringPtr("Cluster"), nil)),
 			),
-			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec.parameters.kind"), "")},
+			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec.parameters.kind"), "kind is required")},
 		},
 		"valid name, valid controller, invalid params (no name)": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(ptr.To("example.com"), "foo", "", ptr.To("Cluster"), nil)),
+				setParams(makeIngressClassParams(utilpointer.StringPtr("example.com"), "foo", "", utilpointer.StringPtr("Cluster"), nil)),
 			),
-			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec.parameters.name"), "")},
+			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec.parameters.name"), "name is required")},
 		},
 		"valid name, valid controller, invalid params (bad kind)": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo/", "bar", ptr.To("Cluster"), nil)),
+				setParams(makeIngressClassParams(nil, "foo/", "bar", utilpointer.StringPtr("Cluster"), nil)),
 			),
 			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec.parameters.kind"), "foo/", "may not contain '/'")},
 		},
 		"valid name, valid controller, invalid params (bad scope)": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("bad-scope"), nil)),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("bad-scope"), nil)),
 			),
 			expectedErrs: field.ErrorList{field.NotSupported(field.NewPath("spec.parameters.scope"),
 				"bad-scope", []string{"Cluster", "Namespace"})},
 		},
 		"valid name, valid controller, valid Namespace scope": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("Namespace"), ptr.To("foo-ns"))),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("Namespace"), utilpointer.StringPtr("foo-ns"))),
 			),
 			expectedErrs: field.ErrorList{},
 		},
 		"valid name, valid controller, valid scope, invalid namespace": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("Namespace"), ptr.To("foo_ns"))),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("Namespace"), utilpointer.StringPtr("foo_ns"))),
 			),
 			expectedErrs: field.ErrorList{field.Invalid(field.NewPath("spec.parameters.namespace"), "foo_ns",
 				"a lowercase RFC 1123 label must consist of lower case alphanumeric characters or '-',"+
@@ -1975,35 +1641,27 @@ func TestValidateIngressClass(t *testing.T) {
 		},
 		"valid name, valid controller, valid Cluster scope": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("Cluster"), nil)),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("Cluster"), nil)),
 			),
 			expectedErrs: field.ErrorList{},
 		},
-		"valid name, valid controller, invalid scope": {
-			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", nil, ptr.To("foo_ns"))),
-			),
-			expectedErrs: field.ErrorList{
-				field.Required(field.NewPath("spec.parameters.scope"), ""),
-			},
-		},
 		"namespace not set when scope is Namespace": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("Namespace"), nil)),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("Namespace"), nil)),
 			),
 			expectedErrs: field.ErrorList{field.Required(field.NewPath("spec.parameters.namespace"),
 				"`parameters.scope` is set to 'Namespace'")},
 		},
 		"namespace is forbidden when scope is Cluster": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("Cluster"), ptr.To("foo-ns"))),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("Cluster"), utilpointer.StringPtr("foo-ns"))),
 			),
 			expectedErrs: field.ErrorList{field.Forbidden(field.NewPath("spec.parameters.namespace"),
 				"`parameters.scope` is set to 'Cluster'")},
 		},
 		"empty namespace is forbidden when scope is Cluster": {
 			ingressClass: makeValidIngressClass("test123", "foo.co/bar",
-				setParams(makeIngressClassParams(nil, "foo", "bar", ptr.To("Cluster"), ptr.To(""))),
+				setParams(makeIngressClassParams(nil, "foo", "bar", utilpointer.StringPtr("Cluster"), utilpointer.StringPtr(""))),
 			),
 			expectedErrs: field.ErrorList{field.Forbidden(field.NewPath("spec.parameters.namespace"),
 				"`parameters.scope` is set to 'Cluster'")},
@@ -2054,7 +1712,7 @@ func TestValidateIngressClassUpdate(t *testing.T) {
 			newIngressClass: makeValidIngressClass("test123", "foo.co/bar",
 				setResourceVersion("2"),
 				setParams(
-					makeIngressClassParams(ptr.To("v1"), "ConfigMap", "foo", ptr.To("Namespace"), ptr.To("bar")),
+					makeIngressClassParams(utilpointer.StringPtr("v1"), "ConfigMap", "foo", utilpointer.StringPtr("Namespace"), utilpointer.StringPtr("bar")),
 				),
 			),
 			oldIngressClass: makeValidIngressClass("test123", "foo.co/bar"),
@@ -2098,18 +1756,22 @@ func TestValidateIngressTLS(t *testing.T) {
 			},
 			Spec: networking.IngressSpec{
 				DefaultBackend: &defaultBackend,
-				Rules: []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:     "/foo",
-								PathType: &pathTypeImplementationSpecific,
-								Backend:  defaultBackend,
-							}},
+				Rules: []networking.IngressRule{
+					{
+						Host: "foo.bar.com",
+						IngressRuleValue: networking.IngressRuleValue{
+							HTTP: &networking.HTTPIngressRuleValue{
+								Paths: []networking.HTTPIngressPath{
+									{
+										Path:     "/foo",
+										PathType: &pathTypeImplementationSpecific,
+										Backend:  defaultBackend,
+									},
+								},
+							},
 						},
 					},
-				}},
+				},
 			},
 			Status: networking.IngressStatus{
 				LoadBalancer: networking.IngressLoadBalancerStatus{
@@ -2126,9 +1788,11 @@ func TestValidateIngressTLS(t *testing.T) {
 	wildcardHost := "foo.*.bar.com"
 	badWildcardTLS := newValid()
 	badWildcardTLS.Spec.Rules[0].Host = "*.foo.bar.com"
-	badWildcardTLS.Spec.TLS = []networking.IngressTLS{{
-		Hosts: []string{wildcardHost},
-	}}
+	badWildcardTLS.Spec.TLS = []networking.IngressTLS{
+		{
+			Hosts: []string{wildcardHost},
+		},
+	}
 	badWildcardTLSErr := fmt.Sprintf("spec.tls[0].hosts[0]: Invalid value: '%v'", wildcardHost)
 	errorCases[badWildcardTLSErr] = badWildcardTLS
 
@@ -2150,9 +1814,11 @@ func TestValidateIngressTLS(t *testing.T) {
 	wildHost := "*.bar.com"
 	goodWildcardTLS := newValid()
 	goodWildcardTLS.Spec.Rules[0].Host = "*.bar.com"
-	goodWildcardTLS.Spec.TLS = []networking.IngressTLS{{
-		Hosts: []string{wildHost},
-	}}
+	goodWildcardTLS.Spec.TLS = []networking.IngressTLS{
+		{
+			Hosts: []string{wildHost},
+		},
+	}
 	validCases[fmt.Sprintf("spec.tls[0].hosts: Valid value: '%v'", wildHost)] = goodWildcardTLS
 	for k, v := range validCases {
 		errs := validateIngress(&v, IngressValidationOptions{})
@@ -2183,17 +1849,21 @@ func TestValidateEmptyIngressTLS(t *testing.T) {
 				Namespace: metav1.NamespaceDefault,
 			},
 			Spec: networking.IngressSpec{
-				Rules: []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								PathType: &pathTypeImplementationSpecific,
-								Backend:  defaultBackend,
-							}},
+				Rules: []networking.IngressRule{
+					{
+						Host: "foo.bar.com",
+						IngressRuleValue: networking.IngressRuleValue{
+							HTTP: &networking.HTTPIngressRuleValue{
+								Paths: []networking.HTTPIngressPath{
+									{
+										PathType: &pathTypeImplementationSpecific,
+										Backend:  defaultBackend,
+									},
+								},
+							},
 						},
 					},
-				}},
+				},
 			},
 		}
 	}
@@ -2205,9 +1875,11 @@ func TestValidateEmptyIngressTLS(t *testing.T) {
 	}
 	validCases[fmt.Sprintf("spec.tls[0]: Valid value: %v", goodEmptyTLS.Spec.TLS[0])] = goodEmptyTLS
 	goodEmptyHosts := newValid()
-	goodEmptyHosts.Spec.TLS = []networking.IngressTLS{{
-		Hosts: []string{},
-	}}
+	goodEmptyHosts.Spec.TLS = []networking.IngressTLS{
+		{
+			Hosts: []string{},
+		},
+	}
 	validCases[fmt.Sprintf("spec.tls[0]: Valid value: %v", goodEmptyHosts.Spec.TLS[0])] = goodEmptyHosts
 	for k, v := range validCases {
 		errs := validateIngress(&v, IngressValidationOptions{})
@@ -2237,17 +1909,21 @@ func TestValidateIngressStatusUpdate(t *testing.T) {
 			},
 			Spec: networking.IngressSpec{
 				DefaultBackend: &defaultBackend,
-				Rules: []networking.IngressRule{{
-					Host: "foo.bar.com",
-					IngressRuleValue: networking.IngressRuleValue{
-						HTTP: &networking.HTTPIngressRuleValue{
-							Paths: []networking.HTTPIngressPath{{
-								Path:    "/foo",
-								Backend: defaultBackend,
-							}},
+				Rules: []networking.IngressRule{
+					{
+						Host: "foo.bar.com",
+						IngressRuleValue: networking.IngressRuleValue{
+							HTTP: &networking.HTTPIngressRuleValue{
+								Paths: []networking.HTTPIngressPath{
+									{
+										Path:    "/foo",
+										Backend: defaultBackend,
+									},
+								},
+							},
 						},
 					},
-				}},
+				},
 			},
 			Status: networking.IngressStatus{
 				LoadBalancer: networking.IngressLoadBalancerStatus{
@@ -2275,14 +1951,6 @@ func TestValidateIngressStatusUpdate(t *testing.T) {
 			},
 		},
 	}
-	legacyIP := newValid()
-	legacyIP.Status = networking.IngressStatus{
-		LoadBalancer: networking.IngressLoadBalancerStatus{
-			Ingress: []networking.IngressLoadBalancerIngress{
-				{IP: "001.002.003.004", Hostname: "foo.com"},
-			},
-		},
-	}
 	invalidHostname := newValid()
 	invalidHostname.Status = networking.IngressStatus{
 		LoadBalancer: networking.IngressLoadBalancerStatus{
@@ -2292,755 +1960,237 @@ func TestValidateIngressStatusUpdate(t *testing.T) {
 		},
 	}
 
-	successCases := map[string]struct {
-		oldValue  networking.Ingress
-		newValue  networking.Ingress
-		legacyIPs bool
-	}{
-		"success": {
-			oldValue: oldValue,
-			newValue: newValue,
-		},
-		"legacy IPs with legacy validation": {
-			oldValue:  oldValue,
-			newValue:  legacyIP,
-			legacyIPs: true,
-		},
-		"legacy IPs unchanged in update": {
-			oldValue: legacyIP,
-			newValue: legacyIP,
-		},
-	}
-	for k, tc := range successCases {
-		t.Run(k, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, !tc.legacyIPs)
-
-			errs := ValidateIngressStatusUpdate(&tc.newValue, &tc.oldValue)
-			if len(errs) != 0 {
-				t.Errorf("Unexpected error %v", errs)
-			}
-		})
+	errs := ValidateIngressStatusUpdate(&newValue, &oldValue)
+	if len(errs) != 0 {
+		t.Errorf("Unexpected error %v", errs)
 	}
 
 	errorCases := map[string]networking.Ingress{
-		"status.loadBalancer.ingress[0].ip: must be a valid IP address": invalidIP,
-		"status.loadBalancer.ingress[0].ip: must not have leading 0s":   legacyIP,
-		"status.loadBalancer.ingress[0].hostname: must be a DNS name":   invalidHostname,
+		"status.loadBalancer.ingress[0].ip: Invalid value":       invalidIP,
+		"status.loadBalancer.ingress[0].hostname: Invalid value": invalidHostname,
 	}
 	for k, v := range errorCases {
-		t.Run(k, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StrictIPCIDRValidation, true)
-
-			errs := ValidateIngressStatusUpdate(&v, &oldValue)
-			if len(errs) == 0 {
-				t.Errorf("expected failure")
-			} else {
-				s := strings.SplitN(k, ":", 2)
-				err := errs[0]
-				if err.Field != s[0] || !strings.Contains(err.Error(), s[1]) {
-					t.Errorf("unexpected error: %q, expected: %q", err, k)
-				}
+		errs := ValidateIngressStatusUpdate(&v, &oldValue)
+		if len(errs) == 0 {
+			t.Errorf("expected failure for %s", k)
+		} else {
+			s := strings.Split(k, ":")
+			err := errs[0]
+			if err.Field != s[0] || !strings.Contains(err.Error(), s[1]) {
+				t.Errorf("unexpected error: %q, expected: %q", err, k)
 			}
-		})
+		}
 	}
 }
 
-func TestValidateIPAddress(t *testing.T) {
-	testCases := map[string]struct {
-		expectedErrors int
-		ipAddress      *networking.IPAddress
-	}{
-		"empty-ipaddress-bad-name": {
-			expectedErrors: 1,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "",
-						Resource:  "services",
-						Name:      "foo",
-						Namespace: "bar",
+func makeNodeSelector(key string, op api.NodeSelectorOperator, values []string) *api.NodeSelector {
+	return &api.NodeSelector{
+		NodeSelectorTerms: []api.NodeSelectorTerm{
+			{
+				MatchExpressions: []api.NodeSelectorRequirement{
+					{
+						Key:      key,
+						Operator: op,
+						Values:   values,
 					},
 				},
 			},
 		},
-		"empty-ipaddress-bad-name-no-parent-reference": {
-			expectedErrors: 2,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-			},
-		},
-
-		"good-ipaddress": {
-			expectedErrors: 0,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "192.168.1.1",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "",
-						Resource:  "services",
-						Name:      "foo",
-						Namespace: "bar",
-					},
-				},
-			},
-		},
-		"good-ipaddress-gateway": {
-			expectedErrors: 0,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "192.168.1.1",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "gateway.networking.k8s.io",
-						Resource:  "gateway",
-						Name:      "foo",
-						Namespace: "bar",
-					},
-				},
-			},
-		},
-		"good-ipv6address": {
-			expectedErrors: 0,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "2001:4860:4860::8888",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "",
-						Resource:  "services",
-						Name:      "foo",
-						Namespace: "bar",
-					},
-				},
-			},
-		},
-		"non-canonica-ipv6address": {
-			expectedErrors: 1,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "2001:4860:4860:0::8888",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "",
-						Resource:  "services",
-						Name:      "foo",
-						Namespace: "bar",
-					},
-				},
-			},
-		},
-		"missing-ipaddress-reference": {
-			expectedErrors: 1,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "192.168.1.1",
-				},
-			},
-		},
-		"wrong-ipaddress-reference": {
-			expectedErrors: 1,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "192.168.1.1",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "custom.resource.com",
-						Resource:  "services",
-						Name:      "foo$%&",
-						Namespace: "",
-					},
-				},
-			},
-		},
-		"wrong-ipaddress-reference-multiple-errors": {
-			expectedErrors: 4,
-			ipAddress: &networking.IPAddress{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "192.168.1.1",
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     ".cust@m.resource.com",
-						Resource:  "",
-						Name:      "",
-						Namespace: "bar$$$$$%@",
-					},
-				},
-			},
-		},
-	}
-
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			errs := ValidateIPAddress(testCase.ipAddress)
-			if len(errs) != testCase.expectedErrors {
-				t.Errorf("Expected %d errors, got %d errors: %v", testCase.expectedErrors, len(errs), errs)
-			}
-		})
 	}
 }
 
-func TestValidateIPAddressUpdate(t *testing.T) {
-	old := &networking.IPAddress{
+func makeClusterCIDR(perNodeHostBits int32, ipv4, ipv6 string, nodeSelector *api.NodeSelector) *networking.ClusterCIDR {
+	return &networking.ClusterCIDR{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:            "192.168.1.1",
-			ResourceVersion: "1",
+			Name:            "foo",
+			ResourceVersion: "9",
 		},
-		Spec: networking.IPAddressSpec{
-			ParentRef: &networking.ParentReference{
-				Group:     "custom.resource.com",
-				Resource:  "services",
-				Name:      "foo",
-				Namespace: "bar",
-			},
+		Spec: networking.ClusterCIDRSpec{
+			PerNodeHostBits: perNodeHostBits,
+			IPv4:            ipv4,
+			IPv6:            ipv6,
+			NodeSelector:    nodeSelector,
 		},
 	}
+}
+
+func TestValidateClusterCIDR(t *testing.T) {
+	testCases := []struct {
+		name      string
+		cc        *networking.ClusterCIDR
+		expectErr bool
+	}{
+		{
+			name:      "valid SingleStack IPv4 ClusterCIDR",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid SingleStack IPv4 ClusterCIDR, perNodeHostBits = maxPerNodeHostBits",
+			cc:        makeClusterCIDR(16, "10.1.0.0/16", "", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid SingleStack IPv4 ClusterCIDR, perNodeHostBits > minPerNodeHostBits",
+			cc:        makeClusterCIDR(4, "10.1.0.0/16", "", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid SingleStack IPv6 ClusterCIDR",
+			cc:        makeClusterCIDR(8, "", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid SingleStack IPv6 ClusterCIDR, perNodeHostBits = maxPerNodeHostBit",
+			cc:        makeClusterCIDR(64, "", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid SingleStack IPv6 ClusterCIDR, perNodeHostBits > minPerNodeHostBit",
+			cc:        makeClusterCIDR(4, "", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid SingleStack IPv6 ClusterCIDR perNodeHostBits=100",
+			cc:        makeClusterCIDR(100, "", "fd00:1:1::/16", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid DualStack ClusterCIDR",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "valid DualStack ClusterCIDR, no NodeSelector",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "fd00:1:1::/64", nil),
+			expectErr: false,
+		},
+		// Failure cases.
+		{
+			name:      "invalid ClusterCIDR, no IPv4 or IPv6 CIDR",
+			cc:        makeClusterCIDR(8, "", "", nil),
+			expectErr: true,
+		},
+		{
+			name:      "invalid ClusterCIDR, invalid nodeSelector",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("NoUppercaseOrSpecialCharsLike=Equals", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		// IPv4 tests.
+		{
+			name:      "invalid SingleStack IPv4 ClusterCIDR, invalid spec.IPv4",
+			cc:        makeClusterCIDR(8, "test", "", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid Singlestack IPv4 ClusterCIDR, perNodeHostBits > maxPerNodeHostBits",
+			cc:        makeClusterCIDR(100, "10.1.0.0/16", "", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid SingleStack IPv4 ClusterCIDR, perNodeHostBits < minPerNodeHostBits",
+			cc:        makeClusterCIDR(2, "10.1.0.0/16", "", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		// IPv6 tests.
+		{
+			name:      "invalid SingleStack IPv6 ClusterCIDR, invalid spec.IPv6",
+			cc:        makeClusterCIDR(8, "", "testv6", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid SingleStack IPv6 ClusterCIDR, valid IPv4 CIDR in spec.IPv6",
+			cc:        makeClusterCIDR(8, "", "10.2.0.0/16", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid SingleStack IPv6 ClusterCIDR, invalid perNodeHostBits > maxPerNodeHostBits",
+			cc:        makeClusterCIDR(12, "", "fd00::/120", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid SingleStack IPv6 ClusterCIDR, invalid perNodeHostBits < minPerNodeHostBits",
+			cc:        makeClusterCIDR(3, "", "fd00::/120", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		// DualStack tests
+		{
+			name:      "invalid DualStack ClusterCIDR, valid spec.IPv4, invalid spec.IPv6",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "testv6", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid DualStack ClusterCIDR, valid spec.IPv6, invalid spec.IPv4",
+			cc:        makeClusterCIDR(8, "testv4", "fd00::/120", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid DualStack ClusterCIDR, invalid perNodeHostBits > maxPerNodeHostBits",
+			cc:        makeClusterCIDR(24, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "invalid DualStack ClusterCIDR, valid IPv6 CIDR in spec.IPv4",
+			cc:        makeClusterCIDR(8, "fd00::/120", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			err := ValidateClusterCIDR(testCase.cc)
+			if !testCase.expectErr && err != nil {
+				t.Errorf("ValidateClusterCIDR(%+v) must be successful for test '%s', got %v", testCase.cc, testCase.name, err)
+			}
+			if testCase.expectErr && err == nil {
+				t.Errorf("ValidateClusterCIDR(%+v) must return an error for test: %s, but got nil", testCase.cc, testCase.name)
+			}
+		})
+	}
+}
+
+func TestValidateClusterConfigUpdate(t *testing.T) {
+	oldCCC := makeClusterCIDR(8, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}))
 
 	testCases := []struct {
 		name      string
-		new       func(svc *networking.IPAddress) *networking.IPAddress
+		cc        *networking.ClusterCIDR
 		expectErr bool
-	}{{
-		name: "Successful update, no changes",
-		new: func(old *networking.IPAddress) *networking.IPAddress {
-			out := old.DeepCopy()
-			return out
-		},
-		expectErr: false,
-	},
-
+	}{
 		{
-			name: "Failed update, update spec.ParentRef",
-			new: func(svc *networking.IPAddress) *networking.IPAddress {
-				out := svc.DeepCopy()
-				out.Spec.ParentRef = &networking.ParentReference{
-					Group:     "custom.resource.com",
-					Resource:  "Gateway",
-					Name:      "foo",
-					Namespace: "bar",
-				}
-
-				return out
-			}, expectErr: true,
-		}, {
-			name: "Failed update, delete spec.ParentRef",
-			new: func(svc *networking.IPAddress) *networking.IPAddress {
-				out := svc.DeepCopy()
-				out.Spec.ParentRef = nil
-				return out
-			}, expectErr: true,
+			name:      "Successful update, no changes to ClusterCIDR.Spec",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: false,
+		},
+		{
+			name:      "Failed update, update spec.PerNodeHostBits",
+			cc:        makeClusterCIDR(12, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "Failed update, update spec.IPv4",
+			cc:        makeClusterCIDR(8, "10.2.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "Failed update, update spec.IPv6",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "fd00:2:/112", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"})),
+			expectErr: true,
+		},
+		{
+			name:      "Failed update, update spec.NodeSelector",
+			cc:        makeClusterCIDR(8, "10.1.0.0/16", "fd00:1:1::/64", makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar2"})),
+			expectErr: true,
 		},
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			err := ValidateIPAddressUpdate(testCase.new(old), old)
+			err := ValidateClusterCIDRUpdate(testCase.cc, oldCCC)
 			if !testCase.expectErr && err != nil {
-				t.Errorf("ValidateIPAddressUpdate must be successful for test '%s', got %v", testCase.name, err)
+				t.Errorf("ValidateClusterCIDRUpdate(%+v) must be successful for test '%s', got %v", testCase.cc, testCase.name, err)
 			}
 			if testCase.expectErr && err == nil {
-				t.Errorf("ValidateIPAddressUpdate must return error for test: %s, but got nil", testCase.name)
-			}
-		})
-	}
-}
-
-func TestValidateServiceCIDR(t *testing.T) {
-
-	testCases := map[string]struct {
-		expectedErrors int
-		ipRange        *networking.ServiceCIDR
-	}{
-		"empty-iprange": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-			},
-		},
-		"three-ipranges": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.0.0/24", "fd00::/64", "10.0.0.0/16"},
-				},
-			},
-		},
-		"good-iprange-ipv4": {
-			expectedErrors: 0,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.0.0/24"},
-				},
-			},
-		},
-		"good-iprange-ipv6": {
-			expectedErrors: 0,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"fd00:1234::/64"},
-				},
-			},
-		},
-		"good-iprange-ipv4-ipv6": {
-			expectedErrors: 0,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.0.0/24", "fd00:1234::/64"},
-				},
-			},
-		},
-		"not-iprange-ipv4": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"asdasdasd"},
-				},
-			},
-		},
-		"iponly-iprange-ipv4": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.0.1"},
-				},
-			},
-		},
-		"badip-iprange-ipv4": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.0.1/24"},
-				},
-			},
-		},
-		"badip-iprange-ipv6": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"fd00:1234::2/64"},
-				},
-			},
-		},
-		"badip-iprange-caps-ipv6": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"FD00:1234::0/64"},
-				},
-			},
-		},
-		"good-iprange-ipv4-bad-ipv6": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.0.0/24", "FD00:1234::/64"},
-				},
-			},
-		},
-		"good-iprange-ipv6-bad-ipv4": {
-			expectedErrors: 1,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.007.0/24", "fd00:1234::/64"},
-				},
-			},
-		},
-		"bad-iprange-ipv6-bad-ipv4": {
-			expectedErrors: 2,
-			ipRange: &networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-name",
-				},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"192.168.007.0/24", "MN00:1234::/64"},
-				},
-			},
-		},
-	}
-
-	for name, testCase := range testCases {
-		t.Run(name, func(t *testing.T) {
-			errs := ValidateServiceCIDR(testCase.ipRange)
-			if len(errs) != testCase.expectedErrors {
-				t.Errorf("Expected %d errors, got %d errors: %v", testCase.expectedErrors, len(errs), errs)
-			}
-		})
-	}
-}
-
-func TestValidateServiceCIDRUpdate(t *testing.T) {
-	oldServiceCIDRv4 := &networking.ServiceCIDR{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "mysvc-v4",
-			ResourceVersion: "1",
-		},
-		Spec: networking.ServiceCIDRSpec{
-			CIDRs: []string{"192.168.0.0/24"},
-		},
-	}
-	oldServiceCIDRv6 := &networking.ServiceCIDR{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "mysvc-v6",
-			ResourceVersion: "1",
-		},
-		Spec: networking.ServiceCIDRSpec{
-			CIDRs: []string{"fd00:1234::/64"},
-		},
-	}
-	oldServiceCIDRDual := &networking.ServiceCIDR{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:            "mysvc-dual",
-			ResourceVersion: "1",
-		},
-		Spec: networking.ServiceCIDRSpec{
-			CIDRs: []string{"192.168.0.0/24", "fd00:1234::/64"},
-		},
-	}
-
-	// Define expected immutable field error for convenience
-	cidrsPath := field.NewPath("spec").Child("cidrs")
-	cidr0Path := cidrsPath.Index(0)
-	cidr1Path := cidrsPath.Index(1)
-
-	testCases := []struct {
-		name         string
-		old          *networking.ServiceCIDR
-		new          *networking.ServiceCIDR
-		expectedErrs field.ErrorList
-	}{
-		{
-			name: "Successful update, no changes (dual)",
-			old:  oldServiceCIDRDual,
-			new:  oldServiceCIDRDual.DeepCopy(),
-		},
-		{
-			name: "Successful update, no changes (v4)",
-			old:  oldServiceCIDRv4,
-			new:  oldServiceCIDRv4.DeepCopy(),
-		},
-		{
-			name: "Successful update, single IPv4 to dual stack upgrade",
-			old:  oldServiceCIDRv4,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv4.DeepCopy()
-				out.Spec.CIDRs = []string{"192.168.0.0/24", "fd00:1234::/64"} // Add IPv6
-				return out
-			}(),
-		},
-		{
-			name: "Successful update, single IPv6 to dual stack upgrade",
-			old:  oldServiceCIDRv6,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv6.DeepCopy()
-				out.Spec.CIDRs = []string{"fd00:1234::/64", "192.168.0.0/24"} // Add IPv4
-				return out
-			}(),
-		},
-		{
-			name: "Failed update, change CIDRs (dual)",
-			old:  oldServiceCIDRDual,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRDual.DeepCopy()
-				out.Spec.CIDRs = []string{"10.0.0.0/16", "fd00:abcd::/64"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{
-				field.Invalid(cidr0Path, "10.0.0.0/16", apimachineryvalidation.FieldImmutableErrorMsg),
-				field.Invalid(cidr1Path, "fd00:abcd::/64", apimachineryvalidation.FieldImmutableErrorMsg),
-			},
-		},
-		{
-			name: "Failed update, change CIDRs (single)",
-			old:  oldServiceCIDRv4,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv4.DeepCopy()
-				out.Spec.CIDRs = []string{"10.0.0.0/16"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{field.Invalid(cidr0Path, "10.0.0.0/16", apimachineryvalidation.FieldImmutableErrorMsg)},
-		},
-		{
-			name: "Failed update, single IPv4 to dual stack upgrade with primary change",
-			old:  oldServiceCIDRv4,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv4.DeepCopy()
-				// Change primary CIDR during upgrade
-				out.Spec.CIDRs = []string{"10.0.0.0/16", "fd00:1234::/64"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{field.Invalid(cidr0Path, "10.0.0.0/16", apimachineryvalidation.FieldImmutableErrorMsg)},
-		},
-		{
-			name: "Failed update, single IPv6 to dual stack upgrade with primary change",
-			old:  oldServiceCIDRv6,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv6.DeepCopy()
-				// Change primary CIDR during upgrade
-				out.Spec.CIDRs = []string{"fd00:abcd::/64", "192.168.0.0/24"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{field.Invalid(cidr0Path, "fd00:abcd::/64", apimachineryvalidation.FieldImmutableErrorMsg)},
-		},
-		{
-			name: "Failed update, dual stack downgrade to single",
-			old:  oldServiceCIDRDual,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRDual.DeepCopy()
-				out.Spec.CIDRs = []string{"192.168.0.0/24"} // Remove IPv6
-				return out
-			}(),
-			expectedErrs: field.ErrorList{field.Invalid(cidrsPath, []string{"192.168.0.0/24"}, apimachineryvalidation.FieldImmutableErrorMsg)},
-		},
-		{
-			name: "Failed update, dual stack reorder",
-			old:  oldServiceCIDRDual,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRDual.DeepCopy()
-				// Swap order
-				out.Spec.CIDRs = []string{"fd00:1234::/64", "192.168.0.0/24"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{
-				field.Invalid(cidr0Path, "fd00:1234::/64", apimachineryvalidation.FieldImmutableErrorMsg),
-				field.Invalid(cidr1Path, "192.168.0.0/24", apimachineryvalidation.FieldImmutableErrorMsg),
-			},
-		},
-		{
-			name: "Failed update, add invalid CIDR during upgrade",
-			old:  oldServiceCIDRv4,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv4.DeepCopy()
-				out.Spec.CIDRs = []string{"192.168.0.0/24", "invalid-cidr"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{field.Invalid(cidrsPath.Index(1), "invalid-cidr", "must be a valid CIDR value, (e.g. 10.9.8.0/24 or 2001:db8::/64)")},
-		},
-		{
-			name: "Failed update, add duplicate family CIDR during upgrade",
-			old:  oldServiceCIDRv4,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv4.DeepCopy()
-				out.Spec.CIDRs = []string{"192.168.0.0/24", "10.0.0.0/16"}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{field.Invalid(cidrsPath, []string{"192.168.0.0/24", "10.0.0.0/16"}, "may specify no more than one IP for each IP family, i.e 192.168.0.0/24 and 2001:db8::/64")},
-		},
-		{
-			name: "Failed update, dual stack remove one cidr",
-			old:  oldServiceCIDRDual,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRDual.DeepCopy()
-				out.Spec.CIDRs = out.Spec.CIDRs[0:1]
-				return out
-			}(),
-			expectedErrs: field.ErrorList{
-				field.Invalid(cidrsPath, []string{"192.168.0.0/24"}, apimachineryvalidation.FieldImmutableErrorMsg),
-			},
-		},
-		{
-			name: "Failed update, dual stack remove all cidrs",
-			old:  oldServiceCIDRDual,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRDual.DeepCopy()
-				out.Spec.CIDRs = []string{}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{
-				field.Invalid(cidrsPath, []string{}, apimachineryvalidation.FieldImmutableErrorMsg),
-			},
-		},
-		{
-			name: "Failed update, single stack remove cidr",
-			old:  oldServiceCIDRv4,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRv4.DeepCopy()
-				out.Spec.CIDRs = []string{}
-				return out
-			}(),
-			expectedErrs: field.ErrorList{
-				field.Invalid(cidrsPath, []string{}, apimachineryvalidation.FieldImmutableErrorMsg),
-			},
-		},
-		{
-			name: "Failed update, add additional cidrs",
-			old:  oldServiceCIDRDual,
-			new: func() *networking.ServiceCIDR {
-				out := oldServiceCIDRDual.DeepCopy()
-				out.Spec.CIDRs = append(out.Spec.CIDRs, "172.16.0.0/24")
-				return out
-			}(),
-			expectedErrs: field.ErrorList{
-				field.Invalid(cidrsPath, []string{"192.168.0.0/24", "fd00:1234::/64", "172.16.0.0/24"}, apimachineryvalidation.FieldImmutableErrorMsg),
-			},
-		},
-	}
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Ensure ResourceVersion is set for update validation
-			tc.new.ResourceVersion = tc.old.ResourceVersion
-			errs := ValidateServiceCIDRUpdate(tc.new, tc.old)
-
-			if len(errs) != len(tc.expectedErrs) {
-				t.Fatalf("Expected %d errors, got %d errors: %v", len(tc.expectedErrs), len(errs), errs)
-			}
-			for i, expectedErr := range tc.expectedErrs {
-				if errs[i].Error() != expectedErr.Error() {
-					t.Errorf("Expected error %d: %v, got: %v", i, expectedErr, errs[i])
-				}
-			}
-		})
-	}
-}
-
-func TestAllowRelaxedServiceNameValidation(t *testing.T) {
-	basicIngress := func(serviceNames ...string) *networking.Ingress {
-		if len(serviceNames) == 0 {
-			return &networking.Ingress{Spec: networking.IngressSpec{Rules: nil}}
-		}
-		rules := make([]networking.IngressRule, len(serviceNames))
-		for i, name := range serviceNames {
-			rules[i] = networking.IngressRule{
-				IngressRuleValue: networking.IngressRuleValue{
-					HTTP: &networking.HTTPIngressRuleValue{
-						Paths: []networking.HTTPIngressPath{{
-							Backend: networking.IngressBackend{
-								Service: &networking.IngressServiceBackend{
-									Name: name,
-									Port: networking.ServiceBackendPort{Number: 80},
-								},
-							},
-						}},
-					},
-				},
-			}
-		}
-		return &networking.Ingress{Spec: networking.IngressSpec{Rules: rules}}
-	}
-
-	ingressWithDefaultBackend := func(defaultBackendName string, ruleServiceNames ...string) *networking.Ingress {
-		ing := basicIngress(ruleServiceNames...)
-		if defaultBackendName != "" {
-			ing.Spec.DefaultBackend = &networking.IngressBackend{
-				Service: &networking.IngressServiceBackend{
-					Name: defaultBackendName,
-					Port: networking.ServiceBackendPort{Number: 80},
-				},
-			}
-		}
-		return ing
-	}
-
-	tests := []struct {
-		name    string
-		ingress *networking.Ingress
-		expect  bool
-	}{
-		{
-			name:    "nil ingress",
-			ingress: nil,
-			expect:  false,
-		},
-		{
-			name:    "no rules",
-			ingress: basicIngress(),
-			expect:  false,
-		},
-		{
-			name:    "service name is valid DNS1035 and DNS1123",
-			ingress: basicIngress("validname"),
-			expect:  false,
-		},
-		{
-			name:    "service name is valid DNS1123 but not DNS1035 (contains dash, starts with digit)",
-			ingress: basicIngress("1abc-def"),
-			expect:  true,
-		},
-		{
-			name:    "multiple rules, one triggers relaxed validation",
-			ingress: basicIngress("validname", "1abc-def"),
-			expect:  true,
-		},
-		{
-			name:    "defaultBackend with valid DNS1035 name",
-			ingress: ingressWithDefaultBackend("validname"),
-			expect:  false,
-		},
-		{
-			name:    "defaultBackend with DNS1123 valid but DNS1035 invalid name (starts with digit)",
-			ingress: ingressWithDefaultBackend("1-default-service"),
-			expect:  true,
-		},
-		{
-			name:    "defaultBackend relaxed name with valid rules",
-			ingress: ingressWithDefaultBackend("1-default", "valid-rule-service"),
-			expect:  true,
-		},
-		{
-			name:    "only rules have relaxed name, defaultBackend is valid",
-			ingress: ingressWithDefaultBackend("valid-default", "1-rule-service"),
-			expect:  true,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			// Test feature with gate disabled
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RelaxedServiceNameValidation, false)
-			got := allowRelaxedServiceNameValidation(tc.ingress)
-			if got != tc.expect {
-				t.Errorf("allowRelaxedServiceNameValidation() = %v, want %v", got, tc.expect)
-			}
-
-			// Test feature with gate enabled - it should always return true
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RelaxedServiceNameValidation, true)
-			got = allowRelaxedServiceNameValidation(tc.ingress)
-			if got != true {
-				t.Errorf("allowRelaxedServiceNameValidation() = %v, want %v", got, true)
+				t.Errorf("ValidateClusterCIDRUpdate(%+v) must return error for test: %s, but got nil", testCase.cc, testCase.name)
 			}
 		})
 	}

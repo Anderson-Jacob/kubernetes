@@ -18,84 +18,50 @@ package upgrade
 
 import (
 	"bytes"
-	_ "embed"
 	"fmt"
-	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 
-	"github.com/spf13/pflag"
-
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
-	kubeadmapiv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta4"
-	"k8s.io/kubernetes/cmd/kubeadm/app/preflight"
+	kubeadmapiv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta3"
 	"k8s.io/kubernetes/cmd/kubeadm/app/util/output"
 )
 
-//go:embed testdata/config-token.yaml
-var testConfigToken string
-
 func TestEnforceRequirements(t *testing.T) {
-	tmpDir := t.TempDir()
-	fullPath := filepath.Join(tmpDir, "test-config-file")
-	f, err := os.Create(fullPath)
-	if err != nil {
-		t.Errorf("Unable to create test file %q: %v", fullPath, err)
-	}
-	defer f.Close()
-	if _, err = f.WriteString(testConfigToken); err != nil {
-		t.Errorf("Unable to write test file %q: %v", fullPath, err)
-	}
 	tcases := []struct {
-		name               string
-		newK8sVersion      string
-		dryRun             bool
-		flags              applyPlanFlags
-		expectedErr        string
-		expectedErrNonRoot string
+		name          string
+		newK8sVersion string
+		dryRun        bool
+		flags         applyPlanFlags
+		expectedErr   bool
 	}{
 		{
-			name: "Fail pre-flight check",
-			flags: applyPlanFlags{
-				kubeConfigPath: fullPath,
-			},
-			expectedErr:        "preflight checks failed",
-			expectedErrNonRoot: "preflight checks failed",
+			name:        "Fail pre-flight check",
+			expectedErr: true,
 		},
 		{
-			name: "Bogus preflight check specify all with individual check",
+			name: "Bogus preflight check disabled when also 'all' is specified",
 			flags: applyPlanFlags{
 				ignorePreflightErrors: []string{"bogusvalue", "all"},
-				kubeConfigPath:        fullPath,
 			},
-			expectedErr: "don't specify individual checks if 'all' is used",
+			expectedErr: true,
 		},
 		{
 			name: "Fail to create client",
 			flags: applyPlanFlags{
 				ignorePreflightErrors: []string{"all"},
 			},
-			expectedErr: "couldn't create a Kubernetes client from file",
+			expectedErr: true,
 		},
 	}
 	for _, tt := range tcases {
 		t.Run(tt.name, func(t *testing.T) {
-			_, _, _, _, err := enforceRequirements(&pflag.FlagSet{}, &tt.flags, nil, tt.dryRun, false, &output.TextPrinter{})
-			if err == nil && len(tt.expectedErr) != 0 {
+			_, _, _, err := enforceRequirements(&tt.flags, nil, tt.dryRun, false, &output.TextPrinter{})
+
+			if err == nil && tt.expectedErr {
 				t.Error("Expected error, but got success")
 			}
-
-			expErr := tt.expectedErr
-			// pre-flight check expects the user to be root, so the root and non-root should hit different errors
-			isPrivileged := preflight.IsPrivilegedUserCheck{}
-			// this will return an array of errors if we're not running as a privileged user.
-			_, errors := isPrivileged.Check()
-			if len(errors) != 0 && len(tt.expectedErrNonRoot) != 0 {
-				expErr = tt.expectedErrNonRoot
-			}
-			if err != nil && !strings.Contains(err.Error(), expErr) {
-				t.Fatalf("enforceRequirements returned unexpected error, expected: %s, got %v", expErr, err)
+			if err != nil && !tt.expectedErr {
+				t.Errorf("Unexpected error: %+v", err)
 			}
 		})
 	}
@@ -134,7 +100,6 @@ func TestPrintConfiguration(t *testing.T) {
 	kind: ClusterConfiguration
 	kubernetesVersion: v1.7.1
 	networking: {}
-	proxy: {}
 	scheduler: {}
 `, kubeadmapiv1.SchemeGroupVersion.String())),
 		},
@@ -167,7 +132,6 @@ func TestPrintConfiguration(t *testing.T) {
 	kubernetesVersion: v1.7.1
 	networking:
 	  serviceSubnet: 10.96.0.1/12
-	proxy: {}
 	scheduler: {}
 `),
 		},
@@ -183,6 +147,55 @@ func TestPrintConfiguration(t *testing.T) {
 					string(rt.expectedBytes),
 					string(actualBytes),
 				)
+			}
+		})
+	}
+}
+
+func TestIsKubeadmConfigPresent(t *testing.T) {
+	var tcases = []struct {
+		name     string
+		gvkmap   kubeadmapi.DocumentMap
+		expected bool
+	}{
+		{
+			name: " Wrong Group value",
+			gvkmap: kubeadmapi.DocumentMap{
+				{Group: "foo.k8s.io", Version: "v1", Kind: "Foo"}: []byte(`kind: Foo`),
+			},
+			expected: false,
+		},
+		{
+			name: "Empty Group value",
+			gvkmap: kubeadmapi.DocumentMap{
+				{Group: "", Version: "v1", Kind: "Empty"}: []byte(`kind: Empty`),
+			},
+			expected: false,
+		},
+		{
+			name:     "Nil value",
+			gvkmap:   nil,
+			expected: false,
+		},
+		{
+			name: "Correct Group value 1",
+			gvkmap: kubeadmapi.DocumentMap{
+				{Group: "kubeadm.k8s.io", Version: "v1", Kind: "Empty"}: []byte(`kind: Empty`),
+			},
+			expected: true,
+		},
+		{
+			name: "Correct Group value 2",
+			gvkmap: kubeadmapi.DocumentMap{
+				{Group: kubeadmapi.GroupName, Version: "v1", Kind: "Empty"}: []byte(`kind: Empty`),
+			},
+			expected: true,
+		},
+	}
+	for _, tt := range tcases {
+		t.Run(tt.name, func(t *testing.T) {
+			if isKubeadmConfigPresent(tt.gvkmap) != tt.expected {
+				t.Error("unexpected result")
 			}
 		})
 	}

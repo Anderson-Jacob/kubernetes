@@ -17,10 +17,8 @@ limitations under the License.
 package v1beta1
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"time"
 
 	core "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -30,43 +28,30 @@ import (
 )
 
 func (s *server) GetPluginHandler() cache.PluginHandler {
-	// Use context.TODO() because we currently do not have a proper context to pass in.
-	// Replace this with an appropriate context when refactoring this function to accept a context parameter.
-	logger := klog.FromContext(context.TODO())
 	if f, err := os.Create(s.socketDir + "DEPRECATION"); err != nil {
-		logger.Error(err, "Failed to create deprecation file at socket dir", "path", s.socketDir)
+		klog.ErrorS(err, "Failed to create deprecation file at socket dir", "path", s.socketDir)
 	} else {
 		f.Close()
-		logger.V(4).Info("Created deprecation file", "path", f.Name())
+		klog.V(4).InfoS("Created deprecation file", "path", f.Name())
 	}
 	return s
 }
 
-func (s *server) RegisterPlugin(pluginName string, endpoint string, versions []string, pluginClientTimeout *time.Duration) error {
-	// Use context.TODO() because we currently do not have a proper context to pass in.
-	// Replace this with an appropriate context when refactoring this function to accept a context parameter.
-	ctx := context.TODO()
-	logger := klog.FromContext(ctx)
-	logger.V(2).Info("Registering plugin at endpoint", "plugin", pluginName, "endpoint", endpoint)
-	return s.connectClient(ctx, pluginName, endpoint)
+func (s *server) RegisterPlugin(pluginName string, endpoint string, versions []string) error {
+	klog.V(2).InfoS("Registering plugin at endpoint", "plugin", pluginName, "endpoint", endpoint)
+	return s.connectClient(pluginName, endpoint)
 }
 
-func (s *server) DeRegisterPlugin(pluginName, endpoint string) {
-	logger := klog.FromContext(context.TODO())
-	logger.V(2).Info("Deregistering plugin", "plugin", pluginName, "endpoint", endpoint)
+func (s *server) DeRegisterPlugin(pluginName string) {
+	klog.V(2).InfoS("Deregistering plugin", "plugin", pluginName)
 	client := s.getClient(pluginName)
 	if client != nil {
-		if err := s.disconnectClient(logger, pluginName, client); err != nil {
-			logger.Error(err, "disconnecting client", "plugin", pluginName, "endpoing", endpoint)
-		}
+		s.disconnectClient(pluginName, client)
 	}
 }
 
 func (s *server) ValidatePlugin(pluginName string, endpoint string, versions []string) error {
-	// Use context.TODO() because we currently do not have a proper context to pass in.
-	// Replace this with an appropriate context when refactoring this function to accept a context parameter.
-	logger := klog.FromContext(context.TODO())
-	logger.V(2).Info("Got plugin at endpoint with versions", "plugin", pluginName, "endpoint", endpoint, "versions", versions)
+	klog.V(2).InfoS("Got plugin at endpoint with versions", "plugin", pluginName, "endpoint", endpoint, "versions", versions)
 
 	if !s.isVersionCompatibleWithPlugin(versions...) {
 		return fmt.Errorf("manager version, %s, is not among plugin supported versions %v", api.Version, versions)
@@ -76,60 +61,57 @@ func (s *server) ValidatePlugin(pluginName string, endpoint string, versions []s
 		return fmt.Errorf("invalid name of device plugin socket: %s", fmt.Sprintf(errInvalidResourceName, pluginName))
 	}
 
-	logger.V(2).Info("Device plugin validated", "plugin", pluginName, "endpoint", endpoint, "versions", versions)
 	return nil
 }
 
-func (s *server) connectClient(ctx context.Context, name string, socketPath string) error {
-	logger := klog.FromContext(ctx)
+func (s *server) connectClient(name string, socketPath string) error {
 	c := NewPluginClient(name, socketPath, s.chandler)
 
-	s.registerClient(logger, name, c)
-	if err := c.Connect(ctx); err != nil {
-		s.deregisterClient(logger, name)
-		logger.Error(err, "Failed to connect to new client", "resource", name)
+	s.registerClient(name, c)
+	if err := c.Connect(); err != nil {
+		s.deregisterClient(name)
+		klog.ErrorS(err, "Failed to connect to new client", "resource", name)
 		return err
 	}
 
-	logger.V(2).Info("Connected to new client", "resource", name)
 	go func() {
-		s.runClient(ctx, name, c)
+		s.runClient(name, c)
 	}()
 
 	return nil
 }
 
-func (s *server) disconnectClient(logger klog.Logger, name string, c Client) error {
-	s.deregisterClient(logger, name)
-	return c.Disconnect(logger)
+func (s *server) disconnectClient(name string, c Client) error {
+	s.deregisterClient(name)
+	return c.Disconnect()
 }
-func (s *server) registerClient(logger klog.Logger, name string, c Client) {
+
+func (s *server) registerClient(name string, c Client) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
 	s.clients[name] = c
-	logger.V(2).Info("Registered client", "name", name)
+	klog.V(2).InfoS("Registered client", "name", name)
 }
 
-func (s *server) deregisterClient(logger klog.Logger, name string) {
+func (s *server) deregisterClient(name string) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
 	delete(s.clients, name)
-	logger.V(2).Info("Deregistered client", "name", name)
+	klog.V(2).InfoS("Deregistered client", "name", name)
 }
 
-func (s *server) runClient(ctx context.Context, name string, c Client) {
-	logger := klog.FromContext(ctx)
-	c.Run(ctx)
+func (s *server) runClient(name string, c Client) {
+	c.Run()
 
 	c = s.getClient(name)
 	if c == nil {
 		return
 	}
 
-	if err := s.disconnectClient(logger, name, c); err != nil {
-		logger.Error(err, "Unable to disconnect client", "resource", name, "client", c)
+	if err := s.disconnectClient(name, c); err != nil {
+		klog.V(2).InfoS("Unable to disconnect client", "resource", name, "client", c, "err", err)
 	}
 }
 

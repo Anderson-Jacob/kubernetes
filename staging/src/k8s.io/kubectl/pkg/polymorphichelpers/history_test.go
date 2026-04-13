@@ -92,7 +92,7 @@ func TestViewDeploymentHistory(t *testing.T) {
 				Namespace:       "default",
 				UID:             types.UID(fmt.Sprintf("00000000-0000-0000-0000-00000000000%d", i)),
 				Labels:          map[string]string{"foo": "bar"},
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "Deployment", Name: deployment.Name, UID: deployment.UID, Controller: &trueVar}},
+				OwnerReferences: []metav1.OwnerReference{{"apps/v1", "Deployment", deployment.Name, deployment.UID, &trueVar, nil}},
 				Annotations: map[string]string{
 					"deployment.kubernetes.io/revision": fmt.Sprintf("%d", i),
 				},
@@ -159,8 +159,6 @@ func TestViewDeploymentHistory(t *testing.T) {
     Environment:	<none>
     Mounts:	<none>
   Volumes:	<none>
-  Node-Selectors:	<none>
-  Tolerations:	<none>
 `
 		if result != expected {
 			t.Fatalf("unexpected output  (%v was expected but got %v)", expected, result)
@@ -221,7 +219,7 @@ func TestViewHistory(t *testing.T) {
 				Name:            "moons",
 				Namespace:       "default",
 				Labels:          map[string]string{"foo": "bar"},
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: "moons", UID: "1993", Controller: &trueVar}},
+				OwnerReferences: []metav1.OwnerReference{{"apps/v1", "StatefulSet", "moons", "1993", &trueVar, nil}},
 			},
 			Data:     runtime.RawExtension{Raw: stsRawData},
 			TypeMeta: metav1.TypeMeta{Kind: "StatefulSet", APIVersion: "apps/v1"},
@@ -269,8 +267,6 @@ func TestViewHistory(t *testing.T) {
     Environment:	<none>
     Mounts:	<none>
   Volumes:	<none>
-  Node-Selectors:	<none>
-  Tolerations:	<none>
 `
 
 			if result != expected {
@@ -327,7 +323,7 @@ func TestViewHistory(t *testing.T) {
 				Name:            "moons",
 				Namespace:       "default",
 				Labels:          map[string]string{"foo": "bar"},
-				OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "DaemonSet", Name: "moons", UID: "1993", Controller: &trueVar}},
+				OwnerReferences: []metav1.OwnerReference{{"apps/v1", "DaemonSet", "moons", "1993", &trueVar, nil}},
 			},
 			Data:     runtime.RawExtension{Raw: daemonSetRaw},
 			TypeMeta: metav1.TypeMeta{Kind: "StatefulSet", APIVersion: "apps/v1"},
@@ -375,8 +371,6 @@ func TestViewHistory(t *testing.T) {
     Environment:	<none>
     Mounts:	<none>
   Volumes:	<none>
-  Node-Selectors:	<none>
-  Tolerations:	<none>
 `
 
 			if result != expected {

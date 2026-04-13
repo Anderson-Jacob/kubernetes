@@ -17,7 +17,6 @@ limitations under the License.
 package rc
 
 import (
-	"context"
 	"fmt"
 
 	"github.com/onsi/ginkgo/v2"
@@ -31,7 +30,6 @@ import (
 	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 	e2eresource "k8s.io/kubernetes/test/e2e/framework/resource"
 	testutils "k8s.io/kubernetes/test/utils"
-	"k8s.io/utils/ptr"
 )
 
 // ByNameContainer returns a ReplicationController with specified name and container
@@ -40,6 +38,8 @@ func ByNameContainer(name string, replicas int32, labels map[string]string, c v1
 
 	zeroGracePeriod := int64(0)
 
+	// Add "name": name to the labels, overwriting if it exists.
+	labels["name"] = name
 	if gracePeriod == nil {
 		gracePeriod = &zeroGracePeriod
 	}
@@ -52,8 +52,10 @@ func ByNameContainer(name string, replicas int32, labels map[string]string, c v1
 			Name: name,
 		},
 		Spec: v1.ReplicationControllerSpec{
-			Replicas: ptr.To[int32](replicas),
-			Selector: labels,
+			Replicas: func(i int32) *int32 { return &i }(replicas),
+			Selector: map[string]string{
+				"name": name,
+			},
 			Template: &v1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: labels,
@@ -68,21 +70,20 @@ func ByNameContainer(name string, replicas int32, labels map[string]string, c v1
 }
 
 // DeleteRCAndWaitForGC deletes only the Replication Controller and waits for GC to delete the pods.
-func DeleteRCAndWaitForGC(ctx context.Context, c clientset.Interface, ns, name string) error {
-	// TODO (pohly): context support
-	return e2eresource.DeleteResourceAndWaitForGC(ctx, c, schema.GroupKind{Kind: "ReplicationController"}, ns, name)
+func DeleteRCAndWaitForGC(c clientset.Interface, ns, name string) error {
+	return e2eresource.DeleteResourceAndWaitForGC(c, schema.GroupKind{Kind: "ReplicationController"}, ns, name)
 }
 
 // ScaleRC scales Replication Controller to be desired size.
-func ScaleRC(ctx context.Context, clientset clientset.Interface, scalesGetter scaleclient.ScalesGetter, ns, name string, size uint, wait bool) error {
-	return e2eresource.ScaleResource(ctx, clientset, scalesGetter, ns, name, size, wait, schema.GroupKind{Kind: "ReplicationController"}, v1.SchemeGroupVersion.WithResource("replicationcontrollers"))
+func ScaleRC(clientset clientset.Interface, scalesGetter scaleclient.ScalesGetter, ns, name string, size uint, wait bool) error {
+	return e2eresource.ScaleResource(clientset, scalesGetter, ns, name, size, wait, schema.GroupKind{Kind: "ReplicationController"}, v1.SchemeGroupVersion.WithResource("replicationcontrollers"))
 }
 
 // RunRC Launches (and verifies correctness) of a Replication Controller
 // and will wait for all pods it spawns to become "Running".
-func RunRC(ctx context.Context, config testutils.RCConfig) error {
+func RunRC(config testutils.RCConfig) error {
 	ginkgo.By(fmt.Sprintf("creating replication controller %s in namespace %s", config.Name, config.Namespace))
 	config.NodeDumpFunc = e2edebug.DumpNodeDebugInfo
 	config.ContainerDumpFunc = e2ekubectl.LogFailedContainers
-	return testutils.RunRC(ctx, config)
+	return testutils.RunRC(config)
 }

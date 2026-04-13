@@ -27,8 +27,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
-
-	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	imageutils "k8s.io/kubernetes/test/utils/image"
 	admissionapi "k8s.io/pod-security-admission/api"
@@ -37,19 +35,19 @@ import (
 // This test requires that --terminated-pod-gc-threshold=100 be set on the controller manager
 //
 // Slow by design (7 min)
-var _ = SIGDescribe("Pod garbage collector", feature.PodGarbageCollector, framework.WithSlow(), func() {
+var _ = SIGDescribe("Pod garbage collector [Feature:PodGarbageCollector] [Slow]", func() {
 	f := framework.NewDefaultFramework("pod-garbage-collector")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
-	ginkgo.It("should handle the creation of 1000 pods", func(ctx context.Context) {
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
+	ginkgo.It("should handle the creation of 1000 pods", func() {
 		var count int
 		for count < 1000 {
-			pod, err := createTerminatingPod(ctx, f)
+			pod, err := createTerminatingPod(f)
 			if err != nil {
 				framework.Failf("err creating pod: %v", err)
 			}
 			pod.ResourceVersion = ""
 			pod.Status.Phase = v1.PodFailed
-			_, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).UpdateStatus(ctx, pod, metav1.UpdateOptions{})
+			_, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).UpdateStatus(context.TODO(), pod, metav1.UpdateOptions{})
 			if err != nil {
 				framework.Failf("err failing pod: %v", err)
 			}
@@ -71,7 +69,7 @@ var _ = SIGDescribe("Pod garbage collector", feature.PodGarbageCollector, framew
 
 		ginkgo.By(fmt.Sprintf("Waiting for gc controller to gc all but %d pods", gcThreshold))
 		pollErr := wait.Poll(1*time.Minute, timeout, func() (bool, error) {
-			pods, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).List(ctx, metav1.ListOptions{})
+			pods, err = f.ClientSet.CoreV1().Pods(f.Namespace.Name).List(context.TODO(), metav1.ListOptions{})
 			if err != nil {
 				framework.Logf("Failed to list pod %v", err)
 				return false, nil
@@ -88,7 +86,7 @@ var _ = SIGDescribe("Pod garbage collector", feature.PodGarbageCollector, framew
 	})
 })
 
-func createTerminatingPod(ctx context.Context, f *framework.Framework) (*v1.Pod, error) {
+func createTerminatingPod(f *framework.Framework) (*v1.Pod, error) {
 	uuid := uuid.NewUUID()
 	pod := &v1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -104,5 +102,5 @@ func createTerminatingPod(ctx context.Context, f *framework.Framework) (*v1.Pod,
 			SchedulerName: "please don't schedule my pods",
 		},
 	}
-	return f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(ctx, pod, metav1.CreateOptions{})
+	return f.ClientSet.CoreV1().Pods(f.Namespace.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
 }

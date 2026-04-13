@@ -26,7 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/fake"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 // Test_Controller validates the garbage collection logic for the apiserverleasegc controller.
@@ -44,12 +44,12 @@ func Test_Controller(t *testing.T) {
 					Name:      "kube-apiserver-12345",
 					Namespace: metav1.NamespaceSystem,
 					Labels: map[string]string{
-						"apiserver.kubernetes.io/identity": "kube-apiserver",
+						"k8s.io/component": "kube-apiserver",
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To("kube-apiserver-12345"),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr("kube-apiserver-12345"),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now()},
 				},
 			},
@@ -62,12 +62,12 @@ func Test_Controller(t *testing.T) {
 					Name:      "kube-apiserver-12345",
 					Namespace: metav1.NamespaceSystem,
 					Labels: map[string]string{
-						"apiserver.kubernetes.io/identity": "kube-controller-manager",
+						"k8s.io/component": "kube-controller-manager",
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To("kube-apiserver-12345"),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr("kube-apiserver-12345"),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now().Add(-time.Minute)},
 				},
 			},
@@ -80,12 +80,12 @@ func Test_Controller(t *testing.T) {
 					Name:      "kube-apiserver-12345",
 					Namespace: metav1.NamespaceSystem,
 					Labels: map[string]string{
-						"apiserver.kubernetes.io/identity": "kube-apiserver",
+						"k8s.io/component": "kube-apiserver",
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To("kube-apiserver-12345"),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr("kube-apiserver-12345"),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now().Add(-time.Minute)},
 				},
 			},
@@ -98,12 +98,12 @@ func Test_Controller(t *testing.T) {
 					Name:      "kube-apiserver-12345",
 					Namespace: metav1.NamespaceSystem,
 					Labels: map[string]string{
-						"apiserver.kubernetes.io/identity": "kube-apiserver",
+						"k8s.io/component": "kube-apiserver",
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To("kube-apiserver-12345"),
-					LeaseDurationSeconds: ptr.To[int32](10),
+					HolderIdentity:       pointer.StringPtr("kube-apiserver-12345"),
+					LeaseDurationSeconds: pointer.Int32Ptr(10),
 					RenewTime:            nil,
 				},
 			},
@@ -116,11 +116,11 @@ func Test_Controller(t *testing.T) {
 					Name:      "kube-apiserver-12345",
 					Namespace: metav1.NamespaceSystem,
 					Labels: map[string]string{
-						"apiserver.kubernetes.io/identity": "kube-apiserver",
+						"k8s.io/component": "kube-apiserver",
 					},
 				},
 				Spec: coordinationv1.LeaseSpec{
-					HolderIdentity:       ptr.To("kube-apiserver-12345"),
+					HolderIdentity:       pointer.StringPtr("kube-apiserver-12345"),
 					LeaseDurationSeconds: nil,
 					RenewTime:            &metav1.MicroTime{Time: fakeClock.Now().Add(-time.Minute)},
 				},
@@ -132,7 +132,7 @@ func Test_Controller(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			clientset := fake.NewSimpleClientset(test.lease)
-			controller := NewAPIServerLeaseGC(clientset, 100*time.Millisecond, metav1.NamespaceSystem, "apiserver.kubernetes.io/identity=kube-apiserver")
+			controller := NewAPIServerLeaseGC(clientset, 100*time.Millisecond, metav1.NamespaceSystem, "k8s.io/component=kube-apiserver")
 			go controller.Run(nil)
 
 			time.Sleep(time.Second)

@@ -12,16 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
 package manager
 
 import (
 	"flag"
 	"fmt"
+	"io/ioutil"
 	"math"
 	"math/rand"
-	"os"
 	"os/exec"
 	"path"
 	"regexp"
@@ -42,7 +40,6 @@ import (
 	"github.com/google/cadvisor/utils/cpuload"
 
 	"github.com/docker/go-units"
-
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
 )
@@ -66,18 +63,6 @@ type containerInfo struct {
 	Spec          info.ContainerSpec
 }
 
-// atomicTime is a lock-free wrapper for storing and retrieving time values.
-// It stores time as Unix nanoseconds in an atomic.Int64, enabling concurrent
-// reads and writes without mutex contention.
-type atomicTime struct {
-	atomic.Int64
-}
-
-// Time returns the stored time value as a time.Time.
-func (t *atomicTime) Time() time.Time {
-	return time.Unix(0, t.Load())
-}
-
 type containerData struct {
 	oomEvents                uint64
 	handler                  container.ContainerHandler
@@ -87,12 +72,11 @@ type containerData struct {
 	loadReader               cpuload.CpuLoadReader
 	summaryReader            *summary.StatsSummary
 	loadAvg                  float64 // smoothed load average seen so far.
-	loadDAvg                 float64 // smoothed load.d average seen so far.
 	housekeepingInterval     time.Duration
 	maxHousekeepingInterval  time.Duration
 	allowDynamicHousekeeping bool
-	infoLastUpdatedTime      atomicTime // Unix nano
-	statsLastUpdatedTime     atomicTime // Unix nano
+	infoLastUpdatedTime      time.Time
+	statsLastUpdatedTime     time.Time
 	lastErrorTime            time.Time
 	//  used to track time
 	clock clock.Clock
@@ -104,14 +88,16 @@ type containerData struct {
 	logUsage bool
 
 	// Tells the container to stop.
-	stop     chan struct{}
-	stopOnce sync.Once
+	stop chan struct{}
 
 	// Tells the container to immediately collect stats
 	onDemandChan chan chan struct{}
 
 	// Runs custom metric collectors.
 	collectorManager collector.CollectorManager
+
+	// nvidiaCollector updates stats for Nvidia GPUs attached to the container.
+	nvidiaCollector stats.Collector
 
 	// perfCollector updates stats for perf_event cgroup controller.
 	perfCollector stats.Collector
@@ -141,12 +127,7 @@ func (cd *containerData) Stop() error {
 	if err != nil {
 		return err
 	}
-	// Use sync.Once to ensure the channel is only closed once, preventing
-	// panic from concurrent calls to Stop() when multiple goroutines try
-	// to destroy the same container simultaneously.
-	cd.stopOnce.Do(func() {
-		close(cd.stop)
-	})
+	close(cd.stop)
 	cd.perfCollector.Destroy()
 	cd.resctrlCollector.Destroy()
 	return nil
@@ -165,7 +146,9 @@ func (cd *containerData) allowErrorLogging() bool {
 // periodic housekeeping to reset.  This should be used sparingly, as calling OnDemandHousekeeping frequently
 // can have serious performance costs.
 func (cd *containerData) OnDemandHousekeeping(maxAge time.Duration) {
-	timeSinceStatsLastUpdate := cd.clock.Since(cd.statsLastUpdatedTime.Time())
+	cd.lock.Lock()
+	timeSinceStatsLastUpdate := cd.clock.Since(cd.statsLastUpdatedTime)
+	cd.lock.Unlock()
 	if timeSinceStatsLastUpdate > maxAge {
 		housekeepingFinishedChan := make(chan struct{})
 		cd.onDemandChan <- housekeepingFinishedChan
@@ -190,7 +173,7 @@ func (cd *containerData) notifyOnDemand() {
 
 func (cd *containerData) GetInfo(shouldUpdateSubcontainers bool) (*containerInfo, error) {
 	// Get spec and subcontainers.
-	if cd.clock.Since(cd.infoLastUpdatedTime.Time()) > 5*time.Second || shouldUpdateSubcontainers {
+	if cd.clock.Since(cd.infoLastUpdatedTime) > 5*time.Second || shouldUpdateSubcontainers {
 		err := cd.updateSpec()
 		if err != nil {
 			return nil, err
@@ -201,7 +184,7 @@ func (cd *containerData) GetInfo(shouldUpdateSubcontainers bool) (*containerInfo
 				return nil, err
 			}
 		}
-		cd.infoLastUpdatedTime.Store(cd.clock.Now().UnixNano())
+		cd.infoLastUpdatedTime = cd.clock.Now()
 	}
 	cd.lock.Lock()
 	defer cd.lock.Unlock()
@@ -262,7 +245,7 @@ func (cd *containerData) ReadFile(filepath string, inHostNamespace bool) ([]byte
 	for _, pid := range pids {
 		filePath := path.Join(rootfs, "/proc", pid, "/root", filepath)
 		klog.V(3).Infof("Trying path %q", filePath)
-		data, err := os.ReadFile(filePath)
+		data, err := ioutil.ReadFile(filePath)
 		if err == nil {
 			return data, err
 		}
@@ -342,7 +325,7 @@ func (cd *containerData) parseProcessList(cadvisorContainer string, inHostNamesp
 
 		var fdCount int
 		dirPath := path.Join(rootfs, "/proc", strconv.Itoa(processInfo.Pid), "fd")
-		fds, err := os.ReadDir(dirPath)
+		fds, err := ioutil.ReadDir(dirPath)
 		if err != nil {
 			klog.V(4).Infof("error while listing directory %q to measure fd count: %v", dirPath, err)
 			continue
@@ -460,12 +443,12 @@ func newContainerData(containerName string, memoryCache *memory.InMemoryCache, h
 		allowDynamicHousekeeping: allowDynamicHousekeeping,
 		logUsage:                 logUsage,
 		loadAvg:                  -1.0, // negative value indicates uninitialized.
-		loadDAvg:                 -1.0, // negative value indicates uninitialized.
 		stop:                     make(chan struct{}),
 		collectorManager:         collectorManager,
 		onDemandChan:             make(chan chan struct{}, 100),
 		clock:                    clock,
 		perfCollector:            &stats.NoopCollector{},
+		nvidiaCollector:          &stats.NoopCollector{},
 		resctrlCollector:         &stats.NoopCollector{},
 	}
 	cont.info.ContainerReference = ref
@@ -502,7 +485,7 @@ func (cd *containerData) nextHousekeepingInterval() time.Duration {
 		stats, err := cd.memoryCache.RecentStats(cd.info.Name, empty, empty, 2)
 		if err != nil {
 			if cd.allowErrorLogging() {
-				klog.V(4).Infof("Failed to get RecentStats(%q) while determining the next housekeeping: %v", cd.info.Name, err)
+				klog.Warningf("Failed to get RecentStats(%q) while determining the next housekeeping: %v", cd.info.Name, err)
 			}
 		} else if len(stats) == 2 {
 			// TODO(vishnuk): Use no processes as a signal.
@@ -612,7 +595,9 @@ func (cd *containerData) housekeepingTick(timer <-chan time.Time, longHousekeepi
 		klog.V(3).Infof("[%s] Housekeeping took %s", cd.info.Name, duration)
 	}
 	cd.notifyOnDemand()
-	cd.statsLastUpdatedTime.Store(cd.clock.Now().UnixNano())
+	cd.lock.Lock()
+	defer cd.lock.Unlock()
+	cd.statsLastUpdatedTime = cd.clock.Now()
 	return true
 }
 
@@ -651,14 +636,6 @@ func (cd *containerData) updateLoad(newLoad uint64) {
 	}
 }
 
-func (cd *containerData) updateLoadD(newLoad uint64) {
-	if cd.loadDAvg < 0 {
-		cd.loadDAvg = float64(newLoad) // initialize to the first seen sample for faster stabilization.
-	} else {
-		cd.loadDAvg = cd.loadDAvg*cd.loadDecay + float64(newLoad)*(1.0-cd.loadDecay)
-	}
-}
-
 func (cd *containerData) updateStats() error {
 	stats, statsErr := cd.handler.GetStats()
 	if statsErr != nil {
@@ -685,10 +662,6 @@ func (cd *containerData) updateStats() error {
 			cd.updateLoad(loadStats.NrRunning)
 			// convert to 'milliLoad' to avoid floats and preserve precision.
 			stats.Cpu.LoadAverage = int32(cd.loadAvg * 1000)
-
-			cd.updateLoadD(loadStats.NrUninterruptible)
-			// convert to 'milliLoad' to avoid floats and preserve precision.
-			stats.Cpu.LoadDAverage = int32(cd.loadDAvg * 1000)
 		}
 	}
 	if cd.summaryReader != nil {
@@ -715,6 +688,12 @@ func (cd *containerData) updateStats() error {
 		}
 	}
 
+	var nvidiaStatsErr error
+	if cd.nvidiaCollector != nil {
+		// This updates the Accelerators field of the stats struct
+		nvidiaStatsErr = cd.nvidiaCollector.UpdateStats(stats)
+	}
+
 	perfStatsErr := cd.perfCollector.UpdateStats(stats)
 
 	resctrlStatsErr := cd.resctrlCollector.UpdateStats(stats)
@@ -739,8 +718,12 @@ func (cd *containerData) updateStats() error {
 	if statsErr != nil {
 		return statsErr
 	}
+	if nvidiaStatsErr != nil {
+		klog.Errorf("error occurred while collecting nvidia stats for container %s: %s", cInfo.Name, err)
+		return nvidiaStatsErr
+	}
 	if perfStatsErr != nil {
-		klog.Errorf("error occurred while collecting perf stats for container %s: %s", cInfo.Name, perfStatsErr)
+		klog.Errorf("error occurred while collecting perf stats for container %s: %s", cInfo.Name, err)
 		return perfStatsErr
 	}
 	if resctrlStatsErr != nil {

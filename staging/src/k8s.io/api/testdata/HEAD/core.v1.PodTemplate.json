@@ -325,37 +325,6 @@
                   "audience": "audienceValue",
                   "expirationSeconds": 2,
                   "path": "pathValue"
-                },
-                "clusterTrustBundle": {
-                  "name": "nameValue",
-                  "signerName": "signerNameValue",
-                  "labelSelector": {
-                    "matchLabels": {
-                      "matchLabelsKey": "matchLabelsValue"
-                    },
-                    "matchExpressions": [
-                      {
-                        "key": "keyValue",
-                        "operator": "operatorValue",
-                        "values": [
-                          "valuesValue"
-                        ]
-                      }
-                    ]
-                  },
-                  "optional": true,
-                  "path": "pathValue"
-                },
-                "podCertificate": {
-                  "signerName": "signerNameValue",
-                  "keyType": "keyTypeValue",
-                  "maxExpirationSeconds": 3,
-                  "credentialBundlePath": "credentialBundlePathValue",
-                  "keyPath": "keyPathValue",
-                  "certificateChainPath": "certificateChainPathValue",
-                  "userAnnotations": {
-                    "userAnnotationsKey": "userAnnotationsValue"
-                  }
                 }
               }
             ],
@@ -481,16 +450,10 @@
                 "dataSourceRef": {
                   "apiGroup": "apiGroupValue",
                   "kind": "kindValue",
-                  "name": "nameValue",
-                  "namespace": "namespaceValue"
-                },
-                "volumeAttributesClassName": "volumeAttributesClassNameValue"
+                  "name": "nameValue"
+                }
               }
             }
-          },
-          "image": {
-            "reference": "referenceValue",
-            "pullPolicy": "pullPolicyValue"
           }
         }
       ],
@@ -550,12 +513,6 @@
                   "name": "nameValue",
                   "key": "keyValue",
                   "optional": true
-                },
-                "fileKeyRef": {
-                  "volumeName": "volumeNameValue",
-                  "path": "pathValue",
-                  "key": "keyValue",
-                  "optional": true
                 }
               }
             }
@@ -566,37 +523,12 @@
             },
             "requests": {
               "requestsKey": "0"
-            },
-            "claims": [
-              {
-                "name": "nameValue",
-                "request": "requestValue"
-              }
-            ]
+            }
           },
-          "resizePolicy": [
-            {
-              "resourceName": "resourceNameValue",
-              "restartPolicy": "restartPolicyValue"
-            }
-          ],
-          "restartPolicy": "restartPolicyValue",
-          "restartPolicyRules": [
-            {
-              "action": "actionValue",
-              "exitCodes": {
-                "operator": "operatorValue",
-                "values": [
-                  2
-                ]
-              }
-            }
-          ],
           "volumeMounts": [
             {
               "name": "nameValue",
               "readOnly": true,
-              "recursiveReadOnly": "recursiveReadOnlyValue",
               "mountPath": "mountPathValue",
               "subPath": "subPathValue",
               "mountPropagation": "mountPropagationValue",
@@ -730,9 +662,6 @@
               "tcpSocket": {
                 "port": "portValue",
                 "host": "hostValue"
-              },
-              "sleep": {
-                "seconds": 1
               }
             },
             "preStop": {
@@ -756,12 +685,8 @@
               "tcpSocket": {
                 "port": "portValue",
                 "host": "hostValue"
-              },
-              "sleep": {
-                "seconds": 1
               }
-            },
-            "stopSignal": "stopSignalValue"
+            }
           },
           "terminationMessagePath": "terminationMessagePathValue",
           "terminationMessagePolicy": "terminationMessagePolicyValue",
@@ -795,10 +720,6 @@
             "allowPrivilegeEscalation": true,
             "procMount": "procMountValue",
             "seccompProfile": {
-              "type": "typeValue",
-              "localhostProfile": "localhostProfileValue"
-            },
-            "appArmorProfile": {
               "type": "typeValue",
               "localhostProfile": "localhostProfileValue"
             }
@@ -864,12 +785,6 @@
                   "name": "nameValue",
                   "key": "keyValue",
                   "optional": true
-                },
-                "fileKeyRef": {
-                  "volumeName": "volumeNameValue",
-                  "path": "pathValue",
-                  "key": "keyValue",
-                  "optional": true
                 }
               }
             }
@@ -880,37 +795,12 @@
             },
             "requests": {
               "requestsKey": "0"
-            },
-            "claims": [
-              {
-                "name": "nameValue",
-                "request": "requestValue"
-              }
-            ]
+            }
           },
-          "resizePolicy": [
-            {
-              "resourceName": "resourceNameValue",
-              "restartPolicy": "restartPolicyValue"
-            }
-          ],
-          "restartPolicy": "restartPolicyValue",
-          "restartPolicyRules": [
-            {
-              "action": "actionValue",
-              "exitCodes": {
-                "operator": "operatorValue",
-                "values": [
-                  2
-                ]
-              }
-            }
-          ],
           "volumeMounts": [
             {
               "name": "nameValue",
               "readOnly": true,
-              "recursiveReadOnly": "recursiveReadOnlyValue",
               "mountPath": "mountPathValue",
               "subPath": "subPathValue",
               "mountPropagation": "mountPropagationValue",
@@ -1044,9 +934,6 @@
               "tcpSocket": {
                 "port": "portValue",
                 "host": "hostValue"
-              },
-              "sleep": {
-                "seconds": 1
               }
             },
             "preStop": {
@@ -1070,12 +957,8 @@
               "tcpSocket": {
                 "port": "portValue",
                 "host": "hostValue"
-              },
-              "sleep": {
-                "seconds": 1
               }
-            },
-            "stopSignal": "stopSignalValue"
+            }
           },
           "terminationMessagePath": "terminationMessagePathValue",
           "terminationMessagePolicy": "terminationMessagePolicyValue",
@@ -1109,10 +992,6 @@
             "allowPrivilegeEscalation": true,
             "procMount": "procMountValue",
             "seccompProfile": {
-              "type": "typeValue",
-              "localhostProfile": "localhostProfileValue"
-            },
-            "appArmorProfile": {
               "type": "typeValue",
               "localhostProfile": "localhostProfileValue"
             }
@@ -1178,12 +1057,6 @@
                   "name": "nameValue",
                   "key": "keyValue",
                   "optional": true
-                },
-                "fileKeyRef": {
-                  "volumeName": "volumeNameValue",
-                  "path": "pathValue",
-                  "key": "keyValue",
-                  "optional": true
                 }
               }
             }
@@ -1194,37 +1067,12 @@
             },
             "requests": {
               "requestsKey": "0"
-            },
-            "claims": [
-              {
-                "name": "nameValue",
-                "request": "requestValue"
-              }
-            ]
+            }
           },
-          "resizePolicy": [
-            {
-              "resourceName": "resourceNameValue",
-              "restartPolicy": "restartPolicyValue"
-            }
-          ],
-          "restartPolicy": "restartPolicyValue",
-          "restartPolicyRules": [
-            {
-              "action": "actionValue",
-              "exitCodes": {
-                "operator": "operatorValue",
-                "values": [
-                  2
-                ]
-              }
-            }
-          ],
           "volumeMounts": [
             {
               "name": "nameValue",
               "readOnly": true,
-              "recursiveReadOnly": "recursiveReadOnlyValue",
               "mountPath": "mountPathValue",
               "subPath": "subPathValue",
               "mountPropagation": "mountPropagationValue",
@@ -1358,9 +1206,6 @@
               "tcpSocket": {
                 "port": "portValue",
                 "host": "hostValue"
-              },
-              "sleep": {
-                "seconds": 1
               }
             },
             "preStop": {
@@ -1384,12 +1229,8 @@
               "tcpSocket": {
                 "port": "portValue",
                 "host": "hostValue"
-              },
-              "sleep": {
-                "seconds": 1
               }
-            },
-            "stopSignal": "stopSignalValue"
+            }
           },
           "terminationMessagePath": "terminationMessagePathValue",
           "terminationMessagePolicy": "terminationMessagePolicyValue",
@@ -1423,10 +1264,6 @@
             "allowPrivilegeEscalation": true,
             "procMount": "procMountValue",
             "seccompProfile": {
-              "type": "typeValue",
-              "localhostProfile": "localhostProfileValue"
-            },
-            "appArmorProfile": {
               "type": "typeValue",
               "localhostProfile": "localhostProfileValue"
             }
@@ -1471,7 +1308,6 @@
         "supplementalGroups": [
           4
         ],
-        "supplementalGroupsPolicy": "supplementalGroupsPolicyValue",
         "fsGroup": 5,
         "sysctls": [
           {
@@ -1483,12 +1319,7 @@
         "seccompProfile": {
           "type": "typeValue",
           "localhostProfile": "localhostProfileValue"
-        },
-        "appArmorProfile": {
-          "type": "typeValue",
-          "localhostProfile": "localhostProfileValue"
-        },
-        "seLinuxChangePolicy": "seLinuxChangePolicyValue"
+        }
       },
       "imagePullSecrets": [
         {
@@ -1583,13 +1414,7 @@
                     ]
                   }
                 ]
-              },
-              "matchLabelKeys": [
-                "matchLabelKeysValue"
-              ],
-              "mismatchLabelKeys": [
-                "mismatchLabelKeysValue"
-              ]
+              }
             }
           ],
           "preferredDuringSchedulingIgnoredDuringExecution": [
@@ -1627,13 +1452,7 @@
                       ]
                     }
                   ]
-                },
-                "matchLabelKeys": [
-                  "matchLabelKeysValue"
-                ],
-                "mismatchLabelKeys": [
-                  "mismatchLabelKeysValue"
-                ]
+                }
               }
             }
           ]
@@ -1672,13 +1491,7 @@
                     ]
                   }
                 ]
-              },
-              "matchLabelKeys": [
-                "matchLabelKeysValue"
-              ],
-              "mismatchLabelKeys": [
-                "mismatchLabelKeysValue"
-              ]
+              }
             }
           ],
           "preferredDuringSchedulingIgnoredDuringExecution": [
@@ -1716,13 +1529,7 @@
                       ]
                     }
                   ]
-                },
-                "matchLabelKeys": [
-                  "matchLabelKeysValue"
-                ],
-                "mismatchLabelKeys": [
-                  "mismatchLabelKeysValue"
-                ]
+                }
               }
             }
           ]
@@ -1804,37 +1611,7 @@
       "os": {
         "name": "nameValue"
       },
-      "hostUsers": true,
-      "schedulingGates": [
-        {
-          "name": "nameValue"
-        }
-      ],
-      "resourceClaims": [
-        {
-          "name": "nameValue",
-          "resourceClaimName": "resourceClaimNameValue",
-          "resourceClaimTemplateName": "resourceClaimTemplateNameValue"
-        }
-      ],
-      "resources": {
-        "limits": {
-          "limitsKey": "0"
-        },
-        "requests": {
-          "requestsKey": "0"
-        },
-        "claims": [
-          {
-            "name": "nameValue",
-            "request": "requestValue"
-          }
-        ]
-      },
-      "hostnameOverride": "hostnameOverrideValue",
-      "schedulingGroup": {
-        "podGroupName": "podGroupNameValue"
-      }
+      "hostUsers": true
     }
   }
 }

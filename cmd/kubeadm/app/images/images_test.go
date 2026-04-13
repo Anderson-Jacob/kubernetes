@@ -18,17 +18,17 @@ package images
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
-	kubeadmapiv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta4"
+	kubeadmapiv1beta2 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta2"
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
 )
 
 const (
-	testVersion = "v1.99.0"
+	testversion = "v10.1.2-alpha.1.100+0123456789abcdef+SOMETHING"
+	expected    = "v10.1.2-alpha.1.100_0123456789abcdef_SOMETHING"
 	gcrPrefix   = "registry.k8s.io"
 )
 
@@ -53,34 +53,26 @@ func TestGetKubernetesImage(t *testing.T) {
 	}{
 		{
 			image:    constants.KubeAPIServer,
-			expected: GetGenericImage(gcrPrefix, "kube-apiserver", testVersion),
+			expected: GetGenericImage(gcrPrefix, "kube-apiserver", expected),
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   gcrPrefix,
-				KubernetesVersion: testVersion,
+				KubernetesVersion: testversion,
 			},
 		},
 		{
 			image:    constants.KubeControllerManager,
-			expected: GetGenericImage(gcrPrefix, "kube-controller-manager", testVersion),
+			expected: GetGenericImage(gcrPrefix, "kube-controller-manager", expected),
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   gcrPrefix,
-				KubernetesVersion: testVersion,
+				KubernetesVersion: testversion,
 			},
 		},
 		{
 			image:    constants.KubeScheduler,
-			expected: GetGenericImage(gcrPrefix, "kube-scheduler", testVersion),
+			expected: GetGenericImage(gcrPrefix, "kube-scheduler", expected),
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   gcrPrefix,
-				KubernetesVersion: testVersion,
-			},
-		},
-		{
-			image:    constants.KubeProxy,
-			expected: GetGenericImage(gcrPrefix, "kube-proxy", testVersion),
-			cfg: &kubeadmapi.ClusterConfiguration{
-				ImageRepository:   gcrPrefix,
-				KubernetesVersion: testVersion,
+				KubernetesVersion: testversion,
 			},
 		},
 	}
@@ -97,7 +89,6 @@ func TestGetKubernetesImage(t *testing.T) {
 }
 
 func TestGetEtcdImage(t *testing.T) {
-	testEtcdVer, _, _ := constants.EtcdSupportedVersion(constants.SupportedEtcdVersion, testVersion)
 	var tests = []struct {
 		expected string
 		cfg      *kubeadmapi.ClusterConfiguration
@@ -105,17 +96,17 @@ func TestGetEtcdImage(t *testing.T) {
 		{
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   "real.repo",
-				KubernetesVersion: testVersion,
+				KubernetesVersion: "1.16.0",
 				Etcd: kubeadmapi.Etcd{
 					Local: &kubeadmapi.LocalEtcd{},
 				},
 			},
-			expected: "real.repo/etcd:" + testEtcdVer.String(),
+			expected: "real.repo/etcd:3.3.17-0",
 		},
 		{
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   "real.repo",
-				KubernetesVersion: testVersion,
+				KubernetesVersion: "1.16.0",
 				Etcd: kubeadmapi.Etcd{
 					Local: &kubeadmapi.LocalEtcd{
 						ImageMeta: kubeadmapi.ImageMeta{
@@ -129,7 +120,7 @@ func TestGetEtcdImage(t *testing.T) {
 		{
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   "real.repo",
-				KubernetesVersion: testVersion,
+				KubernetesVersion: "1.16.0",
 				Etcd: kubeadmapi.Etcd{
 					Local: &kubeadmapi.LocalEtcd{
 						ImageMeta: kubeadmapi.ImageMeta{
@@ -138,18 +129,18 @@ func TestGetEtcdImage(t *testing.T) {
 					},
 				},
 			},
-			expected: "override/etcd:" + testEtcdVer.String(),
+			expected: "override/etcd:3.3.17-0",
 		},
 		{
 			expected: GetGenericImage(gcrPrefix, "etcd", constants.DefaultEtcdVersion),
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository:   gcrPrefix,
-				KubernetesVersion: testVersion,
+				KubernetesVersion: testversion,
 			},
 		},
 	}
 	for _, rt := range tests {
-		actual := GetEtcdImage(rt.cfg, constants.SupportedEtcdVersion)
+		actual := GetEtcdImage(rt.cfg)
 		if actual != rt.expected {
 			t.Errorf(
 				"failed GetEtcdImage:\n\texpected: %s\n\t  actual: %s",
@@ -190,37 +181,23 @@ func TestGetPauseImage(t *testing.T) {
 
 func TestGetAllImages(t *testing.T) {
 	testcases := []struct {
-		name           string
-		expectedImages []string
-		cfg            *kubeadmapi.ClusterConfiguration
+		name   string
+		expect string
+		cfg    *kubeadmapi.ClusterConfiguration
 	}{
 		{
 			name: "defined CIImageRepository",
 			cfg: &kubeadmapi.ClusterConfiguration{
 				CIImageRepository: "test.repo",
 			},
-			expectedImages: []string{
-				"test.repo/kube-apiserver:",
-				"test.repo/kube-controller-manager:",
-				"test.repo/kube-scheduler:",
-				"test.repo/kube-proxy:",
-				"/coredns:" + constants.CoreDNSVersion,
-				"/pause:" + constants.PauseVersion,
-			},
+			expect: "test.repo",
 		},
 		{
 			name: "undefined CIImagerRepository should contain the default image prefix",
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository: "real.repo",
 			},
-			expectedImages: []string{
-				"real.repo/kube-apiserver:",
-				"real.repo/kube-controller-manager:",
-				"real.repo/kube-scheduler:",
-				"real.repo/kube-proxy:",
-				"real.repo/coredns:" + constants.CoreDNSVersion,
-				"real.repo/pause:" + constants.PauseVersion,
-			},
+			expect: "real.repo",
 		},
 		{
 			name: "test that etcd is returned when it is not external",
@@ -229,82 +206,23 @@ func TestGetAllImages(t *testing.T) {
 					Local: &kubeadmapi.LocalEtcd{},
 				},
 			},
-			expectedImages: []string{
-				"/kube-apiserver:",
-				"/kube-controller-manager:",
-				"/kube-scheduler:",
-				"/kube-proxy:",
-				"/coredns:" + constants.CoreDNSVersion,
-				"/pause:" + constants.PauseVersion,
-				"/etcd:" + constants.DefaultEtcdVersion,
-			},
+			expect: constants.Etcd,
 		},
 		{
-			name: "CoreDNS and kube-proxy image are returned",
-			cfg:  &kubeadmapi.ClusterConfiguration{},
-			expectedImages: []string{
-				"/kube-apiserver:",
-				"/kube-controller-manager:",
-				"/kube-scheduler:",
-				"/kube-proxy:",
-				"/coredns:" + constants.CoreDNSVersion,
-				"/pause:" + constants.PauseVersion,
-			},
-		},
-		{
-			name: "CoreDNS image is skipped",
-			cfg: &kubeadmapi.ClusterConfiguration{
-				DNS: kubeadmapi.DNS{
-					Disabled: true,
-				},
-			},
-			expectedImages: []string{
-				"/kube-apiserver:",
-				"/kube-controller-manager:",
-				"/kube-scheduler:",
-				"/kube-proxy:",
-				"/pause:" + constants.PauseVersion,
-			},
-		},
-		{
-			name: "kube-proxy image is skipped",
-			cfg: &kubeadmapi.ClusterConfiguration{
-				Proxy: kubeadmapi.Proxy{
-					Disabled: true,
-				},
-			},
-			expectedImages: []string{
-				"/kube-apiserver:",
-				"/kube-controller-manager:",
-				"/kube-scheduler:",
-				"/coredns:" + constants.CoreDNSVersion,
-				"/pause:" + constants.PauseVersion,
-			},
-		},
-		{
-			name: "setting addons Disabled to false has no effect",
-			cfg: &kubeadmapi.ClusterConfiguration{
-				DNS: kubeadmapi.DNS{
-					Disabled: false,
-				},
-				Proxy: kubeadmapi.Proxy{
-					Disabled: false,
-				},
-			},
-			expectedImages: []string{
-				"/kube-apiserver:",
-				"/kube-controller-manager:",
-				"/kube-scheduler:",
-				"/kube-proxy:",
-				"/coredns:" + constants.CoreDNSVersion,
-				"/pause:" + constants.PauseVersion,
-			},
+			name:   "CoreDNS image is returned",
+			cfg:    &kubeadmapi.ClusterConfiguration{},
+			expect: constants.CoreDNSImageName,
 		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {
 			imgs := GetControlPlaneImages(tc.cfg)
-			assert.Equal(t, tc.expectedImages, imgs)
+			for _, img := range imgs {
+				if strings.Contains(img, tc.expect) {
+					return
+				}
+			}
+			t.Fatalf("did not find %q in %q", tc.expect, imgs)
 		})
 	}
 }
@@ -315,37 +233,31 @@ func TestGetDNSImage(t *testing.T) {
 		cfg      *kubeadmapi.ClusterConfiguration
 	}{
 		{
-			expected: "foo.io/coredns:" + constants.CoreDNSVersion,
-			cfg: &kubeadmapi.ClusterConfiguration{
-				ImageRepository: "foo.io",
-				DNS:             kubeadmapi.DNS{},
-			},
-		},
-		{
-			expected: kubeadmapiv1.DefaultImageRepository + "/coredns/coredns:" + constants.CoreDNSVersion,
-			cfg: &kubeadmapi.ClusterConfiguration{
-				ImageRepository: kubeadmapiv1.DefaultImageRepository,
-				DNS:             kubeadmapi.DNS{},
-			},
-		},
-		{
-			expected: "foo.io/coredns/coredns:" + constants.CoreDNSVersion,
+			expected: "foo.io/coredns:v1.9.3",
 			cfg: &kubeadmapi.ClusterConfiguration{
 				ImageRepository: "foo.io",
 				DNS: kubeadmapi.DNS{
-					ImageMeta: kubeadmapi.ImageMeta{
-						ImageRepository: "foo.io/coredns",
-					},
+					Type: kubeadmapi.CoreDNS,
 				},
 			},
 		},
 		{
-			expected: "foo.io/coredns/coredns:" + constants.CoreDNSVersion,
+			expected: kubeadmapiv1beta2.DefaultImageRepository + "/coredns/coredns:v1.9.3",
 			cfg: &kubeadmapi.ClusterConfiguration{
-				ImageRepository: "foo.io/coredns",
+				ImageRepository: kubeadmapiv1beta2.DefaultImageRepository,
 				DNS: kubeadmapi.DNS{
+					Type: kubeadmapi.CoreDNS,
+				},
+			},
+		},
+		{
+			expected: "foo.io/coredns/coredns:v1.9.3",
+			cfg: &kubeadmapi.ClusterConfiguration{
+				ImageRepository: "foo.io",
+				DNS: kubeadmapi.DNS{
+					Type: kubeadmapi.CoreDNS,
 					ImageMeta: kubeadmapi.ImageMeta{
-						ImageTag: constants.CoreDNSVersion,
+						ImageRepository: "foo.io/coredns",
 					},
 				},
 			},

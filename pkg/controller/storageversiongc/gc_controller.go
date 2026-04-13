@@ -19,7 +19,6 @@ package storageversiongc
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	apiserverinternalv1alpha1 "k8s.io/api/apiserverinternal/v1alpha1"
@@ -37,7 +36,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/kubernetes/pkg/controlplane"
-	"k8s.io/kubernetes/pkg/controlplane/apiserver"
 
 	"k8s.io/klog/v2"
 )
@@ -52,40 +50,28 @@ type Controller struct {
 
 	storageVersionSynced cache.InformerSynced
 
-	leaseQueue          workqueue.TypedRateLimitingInterface[string]
-	storageVersionQueue workqueue.TypedRateLimitingInterface[string]
+	leaseQueue          workqueue.RateLimitingInterface
+	storageVersionQueue workqueue.RateLimitingInterface
 }
 
 // NewStorageVersionGC creates a new Controller.
-func NewStorageVersionGC(ctx context.Context, clientset kubernetes.Interface, leaseInformer coordinformers.LeaseInformer, storageVersionInformer apiserverinternalinformers.StorageVersionInformer) *Controller {
+func NewStorageVersionGC(clientset kubernetes.Interface, leaseInformer coordinformers.LeaseInformer, storageVersionInformer apiserverinternalinformers.StorageVersionInformer) *Controller {
 	c := &Controller{
 		kubeclientset:        clientset,
 		leaseLister:          leaseInformer.Lister(),
 		leasesSynced:         leaseInformer.Informer().HasSynced,
 		storageVersionSynced: storageVersionInformer.Informer().HasSynced,
-		leaseQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "storage_version_garbage_collector_leases"},
-		),
-		storageVersionQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "storage_version_garbage_collector_storageversions"},
-		),
+		leaseQueue:           workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "storage_version_garbage_collector_leases"),
+		storageVersionQueue:  workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "storage_version_garbage_collector_storageversions"),
 	}
-	logger := klog.FromContext(ctx)
+
 	leaseInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		DeleteFunc: func(obj interface{}) {
-			c.onDeleteLease(logger, obj)
-		},
+		DeleteFunc: c.onDeleteLease,
 	})
 	// use the default resync period from the informer
 	storageVersionInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			c.onAddStorageVersion(logger, obj)
-		},
-		UpdateFunc: func(old, newObj interface{}) {
-			c.onUpdateStorageVersion(logger, old, newObj)
-		},
+		AddFunc:    c.onAddStorageVersion,
+		UpdateFunc: c.onUpdateStorageVersion,
 	})
 
 	return c
@@ -94,17 +80,11 @@ func NewStorageVersionGC(ctx context.Context, clientset kubernetes.Interface, le
 // Run starts one worker.
 func (c *Controller) Run(ctx context.Context) {
 	defer utilruntime.HandleCrash()
+	defer c.leaseQueue.ShutDown()
+	defer c.storageVersionQueue.ShutDown()
+	defer klog.Infof("Shutting down storage version garbage collector")
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting storage version garbage collector")
-
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down storage version garbage collector")
-		c.leaseQueue.ShutDown()
-		c.storageVersionQueue.ShutDown()
-		wg.Wait()
-	}()
+	klog.Infof("Starting storage version garbage collector")
 
 	if !cache.WaitForCacheSync(ctx.Done(), c.leasesSynced, c.storageVersionSynced) {
 		utilruntime.HandleError(fmt.Errorf("timed out waiting for caches to sync"))
@@ -116,12 +96,9 @@ func (c *Controller) Run(ctx context.Context) {
 	// runLeaseWorker handles legit identity lease deletion, while runStorageVersionWorker
 	// handles storageversion creation/update with non-existing id. The latter should rarely
 	// happen. It's okay for the two workers to conflict on update.
-	wg.Go(func() {
-		wait.UntilWithContext(ctx, c.runLeaseWorker, time.Second)
-	})
-	wg.Go(func() {
-		wait.UntilWithContext(ctx, c.runStorageVersionWorker, time.Second)
-	})
+	go wait.UntilWithContext(ctx, c.runLeaseWorker, time.Second)
+	go wait.UntilWithContext(ctx, c.runStorageVersionWorker, time.Second)
+
 	<-ctx.Done()
 }
 
@@ -137,7 +114,7 @@ func (c *Controller) processNextLease(ctx context.Context) bool {
 	}
 	defer c.leaseQueue.Done(key)
 
-	err := c.processDeletedLease(ctx, key)
+	err := c.processDeletedLease(ctx, key.(string))
 	if err == nil {
 		c.leaseQueue.Forget(key)
 		return true
@@ -160,7 +137,7 @@ func (c *Controller) processNextStorageVersion(ctx context.Context) bool {
 	}
 	defer c.storageVersionQueue.Done(key)
 
-	err := c.syncStorageVersion(ctx, key)
+	err := c.syncStorageVersion(ctx, key.(string))
 	if err == nil {
 		c.storageVersionQueue.Forget(key)
 		return true
@@ -224,7 +201,7 @@ func (c *Controller) syncStorageVersion(ctx context.Context, name string) error 
 	for _, v := range sv.Status.StorageVersions {
 		lease, err := c.kubeclientset.CoordinationV1().Leases(metav1.NamespaceSystem).Get(ctx, v.APIServerID, metav1.GetOptions{})
 		if err != nil || lease == nil || lease.Labels == nil ||
-			lease.Labels[controlplane.IdentityLeaseComponentLabelKey] != apiserver.KubeAPIServer {
+			lease.Labels[controlplane.IdentityLeaseComponentLabelKey] != controlplane.KubeAPIServer {
 			// We cannot find a corresponding identity lease from apiserver as well.
 			// We need to clean up this storage version.
 			hasInvalidID = true
@@ -238,31 +215,31 @@ func (c *Controller) syncStorageVersion(ctx context.Context, name string) error 
 	return c.updateOrDeleteStorageVersion(ctx, sv, serverStorageVersions)
 }
 
-func (c *Controller) onAddStorageVersion(logger klog.Logger, obj interface{}) {
+func (c *Controller) onAddStorageVersion(obj interface{}) {
 	castObj := obj.(*apiserverinternalv1alpha1.StorageVersion)
-	c.enqueueStorageVersion(logger, castObj)
+	c.enqueueStorageVersion(castObj)
 }
 
-func (c *Controller) onUpdateStorageVersion(logger klog.Logger, oldObj, newObj interface{}) {
+func (c *Controller) onUpdateStorageVersion(oldObj, newObj interface{}) {
 	castNewObj := newObj.(*apiserverinternalv1alpha1.StorageVersion)
-	c.enqueueStorageVersion(logger, castNewObj)
+	c.enqueueStorageVersion(castNewObj)
 }
 
 // enqueueStorageVersion enqueues the storage version if it has entry for invalid apiserver
-func (c *Controller) enqueueStorageVersion(logger klog.Logger, obj *apiserverinternalv1alpha1.StorageVersion) {
+func (c *Controller) enqueueStorageVersion(obj *apiserverinternalv1alpha1.StorageVersion) {
 	for _, sv := range obj.Status.StorageVersions {
 		lease, err := c.leaseLister.Leases(metav1.NamespaceSystem).Get(sv.APIServerID)
 		if err != nil || lease == nil || lease.Labels == nil ||
-			lease.Labels[controlplane.IdentityLeaseComponentLabelKey] != apiserver.KubeAPIServer {
+			lease.Labels[controlplane.IdentityLeaseComponentLabelKey] != controlplane.KubeAPIServer {
 			// we cannot find a corresponding identity lease in cache, enqueue the storageversion
-			logger.V(4).Info("Observed storage version with invalid apiserver entry", "objName", obj.Name)
+			klog.V(4).Infof("Observed storage version %s with invalid apiserver entry", obj.Name)
 			c.storageVersionQueue.Add(obj.Name)
 			return
 		}
 	}
 }
 
-func (c *Controller) onDeleteLease(logger klog.Logger, obj interface{}) {
+func (c *Controller) onDeleteLease(obj interface{}) {
 	castObj, ok := obj.(*coordinationv1.Lease)
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
@@ -279,8 +256,8 @@ func (c *Controller) onDeleteLease(logger klog.Logger, obj interface{}) {
 
 	if castObj.Namespace == metav1.NamespaceSystem &&
 		castObj.Labels != nil &&
-		castObj.Labels[controlplane.IdentityLeaseComponentLabelKey] == apiserver.KubeAPIServer {
-		logger.V(4).Info("Observed lease deleted", "castObjName", castObj.Name)
+		castObj.Labels[controlplane.IdentityLeaseComponentLabelKey] == controlplane.KubeAPIServer {
+		klog.V(4).Infof("Observed lease %s deleted", castObj.Name)
 		c.enqueueLease(castObj)
 	}
 }

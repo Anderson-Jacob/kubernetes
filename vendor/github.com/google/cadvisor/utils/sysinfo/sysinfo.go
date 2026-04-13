@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"os"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -56,16 +55,6 @@ func GetBlockDeviceInfo(sysfs sysfs.SysFs) (map[string]info.DiskInfo, error) {
 		// Ignore non-disk devices.
 		// TODO(rjnagal): Maybe just match hd, sd, and dm prefixes.
 		if strings.HasPrefix(name, "loop") || strings.HasPrefix(name, "ram") || strings.HasPrefix(name, "sr") {
-			continue
-		}
-		// Ignore "hidden" devices (i.e. nvme path device sysfs entries).
-		// These devices are in the form of /dev/nvme$Xc$Yn$Z and will
-		// not have a device handle (i.e. "hidden")
-		isHidden, err := sysfs.IsBlockDeviceHidden(name)
-		if err != nil {
-			return nil, err
-		}
-		if isHidden {
 			continue
 		}
 		diskInfo := info.DiskInfo{
@@ -115,7 +104,7 @@ func GetNetworkDevices(sysfs sysfs.SysFs) ([]info.NetInfo, error) {
 	for _, dev := range devs {
 		name := dev.Name()
 		// Ignore docker, loopback, and veth devices.
-		ignoredDevices := []string{"lo", "veth", "docker", "nerdctl"}
+		ignoredDevices := []string{"lo", "veth", "docker"}
 		ignored := false
 		for _, prefix := range ignoredDevices {
 			if strings.HasPrefix(name, prefix) {
@@ -211,7 +200,7 @@ func GetNodesInfo(sysFs sysfs.SysFs) ([]info.Node, int, error) {
 	}
 
 	if len(nodesDirs) == 0 {
-		klog.V(4).Info("Nodes topology is not available, providing CPU topology")
+		klog.Warningf("Nodes topology is not available, providing CPU topology")
 		return getCPUTopology(sysFs)
 	}
 
@@ -254,11 +243,6 @@ func GetNodesInfo(sysFs sysfs.SysFs) ([]info.Node, int, error) {
 			return nil, 0, err
 		}
 
-		node.Distances, err = getDistances(sysFs, nodeDir)
-		if err != nil {
-			return nil, 0, err
-		}
-
 		nodes = append(nodes, node)
 	}
 	return nodes, allLogicalCoresCount, err
@@ -274,7 +258,7 @@ func getCPUTopology(sysFs sysfs.SysFs) ([]info.Node, int, error) {
 	cpusCount := len(cpusPaths)
 
 	if cpusCount == 0 {
-		err = fmt.Errorf("no CPU is available, cpusPath: %s", cpusPath)
+		err = fmt.Errorf("Any CPU is not available, cpusPath: %s", cpusPath)
 		return nil, 0, err
 	}
 
@@ -407,27 +391,6 @@ func getNodeMemInfo(sysFs sysfs.SysFs, nodeDir string) (uint64, error) {
 	return uint64(memory), nil
 }
 
-// getDistances returns information about distances between NUMA nodes
-func getDistances(sysFs sysfs.SysFs, nodeDir string) ([]uint64, error) {
-	rawDistance, err := sysFs.GetDistances(nodeDir)
-	if err != nil {
-		//Ignore if per-node info is not available.
-		klog.Warningf("Found node without distance information, nodeDir: %s", nodeDir)
-		return nil, nil
-	}
-
-	distances := []uint64{}
-	for _, distance := range strings.Split(rawDistance, " ") {
-		distanceUint, err := strconv.ParseUint(distance, 10, 64)
-		if err != nil {
-			return nil, fmt.Errorf("cannot convert %s to int", distance)
-		}
-		distances = append(distances, distanceUint)
-	}
-
-	return distances, nil
-}
-
 // getCoresInfo returns information about physical cores
 func getCoresInfo(sysFs sysfs.SysFs, cpuDirs []string) ([]info.Core, error) {
 	cores := make([]info.Core, 0, len(cpuDirs))
@@ -465,35 +428,12 @@ func getCoresInfo(sysFs sysfs.SysFs, cpuDirs []string) ([]info.Core, error) {
 			return nil, err
 		}
 
-		var bookID, drawerID string
-		// s390/s390x additional cpu topology levels
-		if runtime.GOARCH == "s390x" {
-			bookID, err = sysFs.GetBookID(cpuDir)
-			if os.IsNotExist(err) {
-				klog.Warningf("Cannot read book id for %s, book_id file does not exist, err: %s", cpuDir, err)
-				continue
-			} else if err != nil {
-				return nil, err
-			}
-			drawerID, err = sysFs.GetDrawerID(cpuDir)
-			if os.IsNotExist(err) {
-				klog.Warningf("Cannot read drawer id for %s, drawer_id file does not exist, err: %s", cpuDir, err)
-				continue
-			} else if err != nil {
-				return nil, err
-			}
-		}
-
 		coreIDx := -1
 		for id, core := range cores {
 			if core.Id == physicalID && core.SocketID == physicalPackageID {
-				// For s390x, we need to check the BookID and DrawerID match as well.
-				if runtime.GOARCH != "s390x" || (core.BookID == bookID && core.DrawerID == drawerID) {
-					coreIDx = id
-				}
+				coreIDx = id
 			}
 		}
-
 		if coreIDx == -1 {
 			cores = append(cores, info.Core{})
 			coreIDx = len(cores) - 1
@@ -502,8 +442,6 @@ func getCoresInfo(sysFs sysfs.SysFs, cpuDirs []string) ([]info.Core, error) {
 
 		desiredCore.Id = physicalID
 		desiredCore.SocketID = physicalPackageID
-		desiredCore.BookID = bookID
-		desiredCore.DrawerID = drawerID
 
 		if len(desiredCore.Threads) == 0 {
 			desiredCore.Threads = []int{cpuID}

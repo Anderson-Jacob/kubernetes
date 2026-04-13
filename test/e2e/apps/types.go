@@ -22,12 +22,16 @@ import (
 
 // NOTE(claudiub): These constants should NOT be used as Pod Container Images.
 const (
-	AgnhostImageName = "agnhost"
+	WebserverImageName = "httpd"
+	AgnhostImageName   = "agnhost"
 )
 
 var (
-	// PrevAgnhostImage is the fully qualified URI to the AgnhostPrev image
-	PrevAgnhostImage = imageutils.GetE2EImage(imageutils.AgnhostPrev)
+	// WebserverImage is the fully qualified URI to the Httpd image
+	WebserverImage = imageutils.GetE2EImage(imageutils.Httpd)
+
+	// NewWebserverImage is the fully qualified URI to the HttpdNew image
+	NewWebserverImage = imageutils.GetE2EImage(imageutils.HttpdNew)
 
 	// AgnhostImage is the fully qualified URI to the Agnhost image
 	AgnhostImage = imageutils.GetE2EImage(imageutils.Agnhost)

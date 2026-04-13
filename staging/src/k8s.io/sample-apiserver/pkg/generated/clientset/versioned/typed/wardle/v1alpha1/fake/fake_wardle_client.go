@@ -29,11 +29,11 @@ type FakeWardleV1alpha1 struct {
 }
 
 func (c *FakeWardleV1alpha1) Fischers() v1alpha1.FischerInterface {
-	return newFakeFischers(c)
+	return &FakeFischers{c}
 }
 
 func (c *FakeWardleV1alpha1) Flunders(namespace string) v1alpha1.FlunderInterface {
-	return newFakeFlunders(c, namespace)
+	return &FakeFlunders{c, namespace}
 }
 
 // RESTClient returns a RESTClient that is used to communicate

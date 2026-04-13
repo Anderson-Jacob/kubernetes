@@ -17,11 +17,11 @@ package sysfs
 import (
 	"bytes"
 	"fmt"
+	"io/ioutil"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -38,8 +38,6 @@ const (
 
 	meminfoFile = "meminfo"
 
-	distanceFile = "distance"
-
 	sysFsCPUTopology = "topology"
 
 	// CPUPhysicalPackageID is a physical package id of cpu#. Typically corresponds to a physical socket number,
@@ -49,16 +47,8 @@ const (
 	// (rather than the kernel's). The actual value is architecture and platform dependent.
 	CPUCoreID = "core_id"
 
-	// On some architecture there exists additional level of book and drawer id
-	// CPUBookID is the book ID of cpu#. Typically corresponds to a physical book number.
-	CPUBookID = "book_id"
-	// CPUDrawerID is the drawer ID of cpu#. Typically corresponds to a physical drawer number.
-	CPUDrawerID = "drawer_id"
-
 	coreIDFilePath    = "/" + sysFsCPUTopology + "/core_id"
 	packageIDFilePath = "/" + sysFsCPUTopology + "/physical_package_id"
-	bookIDFilePath    = "/" + sysFsCPUTopology + "/book_id"
-	drawerIDFilePath  = "/" + sysFsCPUTopology + "/drawer_id"
 
 	// memory size calculations
 
@@ -96,10 +86,6 @@ type SysFs interface {
 	GetCoreID(coreIDFilePath string) (string, error)
 	// Get physical package id for specified CPU
 	GetCPUPhysicalPackageID(cpuPath string) (string, error)
-	// Get book id for specified CPU
-	GetBookID(cpuPath string) (string, error)
-	// Get drawer id for specified CPU
-	GetDrawerID(cpuPath string) (string, error)
 	// Get total memory for specified NUMA node
 	GetMemInfo(nodeDir string) (string, error)
 	// Get hugepages from specified directory
@@ -114,9 +100,6 @@ type SysFs interface {
 	GetBlockDeviceScheduler(string) (string, error)
 	// Get device major:minor number string.
 	GetBlockDeviceNumbers(string) (string, error)
-	// Is the device "hidden" (meaning will not have a device handle)
-	// This is the case with native nvme multipathing.
-	IsBlockDeviceHidden(string) (bool, error)
 
 	GetNetworkDevices() ([]os.FileInfo, error)
 	GetNetworkAddress(string) (string, error)
@@ -130,23 +113,15 @@ type SysFs interface {
 	GetCacheInfo(cpu int, cache string) (CacheInfo, error)
 
 	GetSystemUUID() (string, error)
-
-	// GetDistances returns distance array
-	GetDistances(string) (string, error)
-
 	// IsCPUOnline determines if CPU status from kernel hotplug machanism standpoint.
 	// See: https://www.kernel.org/doc/html/latest/core-api/cpu_hotplug.html
 	IsCPUOnline(dir string) bool
 }
 
-type realSysFs struct {
-	cpuPath string
-}
+type realSysFs struct{}
 
 func NewRealSysFs() SysFs {
-	return &realSysFs{
-		cpuPath: "/sys/devices/system/cpu",
-	}
+	return &realSysFs{}
 }
 
 func (fs *realSysFs) GetNodesPaths() ([]string, error) {
@@ -161,7 +136,7 @@ func (fs *realSysFs) GetCPUsPaths(cpusPath string) ([]string, error) {
 
 func (fs *realSysFs) GetCoreID(cpuPath string) (string, error) {
 	coreIDFilePath := fmt.Sprintf("%s%s", cpuPath, coreIDFilePath)
-	coreID, err := os.ReadFile(coreIDFilePath)
+	coreID, err := ioutil.ReadFile(coreIDFilePath)
 	if err != nil {
 		return "", err
 	}
@@ -170,60 +145,29 @@ func (fs *realSysFs) GetCoreID(cpuPath string) (string, error) {
 
 func (fs *realSysFs) GetCPUPhysicalPackageID(cpuPath string) (string, error) {
 	packageIDFilePath := fmt.Sprintf("%s%s", cpuPath, packageIDFilePath)
-	packageID, err := os.ReadFile(packageIDFilePath)
+	packageID, err := ioutil.ReadFile(packageIDFilePath)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(packageID)), err
 }
 
-func (fs *realSysFs) GetBookID(cpuPath string) (string, error) {
-	bookIDFilePath := fmt.Sprintf("%s%s", cpuPath, bookIDFilePath)
-	bookID, err := os.ReadFile(bookIDFilePath)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(bookID)), nil
-}
-
-func (fs *realSysFs) GetDrawerID(cpuPath string) (string, error) {
-	drawerIDFilePath := fmt.Sprintf("%s%s", cpuPath, drawerIDFilePath)
-	drawerID, err := os.ReadFile(drawerIDFilePath)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(drawerID)), nil
-}
-
 func (fs *realSysFs) GetMemInfo(nodePath string) (string, error) {
 	meminfoPath := fmt.Sprintf("%s/%s", nodePath, meminfoFile)
-	meminfo, err := os.ReadFile(meminfoPath)
+	meminfo, err := ioutil.ReadFile(meminfoPath)
 	if err != nil {
 		return "", err
 	}
 	return strings.TrimSpace(string(meminfo)), err
 }
 
-func (fs *realSysFs) GetDistances(nodePath string) (string, error) {
-	distancePath := fmt.Sprintf("%s/%s", nodePath, distanceFile)
-	distance, err := os.ReadFile(distancePath)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(string(distance)), err
-}
-
 func (fs *realSysFs) GetHugePagesInfo(hugePagesDirectory string) ([]os.FileInfo, error) {
-	dirs, err := os.ReadDir(hugePagesDirectory)
-	if err != nil {
-		return nil, err
-	}
-	return toFileInfo(dirs)
+	return ioutil.ReadDir(hugePagesDirectory)
 }
 
 func (fs *realSysFs) GetHugePagesNr(hugepagesDirectory string, hugePageName string) (string, error) {
 	hugePageFilePath := fmt.Sprintf("%s%s/%s", hugepagesDirectory, hugePageName, HugePagesNrFile)
-	hugePageFile, err := os.ReadFile(hugePageFilePath)
+	hugePageFile, err := ioutil.ReadFile(hugePageFilePath)
 	if err != nil {
 		return "", err
 	}
@@ -231,41 +175,19 @@ func (fs *realSysFs) GetHugePagesNr(hugepagesDirectory string, hugePageName stri
 }
 
 func (fs *realSysFs) GetBlockDevices() ([]os.FileInfo, error) {
-	dirs, err := os.ReadDir(blockDir)
-	if err != nil {
-		return nil, err
-	}
-	return toFileInfo(dirs)
+	return ioutil.ReadDir(blockDir)
 }
 
 func (fs *realSysFs) GetBlockDeviceNumbers(name string) (string, error) {
-	dev, err := os.ReadFile(path.Join(blockDir, name, "/dev"))
+	dev, err := ioutil.ReadFile(path.Join(blockDir, name, "/dev"))
 	if err != nil {
 		return "", err
 	}
 	return string(dev), nil
 }
 
-func (fs *realSysFs) IsBlockDeviceHidden(name string) (bool, error) {
-	// See: https://www.kernel.org/doc/Documentation/ABI/stable/sysfs-block
-	//      https://git.kernel.org/pub/scm/utils/util-linux/util-linux.git
-	//        - c8487d854ba5 ("lsblk: Ignore hidden devices")
-	devHiddenPath := path.Join(blockDir, name, "/hidden")
-	hidden, err := os.ReadFile(devHiddenPath)
-	if err != nil && os.IsNotExist(err) {
-		// older OS may not have /hidden sysfs entry, so for sure
-		// it is not a hidden device...
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("failed to read %s: %w", devHiddenPath, err)
-	}
-
-	return strings.TrimSpace(string(hidden)) == "1", nil
-}
-
 func (fs *realSysFs) GetBlockDeviceScheduler(name string) (string, error) {
-	sched, err := os.ReadFile(path.Join(blockDir, name, "/queue/scheduler"))
+	sched, err := ioutil.ReadFile(path.Join(blockDir, name, "/queue/scheduler"))
 	if err != nil {
 		return "", err
 	}
@@ -273,7 +195,7 @@ func (fs *realSysFs) GetBlockDeviceScheduler(name string) (string, error) {
 }
 
 func (fs *realSysFs) GetBlockDeviceSize(name string) (string, error) {
-	size, err := os.ReadFile(path.Join(blockDir, name, "/size"))
+	size, err := ioutil.ReadFile(path.Join(blockDir, name, "/size"))
 	if err != nil {
 		return "", err
 	}
@@ -281,17 +203,13 @@ func (fs *realSysFs) GetBlockDeviceSize(name string) (string, error) {
 }
 
 func (fs *realSysFs) GetNetworkDevices() ([]os.FileInfo, error) {
-	dirs, err := os.ReadDir(netDir)
-	if err != nil {
-		return nil, err
-	}
-	files, err := toFileInfo(dirs)
+	files, err := ioutil.ReadDir(netDir)
 	if err != nil {
 		return nil, err
 	}
 
 	// Filter out non-directory & non-symlink files
-	filtered := []os.FileInfo{}
+	var dirs []os.FileInfo
 	for _, f := range files {
 		if f.Mode()|os.ModeSymlink != 0 {
 			f, err = os.Stat(path.Join(netDir, f.Name()))
@@ -300,14 +218,14 @@ func (fs *realSysFs) GetNetworkDevices() ([]os.FileInfo, error) {
 			}
 		}
 		if f.IsDir() {
-			filtered = append(filtered, f)
+			dirs = append(dirs, f)
 		}
 	}
-	return filtered, nil
+	return dirs, nil
 }
 
 func (fs *realSysFs) GetNetworkAddress(name string) (string, error) {
-	address, err := os.ReadFile(path.Join(netDir, name, "/address"))
+	address, err := ioutil.ReadFile(path.Join(netDir, name, "/address"))
 	if err != nil {
 		return "", err
 	}
@@ -315,7 +233,7 @@ func (fs *realSysFs) GetNetworkAddress(name string) (string, error) {
 }
 
 func (fs *realSysFs) GetNetworkMtu(name string) (string, error) {
-	mtu, err := os.ReadFile(path.Join(netDir, name, "/mtu"))
+	mtu, err := ioutil.ReadFile(path.Join(netDir, name, "/mtu"))
 	if err != nil {
 		return "", err
 	}
@@ -323,7 +241,7 @@ func (fs *realSysFs) GetNetworkMtu(name string) (string, error) {
 }
 
 func (fs *realSysFs) GetNetworkSpeed(name string) (string, error) {
-	speed, err := os.ReadFile(path.Join(netDir, name, "/speed"))
+	speed, err := ioutil.ReadFile(path.Join(netDir, name, "/speed"))
 	if err != nil {
 		return "", err
 	}
@@ -332,7 +250,7 @@ func (fs *realSysFs) GetNetworkSpeed(name string) (string, error) {
 
 func (fs *realSysFs) GetNetworkStatValue(dev string, stat string) (uint64, error) {
 	statPath := path.Join(netDir, dev, "/statistics", stat)
-	out, err := os.ReadFile(statPath)
+	out, err := ioutil.ReadFile(statPath)
 	if err != nil {
 		return 0, fmt.Errorf("failed to read stat from %q for device %q", statPath, dev)
 	}
@@ -346,23 +264,7 @@ func (fs *realSysFs) GetNetworkStatValue(dev string, stat string) (uint64, error
 
 func (fs *realSysFs) GetCaches(id int) ([]os.FileInfo, error) {
 	cpuPath := fmt.Sprintf("%s%d/cache", cacheDir, id)
-	dir, err := os.ReadDir(cpuPath)
-	if err != nil {
-		return nil, err
-	}
-	return toFileInfo(dir)
-}
-
-func toFileInfo(dirs []os.DirEntry) ([]os.FileInfo, error) {
-	info := []os.FileInfo{}
-	for _, dir := range dirs {
-		fI, err := dir.Info()
-		if err != nil {
-			return nil, err
-		}
-		info = append(info, fI)
-	}
-	return info, nil
+	return ioutil.ReadDir(cpuPath)
 }
 
 func bitCount(i uint64) (count int) {
@@ -376,7 +278,7 @@ func bitCount(i uint64) (count int) {
 }
 
 func getCPUCount(cache string) (count int, err error) {
-	out, err := os.ReadFile(path.Join(cache, "/shared_cpu_map"))
+	out, err := ioutil.ReadFile(path.Join(cache, "/shared_cpu_map"))
 	if err != nil {
 		return 0, err
 	}
@@ -394,30 +296,28 @@ func getCPUCount(cache string) (count int, err error) {
 
 func (fs *realSysFs) GetCacheInfo(cpu int, name string) (CacheInfo, error) {
 	cachePath := fmt.Sprintf("%s%d/cache/%s", cacheDir, cpu, name)
+	out, err := ioutil.ReadFile(path.Join(cachePath, "/id"))
+	if err != nil {
+		return CacheInfo{}, err
+	}
 	var id int
-	if runtime.GOARCH != "s390x" {
-		out, err := os.ReadFile(path.Join(cachePath, "/id"))
-		if err != nil {
-			return CacheInfo{}, err
-		}
-		n, err := fmt.Sscanf(string(out), "%d", &id)
-		if err != nil || n != 1 {
-			return CacheInfo{}, err
-		}
+	n, err := fmt.Sscanf(string(out), "%d", &id)
+	if err != nil || n != 1 {
+		return CacheInfo{}, err
 	}
 
-	out, err := os.ReadFile(path.Join(cachePath, "/size"))
+	out, err = ioutil.ReadFile(path.Join(cachePath, "/size"))
 	if err != nil {
 		return CacheInfo{}, err
 	}
 	var size uint64
-	n, err := fmt.Sscanf(string(out), "%dK", &size)
+	n, err = fmt.Sscanf(string(out), "%dK", &size)
 	if err != nil || n != 1 {
 		return CacheInfo{}, err
 	}
 	// convert to bytes
 	size = size * 1024
-	out, err = os.ReadFile(path.Join(cachePath, "/level"))
+	out, err = ioutil.ReadFile(path.Join(cachePath, "/level"))
 	if err != nil {
 		return CacheInfo{}, err
 	}
@@ -427,7 +327,7 @@ func (fs *realSysFs) GetCacheInfo(cpu int, name string) (CacheInfo, error) {
 		return CacheInfo{}, err
 	}
 
-	out, err = os.ReadFile(path.Join(cachePath, "/type"))
+	out, err = ioutil.ReadFile(path.Join(cachePath, "/type"))
 	if err != nil {
 		return CacheInfo{}, err
 	}
@@ -446,13 +346,13 @@ func (fs *realSysFs) GetCacheInfo(cpu int, name string) (CacheInfo, error) {
 }
 
 func (fs *realSysFs) GetSystemUUID() (string, error) {
-	if id, err := os.ReadFile(path.Join(dmiDir, "id", "product_uuid")); err == nil {
+	if id, err := ioutil.ReadFile(path.Join(dmiDir, "id", "product_uuid")); err == nil {
 		return strings.TrimSpace(string(id)), nil
-	} else if id, err = os.ReadFile(path.Join(ppcDevTree, "system-id")); err == nil {
+	} else if id, err = ioutil.ReadFile(path.Join(ppcDevTree, "system-id")); err == nil {
 		return strings.TrimSpace(strings.TrimRight(string(id), "\000")), nil
-	} else if id, err = os.ReadFile(path.Join(ppcDevTree, "vm,uuid")); err == nil {
+	} else if id, err = ioutil.ReadFile(path.Join(ppcDevTree, "vm,uuid")); err == nil {
 		return strings.TrimSpace(strings.TrimRight(string(id), "\000")), nil
-	} else if id, err = os.ReadFile(path.Join(s390xDevTree, "machine-id")); err == nil {
+	} else if id, err = ioutil.ReadFile(path.Join(s390xDevTree, "machine-id")); err == nil {
 		return strings.TrimSpace(string(id)), nil
 	} else {
 		return "", err
@@ -460,19 +360,19 @@ func (fs *realSysFs) GetSystemUUID() (string, error) {
 }
 
 func (fs *realSysFs) IsCPUOnline(cpuPath string) bool {
-	cpuOnlinePath, err := filepath.Abs(fs.cpuPath + "/online")
+	onlinePath, err := filepath.Abs(cpuPath + "/../online")
 	if err != nil {
 		klog.V(1).Infof("Unable to get absolute path for %s", cpuPath)
 		return false
 	}
 
 	// Quick check to determine if file exists: if it does not then kernel CPU hotplug is disabled and all CPUs are online.
-	_, err = os.Stat(cpuOnlinePath)
+	_, err = os.Stat(onlinePath)
 	if err != nil && os.IsNotExist(err) {
 		return true
 	}
 	if err != nil {
-		klog.V(1).Infof("Unable to stat %s: %s", cpuOnlinePath, err)
+		klog.V(1).Infof("Unable to stat %s: %s", onlinePath, err)
 	}
 
 	cpuID, err := getCPUID(cpuPath)
@@ -481,7 +381,7 @@ func (fs *realSysFs) IsCPUOnline(cpuPath string) bool {
 		return false
 	}
 
-	isOnline, err := isCPUOnline(cpuOnlinePath, cpuID)
+	isOnline, err := isCPUOnline(onlinePath, cpuID)
 	if err != nil {
 		klog.V(1).Infof("Unable to get online CPUs list: %s", err)
 		return false
@@ -507,7 +407,7 @@ func getCPUID(dir string) (uint16, error) {
 // It parses CPU list (such as: 0,3-5,10) into a struct that allows to determine quickly if CPU or particular ID is online.
 // see: https://github.com/opencontainers/runc/blob/ab27e12cebf148aa5d1ee3ad13d9fc7ae12bf0b6/libcontainer/cgroups/fs/cpuset.go#L45
 func isCPUOnline(path string, cpuID uint16) (bool, error) {
-	fileContent, err := os.ReadFile(path)
+	fileContent, err := ioutil.ReadFile(path)
 	if err != nil {
 		return false, err
 	}
@@ -533,9 +433,10 @@ func isCPUOnline(path string, cpuID uint16) (bool, error) {
 			if min > max {
 				return false, fmt.Errorf("invalid values in %s", path)
 			}
-			// Return true, if the CPU under consideration is in the range of online CPUs.
-			if cpuID >= uint16(min) && cpuID <= uint16(max) {
-				return true, nil
+			for i := min; i <= max; i++ {
+				if uint16(i) == cpuID {
+					return true, nil
+				}
 			}
 		case 1:
 			value, err := strconv.ParseUint(s, 10, 16)
@@ -553,21 +454,21 @@ func isCPUOnline(path string, cpuID uint16) (bool, error) {
 
 // Looks for sysfs cpu path containing given CPU property, e.g. core_id or physical_package_id
 // and returns number of unique values of given property, exemplary usage: getting number of CPU physical cores
-func GetUniqueCPUPropertyCount(cpuAttributesPath string, propertyName string) int {
-	absCPUAttributesPath, err := filepath.Abs(cpuAttributesPath)
+func GetUniqueCPUPropertyCount(cpuBusPath string, propertyName string) int {
+	absCPUBusPath, err := filepath.Abs(cpuBusPath)
 	if err != nil {
-		klog.Errorf("Cannot make %s absolute", cpuAttributesPath)
+		klog.Errorf("Cannot make %s absolute", cpuBusPath)
 		return 0
 	}
-	pathPattern := absCPUAttributesPath + "/cpu*[0-9]"
+	pathPattern := absCPUBusPath + "/cpu*[0-9]"
 	sysCPUPaths, err := filepath.Glob(pathPattern)
 	if err != nil {
 		klog.Errorf("Cannot find files matching pattern (pathPattern: %s),  number of unique %s set to 0", pathPattern, propertyName)
 		return 0
 	}
-	cpuOnlinePath, err := filepath.Abs(cpuAttributesPath + "/online")
+	onlinePath, err := filepath.Abs(cpuBusPath + "/online")
 	if err != nil {
-		klog.V(1).Infof("Unable to get absolute path for %s", cpuAttributesPath+"/../online")
+		klog.V(1).Infof("Unable to get absolute path for %s", cpuBusPath+"/../online")
 		return 0
 	}
 
@@ -582,7 +483,7 @@ func GetUniqueCPUPropertyCount(cpuAttributesPath string, propertyName string) in
 			klog.V(1).Infof("Unable to get CPU ID from path %s: %s", sysCPUPath, err)
 			return 0
 		}
-		isOnline, err := isCPUOnline(cpuOnlinePath, cpuID)
+		isOnline, err := isCPUOnline(onlinePath, cpuID)
 		if err != nil && !os.IsNotExist(err) {
 			klog.V(1).Infof("Unable to determine CPU online state: %s", err)
 			continue
@@ -591,13 +492,13 @@ func GetUniqueCPUPropertyCount(cpuAttributesPath string, propertyName string) in
 			continue
 		}
 		propertyPath := filepath.Join(sysCPUPath, sysFsCPUTopology, propertyName)
-		propertyVal, err := os.ReadFile(propertyPath)
+		propertyVal, err := ioutil.ReadFile(propertyPath)
 		if err != nil {
 			klog.Warningf("Cannot open %s, assuming 0 for %s of CPU %d", propertyPath, propertyName, cpuID)
 			propertyVal = []byte("0")
 		}
 		packagePath := filepath.Join(sysCPUPath, sysFsCPUTopology, CPUPhysicalPackageID)
-		packageVal, err := os.ReadFile(packagePath)
+		packageVal, err := ioutil.ReadFile(packagePath)
 		if err != nil {
 			klog.Warningf("Cannot open %s, assuming 0 %s of CPU %d", packagePath, CPUPhysicalPackageID, cpuID)
 			packageVal = []byte("0")

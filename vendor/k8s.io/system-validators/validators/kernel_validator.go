@@ -22,11 +22,14 @@ import (
 	"compress/gzip"
 	"fmt"
 	"io"
+	"io/ioutil"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/pkg/errors"
 )
 
 var _ Validator = &KernelValidator{}
@@ -62,21 +65,20 @@ func (k *KernelValidator) Validate(spec SysSpec) ([]error, []error) {
 	helper := KernelValidatorHelperImpl{}
 	release, err := helper.GetKernelReleaseVersion()
 	if err != nil {
-		return nil, []error{fmt.Errorf("failed to get kernel release: %w", err)}
+		return nil, []error{errors.Wrap(err, "failed to get kernel release")}
 	}
 	k.kernelRelease = release
-	var errs, warns []error
-	if warn := k.validateKernelVersion(spec.KernelSpec); warn != nil {
-		warns = append(warns, warn)
+	var errs []error
+	if err = k.validateKernelVersion(spec.KernelSpec); err != nil {
+		errs = append(errs, err)
 	}
 	// only validate kernel config when necessary (currently no kernel config for windows)
-	if len(spec.KernelSpec.Required) > 0 || len(spec.KernelSpec.Forbidden) > 0 || len(spec.KernelSpec.Optional) > 0 ||
-		len(spec.KernelSpec.RequiredCgroupsV1) > 0 || len(spec.KernelSpec.RequiredCgroupsV2) > 0 {
+	if len(spec.KernelSpec.Required) > 0 || len(spec.KernelSpec.Forbidden) > 0 || len(spec.KernelSpec.Optional) > 0 {
 		if err = k.validateKernelConfig(spec.KernelSpec); err != nil {
 			errs = append(errs, err)
 		}
 	}
-	return warns, errs
+	return nil, errs
 }
 
 // validateKernelVersion validates the kernel version.
@@ -90,14 +92,14 @@ func (k *KernelValidator) validateKernelVersion(kSpec KernelSpec) error {
 		}
 	}
 	k.Reporter.Report("KERNEL_VERSION", k.kernelRelease, bad)
-	return fmt.Errorf("kernel release %s is unsupported. %s", k.kernelRelease, kSpec.VersionsNote)
+	return errors.Errorf("unsupported kernel release: %s", k.kernelRelease)
 }
 
 // validateKernelConfig validates the kernel configurations.
 func (k *KernelValidator) validateKernelConfig(kSpec KernelSpec) error {
 	allConfig, err := k.getKernelConfig()
 	if err != nil {
-		return fmt.Errorf("failed to parse kernel config: %w", err)
+		return errors.Wrap(err, "failed to parse kernel config")
 	}
 	return k.validateCachedKernelConfig(allConfig, kSpec)
 }
@@ -159,20 +161,6 @@ func (k *KernelValidator) validateCachedKernelConfig(allConfig map[string]kConfi
 	for _, config := range kSpec.Required {
 		validateOpt(config, required)
 	}
-	_, isCgroupsV2, err := getUnifiedMountpoint(mountsFilePath)
-	if err != nil {
-		return fmt.Errorf("failed to get unified mountpoint: %w", err)
-	}
-	if isCgroupsV2 {
-		for _, config := range kSpec.RequiredCgroupsV2 {
-			validateOpt(config, required)
-		}
-	} else {
-		for _, config := range kSpec.RequiredCgroupsV1 {
-			validateOpt(config, required)
-		}
-	}
-
 	for _, config := range kSpec.Optional {
 		validateOpt(config, optional)
 	}
@@ -180,7 +168,7 @@ func (k *KernelValidator) validateCachedKernelConfig(allConfig map[string]kConfi
 		validateOpt(config, forbidden)
 	}
 	if len(badConfigs) > 0 {
-		return fmt.Errorf("unexpected kernel config: %s", strings.Join(badConfigs, " "))
+		return errors.Errorf("unexpected kernel config: %s", strings.Join(badConfigs, " "))
 	}
 	return nil
 }
@@ -212,7 +200,7 @@ func (k *KernelValidator) getKernelConfigReader() (io.Reader, error) {
 			}
 			// Buffer the whole file, so that we can close the file and unload
 			// kernel config module in this function.
-			b, err := os.ReadFile(path)
+			b, err := ioutil.ReadFile(path)
 			if err != nil {
 				return nil, err
 			}
@@ -235,14 +223,14 @@ func (k *KernelValidator) getKernelConfigReader() (io.Reader, error) {
 		// config module and check again.
 		output, err := exec.Command(modprobeCmd, configsModule).CombinedOutput()
 		if err != nil {
-			return nil, fmt.Errorf("unable to load kernel module: %q, output: %q, err: %w",
-				configsModule, output, err)
+			return nil, errors.Wrapf(err, "unable to load kernel module: %q, output: %q, err",
+				configsModule, output)
 		}
 		// Unload the kernel config module to make sure the validation have no side effect.
 		defer exec.Command(modprobeCmd, "-r", configsModule).Run()
 		loadModule = true
 	}
-	return nil, fmt.Errorf("no config path in %v is available", possibePaths)
+	return nil, errors.Errorf("no config path in %v is available", possibePaths)
 }
 
 // getKernelConfig gets kernel config from kernel config file and convert kernel config to internal type.

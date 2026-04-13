@@ -85,8 +85,7 @@
     "ipFamilyPolicy": "ipFamilyPolicyValue",
     "allocateLoadBalancerNodePorts": true,
     "loadBalancerClass": "loadBalancerClassValue",
-    "internalTrafficPolicy": "internalTrafficPolicyValue",
-    "trafficDistribution": "trafficDistributionValue"
+    "internalTrafficPolicy": "internalTrafficPolicyValue"
   },
   "status": {
     "loadBalancer": {
@@ -94,7 +93,6 @@
         {
           "ip": "ipValue",
           "hostname": "hostnameValue",
-          "ipMode": "ipModeValue",
           "ports": [
             {
               "port": 1,

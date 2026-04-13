@@ -18,21 +18,15 @@ limitations under the License.
 
 package v2
 
-// ObjectMetricStatusApplyConfiguration represents a declarative configuration of the ObjectMetricStatus type for use
+// ObjectMetricStatusApplyConfiguration represents an declarative configuration of the ObjectMetricStatus type for use
 // with apply.
-//
-// ObjectMetricStatus indicates the current value of a metric describing a
-// kubernetes object (for example, hits-per-second on an Ingress object).
 type ObjectMetricStatusApplyConfiguration struct {
-	// metric identifies the target metric by name and selector
-	Metric *MetricIdentifierApplyConfiguration `json:"metric,omitempty"`
-	// current contains the current value for the given metric
-	Current *MetricValueStatusApplyConfiguration `json:"current,omitempty"`
-	// DescribedObject specifies the descriptions of a object,such as kind,name apiVersion
+	Metric          *MetricIdentifierApplyConfiguration            `json:"metric,omitempty"`
+	Current         *MetricValueStatusApplyConfiguration           `json:"current,omitempty"`
 	DescribedObject *CrossVersionObjectReferenceApplyConfiguration `json:"describedObject,omitempty"`
 }
 
-// ObjectMetricStatusApplyConfiguration constructs a declarative configuration of the ObjectMetricStatus type for use with
+// ObjectMetricStatusApplyConfiguration constructs an declarative configuration of the ObjectMetricStatus type for use with
 // apply.
 func ObjectMetricStatus() *ObjectMetricStatusApplyConfiguration {
 	return &ObjectMetricStatusApplyConfiguration{}

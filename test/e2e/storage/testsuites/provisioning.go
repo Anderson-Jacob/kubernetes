@@ -19,15 +19,9 @@ package testsuites
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	crdclientset "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset"
-
-	e2ekubectl "k8s.io/kubernetes/test/e2e/framework/kubectl"
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
@@ -39,10 +33,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic"
 	clientset "k8s.io/client-go/kubernetes"
-	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
 	e2epv "k8s.io/kubernetes/test/e2e/framework/pv"
@@ -68,12 +62,10 @@ type StorageClassTest struct {
 	DelayBinding         bool
 	ClaimSize            string
 	ExpectedSize         string
-	PvCheck              func(ctx context.Context, claim *v1.PersistentVolumeClaim)
+	PvCheck              func(claim *v1.PersistentVolumeClaim)
 	VolumeMode           v1.PersistentVolumeMode
 	AllowVolumeExpansion bool
 	NodeSelection        e2epod.NodeSelection
-	MountOptions         []string
-	ReclaimPolicy        *v1.PersistentVolumeReclaimPolicy
 }
 
 type provisioningTestSuite struct {
@@ -141,14 +133,14 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 	// Beware that it also registers an AfterEach which renders f unusable. Any code using
 	// f must run inside an It or Context callback.
 	f := framework.NewFrameworkWithCustomTimeouts("provisioning", storageframework.GetDriverTimeouts(driver))
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 
-	init := func(ctx context.Context) {
+	init := func() {
 		l = local{}
 		dDriver, _ = driver.(storageframework.DynamicPVTestDriver)
 		// Now do the more expensive test initialization.
-		l.config = driver.PrepareTest(ctx, f)
-		l.migrationCheck = newMigrationOpCheck(ctx, f.ClientSet, f.ClientConfig(), dInfo.InTreePluginName)
+		l.config = driver.PrepareTest(f)
+		l.migrationCheck = newMigrationOpCheck(f.ClientSet, f.ClientConfig(), dInfo.InTreePluginName)
 		ginkgo.DeferCleanup(l.migrationCheck.validateMigrationVolumeOpCounts)
 		l.cs = l.config.Framework.ClientSet
 		testVolumeSizeRange := p.GetTestSuiteInfo().SupportedSizeRange
@@ -156,7 +148,7 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 		claimSize, err := storageutils.GetSizeRangesIntersection(testVolumeSizeRange, driverVolumeSizeRange)
 		framework.ExpectNoError(err, "determine intersection of test size range %+v and driver size range %+v", testVolumeSizeRange, driverVolumeSizeRange)
 
-		l.sc = dDriver.GetDynamicProvisionStorageClass(ctx, l.config, pattern.FsType)
+		l.sc = dDriver.GetDynamicProvisionStorageClass(l.config, pattern.FsType)
 		if l.sc == nil {
 			e2eskipper.Skipf("Driver %q does not define Dynamic Provision StorageClass - skipping", dInfo.Name)
 		}
@@ -172,16 +164,15 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 		}, l.config.Framework.Namespace.Name)
 		framework.Logf("In creating storage class object and pvc objects for driver - sc: %v, pvc: %v, src-pvc: %v", l.sc, l.pvc, l.sourcePVC)
 		l.testCase = &StorageClassTest{
-			Client:        l.config.Framework.ClientSet,
-			Timeouts:      f.Timeouts,
-			Claim:         l.pvc,
-			SourceClaim:   l.sourcePVC,
-			Class:         l.sc,
-			Provisioner:   l.sc.Provisioner,
-			ClaimSize:     claimSize,
-			ExpectedSize:  claimSize,
-			VolumeMode:    pattern.VolMode,
-			NodeSelection: l.config.ClientNodeSelection,
+			Client:       l.config.Framework.ClientSet,
+			Timeouts:     f.Timeouts,
+			Claim:        l.pvc,
+			SourceClaim:  l.sourcePVC,
+			Class:        l.sc,
+			Provisioner:  l.sc.Provisioner,
+			ClaimSize:    claimSize,
+			ExpectedSize: claimSize,
+			VolumeMode:   pattern.VolMode,
 		}
 	}
 
@@ -193,10 +184,10 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			e2eskipper.Skipf("Block volumes do not support mount options - skipping")
 		}
 
-		init(ctx)
+		init()
 
 		l.testCase.Class.MountOptions = dInfo.SupportedMountOption.Union(dInfo.RequiredMountOption).List()
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
+		l.testCase.PvCheck = func(claim *v1.PersistentVolumeClaim) {
 			PVWriteReadSingleNodeCheck(ctx, l.cs, f.Timeouts, claim, l.config.ClientNodeSelection)
 		}
 		SetupStorageClass(ctx, l.testCase.Client, l.testCase.Class)
@@ -204,9 +195,9 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 		l.testCase.TestDynamicProvisioning(ctx)
 	})
 
-	f.It("should provision storage with snapshot data source", feature.VolumeSnapshotDataSource, func(ctx context.Context) {
+	ginkgo.It("should provision storage with snapshot data source [Feature:VolumeSnapshotDataSource]", func(ctx context.Context) {
 		if !dInfo.Capabilities[storageframework.CapSnapshotDataSource] {
-			e2eskipper.Skipf("Driver %q does not support populating data from snapshot - skipping", dInfo.Name)
+			e2eskipper.Skipf("Driver %q does not support populate data from snapshot - skipping", dInfo.Name)
 		}
 		if !dInfo.SupportedFsType.Has(pattern.FsType) {
 			e2eskipper.Skipf("Driver %q does not support %q fs type - skipping", dInfo.Name, pattern.FsType)
@@ -217,15 +208,15 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			framework.Failf("Driver %q has CapSnapshotDataSource but does not implement SnapshottableTestDriver", dInfo.Name)
 		}
 
-		init(ctx)
+		init()
 
 		dc := l.config.Framework.DynamicClient
 		testConfig := storageframework.ConvertTestConfig(l.config)
 		expectedContent := fmt.Sprintf("Hello from namespace %s", f.Namespace.Name)
-		dataSourceRef := prepareSnapshotDataSourceForProvisioning(ctx, f, testConfig, l.config, pattern, l.cs, dc, l.pvc, l.sc, sDriver, pattern.VolMode, expectedContent)
+		dataSource := prepareSnapshotDataSourceForProvisioning(ctx, f, testConfig, l.config, pattern, l.cs, dc, l.pvc, l.sc, sDriver, pattern.VolMode, expectedContent)
 
-		l.pvc.Spec.DataSourceRef = dataSourceRef
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
+		l.pvc.Spec.DataSource = dataSource
+		l.testCase.PvCheck = func(claim *v1.PersistentVolumeClaim) {
 			ginkgo.By("checking whether the created volume has the pre-populated data")
 			tests := []e2evolume.Test{
 				{
@@ -235,54 +226,12 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 					ExpectedContent: expectedContent,
 				},
 			}
-			e2evolume.TestVolumeClientSlow(ctx, f, testConfig, nil, "", tests)
+			e2evolume.TestVolumeClientSlow(f, testConfig, nil, "", tests)
 		}
 		l.testCase.TestDynamicProvisioning(ctx)
 	})
 
-	f.It("should provision storage with snapshot data source (ROX mode)", feature.VolumeSnapshotDataSource, func(ctx context.Context) {
-		if !dInfo.Capabilities[storageframework.CapSnapshotDataSource] {
-			e2eskipper.Skipf("Driver %q does not support populating data from snapshot - skipping", dInfo.Name)
-		}
-		if !dInfo.SupportedFsType.Has(pattern.FsType) {
-			e2eskipper.Skipf("Driver %q does not support %q fs type - skipping", dInfo.Name, pattern.FsType)
-		}
-		if !dInfo.Capabilities[storageframework.CapReadOnlyMany] {
-			e2eskipper.Skipf("Driver %q does not support ROX access mode - skipping", dInfo.Name)
-		}
-
-		sDriver, ok := driver.(storageframework.SnapshottableTestDriver)
-		if !ok {
-			framework.Failf("Driver %q has CapSnapshotDataSource but does not implement SnapshottableTestDriver", dInfo.Name)
-		}
-
-		init(ctx)
-
-		dc := l.config.Framework.DynamicClient
-		testConfig := storageframework.ConvertTestConfig(l.config)
-		expectedContent := fmt.Sprintf("Hello from namespace %s", f.Namespace.Name)
-		dataSourceRef := prepareSnapshotDataSourceForProvisioning(ctx, f, testConfig, l.config, pattern, l.cs, dc, l.pvc, l.sc, sDriver, pattern.VolMode, expectedContent)
-
-		l.pvc.Spec.DataSourceRef = dataSourceRef
-		l.pvc.Spec.AccessModes = []v1.PersistentVolumeAccessMode{
-			v1.PersistentVolumeAccessMode(v1.ReadOnlyMany),
-		}
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
-			ginkgo.By("checking whether the created volume has the pre-populated data")
-			tests := []e2evolume.Test{
-				{
-					Volume:          *storageutils.CreateVolumeSource(claim.Name, false /* readOnly */),
-					Mode:            pattern.VolMode,
-					File:            "index.html",
-					ExpectedContent: expectedContent,
-				},
-			}
-			e2evolume.TestVolumeClientSlow(ctx, f, testConfig, nil, "", tests)
-		}
-		l.testCase.TestDynamicProvisioning(ctx)
-	})
-
-	f.It("should provision storage with any volume data source", f.WithSerial(), func(ctx context.Context) {
+	ginkgo.It("should provision storage with any volume data source [Serial]", func(ctx context.Context) {
 		if len(dInfo.InTreePluginName) != 0 {
 			e2eskipper.Skipf("AnyVolumeDataSource feature only works with CSI drivers - skipping")
 		}
@@ -290,64 +239,49 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			e2eskipper.Skipf("Test for Block volumes is not implemented - skipping")
 		}
 
-		init(ctx)
+		init()
 
 		ginkgo.By("Creating validator namespace")
-		valNamespace, err := f.CreateNamespace(ctx, fmt.Sprintf("%s-val", f.Namespace.Name), map[string]string{
+		valNamespace, err := f.CreateNamespace(fmt.Sprintf("%s-val", f.Namespace.Name), map[string]string{
 			"e2e-framework":      f.BaseName,
 			"e2e-test-namespace": f.Namespace.Name,
 		})
 		framework.ExpectNoError(err)
-		ginkgo.DeferCleanup(f.DeleteNamespace, valNamespace.Name)
 
+		defer func() {
+			f.DeleteNamespace(valNamespace.Name)
+		}()
+
+		ginkgo.By("Deploying validator")
 		valManifests := []string{
+			"test/e2e/testing-manifests/storage-csi/any-volume-datasource/crd/populator.storage.k8s.io_volumepopulators.yaml",
 			"test/e2e/testing-manifests/storage-csi/any-volume-datasource/volume-data-source-validator/rbac-data-source-validator.yaml",
 			"test/e2e/testing-manifests/storage-csi/any-volume-datasource/volume-data-source-validator/setup-data-source-validator.yaml",
 		}
-
-		crdManifestPath := "test/e2e/testing-manifests/storage-csi/any-volume-datasource/crd/populator.storage.k8s.io_volumepopulators.yaml"
-		crdItems, err := storageutils.LoadFromManifests(crdManifestPath)
-		framework.ExpectNoError(err, "Failed to load VolumePopulator CRD manifest")
-		gomega.Expect(crdItems).To(gomega.HaveLen(1), "Expected exactly one CRD in manifest")
-
-		crd, ok := crdItems[0].(*apiextensionsv1.CustomResourceDefinition)
-		gomega.Expect(ok).To(gomega.BeTrueBecause("Resource in loaded manifest file is not a CustomResourceDefinition: %s", crdManifestPath))
-
-		config, err := framework.LoadConfig()
-		framework.ExpectNoError(err)
-		apiExtensionClient, err := crdclientset.NewForConfig(config)
-		framework.ExpectNoError(err)
-
-		ginkgo.By(fmt.Sprintf("Checking if %s CRD exists", crd.Name))
-		_, err = apiExtensionClient.ApiextensionsV1().CustomResourceDefinitions().Get(ctx, crd.Name, metav1.GetOptions{})
-		if err != nil && apierrors.IsNotFound(err) {
-			ginkgo.By("VolumePopulator CRD not found, test will create it and remove when done")
-			valManifests = append(valManifests, crdManifestPath)
-		} else if err != nil {
-			framework.ExpectNoError(err, "Error checking for VolumePopulator CRD existence")
-		}
-
-		ginkgo.By("Deploying validator")
-		err = storageutils.CreateFromManifests(ctx, f, valNamespace,
+		valCleanup, err := storageutils.CreateFromManifests(f, valNamespace,
 			func(item interface{}) error { return nil },
 			valManifests...)
 
 		framework.ExpectNoError(err)
+		defer valCleanup()
 
 		ginkgo.By("Creating populator namespace")
-		popNamespace, err := f.CreateNamespace(ctx, fmt.Sprintf("%s-pop", f.Namespace.Name), map[string]string{
+		popNamespace, err := f.CreateNamespace(fmt.Sprintf("%s-pop", f.Namespace.Name), map[string]string{
 			"e2e-framework":      f.BaseName,
 			"e2e-test-namespace": f.Namespace.Name,
 		})
 		framework.ExpectNoError(err)
-		ginkgo.DeferCleanup(f.DeleteNamespace, popNamespace.Name)
+
+		defer func() {
+			f.DeleteNamespace(popNamespace.Name)
+		}()
 
 		ginkgo.By("Deploying hello-populator")
 		popManifests := []string{
 			"test/e2e/testing-manifests/storage-csi/any-volume-datasource/crd/hello-populator-crd.yaml",
 			"test/e2e/testing-manifests/storage-csi/any-volume-datasource/hello-populator-deploy.yaml",
 		}
-		err = storageutils.CreateFromManifests(ctx, f, popNamespace,
+		popCleanup, err := storageutils.CreateFromManifests(f, popNamespace,
 			func(item interface{}) error {
 				switch item := item.(type) {
 				case *appsv1.Deployment:
@@ -386,6 +320,7 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			popManifests...)
 
 		framework.ExpectNoError(err)
+		defer popCleanup()
 
 		dc := l.config.Framework.DynamicClient
 
@@ -406,12 +341,12 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			},
 		}
 
-		_, err = dc.Resource(volumePopulatorGVR).Create(ctx, helloPopulatorCR, metav1.CreateOptions{})
+		_, err = dc.Resource(volumePopulatorGVR).Create(context.TODO(), helloPopulatorCR, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 
 		defer func() {
 			framework.Logf("deleting VolumePopulator CR datasource %q/%q", helloPopulatorCR.GetNamespace(), helloPopulatorCR.GetName())
-			err = dc.Resource(volumePopulatorGVR).Delete(ctx, helloPopulatorCR.GetName(), metav1.DeleteOptions{})
+			err = dc.Resource(volumePopulatorGVR).Delete(context.TODO(), helloPopulatorCR.GetName(), metav1.DeleteOptions{})
 			if err != nil && !apierrors.IsNotFound(err) {
 				framework.Failf("Error deleting VolumePopulator CR datasource %q. Error: %v", helloPopulatorCR.GetName(), err)
 			}
@@ -438,19 +373,19 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			},
 		}
 
-		_, err = dc.Resource(helloGVR).Namespace(f.Namespace.Name).Create(ctx, helloCR, metav1.CreateOptions{})
+		_, err = dc.Resource(helloGVR).Namespace(f.Namespace.Name).Create(context.TODO(), helloCR, metav1.CreateOptions{})
 		framework.ExpectNoError(err)
 
 		defer func() {
 			framework.Logf("deleting Hello CR datasource %q/%q", helloCR.GetNamespace(), helloCR.GetName())
-			err = dc.Resource(helloGVR).Namespace(helloCR.GetNamespace()).Delete(ctx, helloCR.GetName(), metav1.DeleteOptions{})
+			err = dc.Resource(helloGVR).Namespace(helloCR.GetNamespace()).Delete(context.TODO(), helloCR.GetName(), metav1.DeleteOptions{})
 			if err != nil && !apierrors.IsNotFound(err) {
 				framework.Failf("Error deleting Hello CR datasource %q. Error: %v", helloCR.GetName(), err)
 			}
 		}()
 
 		apiGroup := "hello.example.com"
-		l.pvc.Spec.DataSourceRef = &v1.TypedObjectReference{
+		l.pvc.Spec.DataSourceRef = &v1.TypedLocalObjectReference{
 			APIGroup: &apiGroup,
 			Kind:     "Hello",
 			Name:     helloCRName,
@@ -458,7 +393,7 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 
 		testConfig := storageframework.ConvertTestConfig(l.config)
 		l.testCase.NodeSelection = testConfig.ClientNodeSelection
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
+		l.testCase.PvCheck = func(claim *v1.PersistentVolumeClaim) {
 			ginkgo.By("checking whether the created volume has the pre-populated data")
 			tests := []e2evolume.Test{
 				{
@@ -468,7 +403,7 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 					ExpectedContent: expectedContent,
 				},
 			}
-			e2evolume.TestVolumeClientSlow(ctx, f, testConfig, nil, "", tests)
+			e2evolume.TestVolumeClientSlow(f, testConfig, nil, "", tests)
 		}
 
 		SetupStorageClass(ctx, l.testCase.Client, l.testCase.Class)
@@ -476,106 +411,25 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 		l.testCase.TestDynamicProvisioning(ctx)
 	})
 
-	f.It("should provision correct filesystem size when restoring snapshot to larger size pvc", feature.VolumeSnapshotDataSource, func(ctx context.Context) {
-
-		if pattern.VolMode == "Block" {
-			e2eskipper.Skipf("Test is not valid for Block volume mode - skipping")
-		}
-
-		if dInfo.Capabilities[storageframework.CapFSResizeFromSourceNotSupported] {
-			e2eskipper.Skipf("Driver %q does not support filesystem resizing - skipping", dInfo.Name)
-		}
-
-		if !dInfo.Capabilities[storageframework.CapSnapshotDataSource] {
-			e2eskipper.Skipf("Driver %q does not support populating data from snapshot - skipping", dInfo.Name)
-		}
-
-		if !dInfo.SupportedFsType.Has(pattern.FsType) {
-			e2eskipper.Skipf("Driver %q does not support %q fs type - skipping", dInfo.Name, pattern.FsType)
-		}
-
-		sDriver, ok := driver.(storageframework.SnapshottableTestDriver)
-		if !ok {
-			framework.Failf("Driver %q has CapSnapshotDataSource but does not implement SnapshottableTestDriver", dInfo.Name)
-		}
-
-		init(ctx)
-		pvc2 := l.pvc.DeepCopy()
-		l.pvc.Name = "pvc-origin"
-		dc := l.config.Framework.DynamicClient
-		testConfig := storageframework.ConvertTestConfig(l.config)
-		dataSourceRef := prepareSnapshotDataSourceForProvisioning(ctx, f, testConfig, l.config, pattern, l.cs, dc, l.pvc, l.sc, sDriver, pattern.VolMode, "")
-
-		// Get the created PVC and record the actual size of the pv (from pvc status).
-		c, err := l.testCase.Client.CoreV1().PersistentVolumeClaims(l.pvc.Namespace).Get(ctx, l.pvc.Name, metav1.GetOptions{})
-		framework.ExpectNoError(err, "Failed to get pvc: %v", err)
-		actualPVSize := c.Status.Capacity.Storage().Value()
-
-		createdClaims := []*v1.PersistentVolumeClaim{c}
-		pod, err := e2epod.CreatePod(ctx, l.testCase.Client, f.Namespace.Name, nil, createdClaims, f.NamespacePodSecurityLevel, "")
-		framework.ExpectNoError(err, "Failed to create pod: %v", err)
-
-		// Mount path should not be empty.
-		mountpath := findVolumeMountPath(pod, c)
-		gomega.Expect(mountpath).ShouldNot(gomega.BeEmpty())
-
-		// Save filesystem size of the origin volume.
-		originFSSize, err := getFilesystemSizeBytes(pod, mountpath)
-		framework.ExpectNoError(err, "Failed to obtain filesystem size of a volume mount: %v", err)
-
-		// For the new PVC, request a size that is larger than the origin PVC actually provisioned.
-		storageRequest := resource.NewQuantity(actualPVSize, resource.BinarySI)
-		storageRequest.Add(resource.MustParse("1Gi"))
-		pvc2.Spec.Resources.Requests = v1.ResourceList{
-			v1.ResourceStorage: *storageRequest,
-		}
-
-		// Set PVC snapshot data source.
-		pvc2.Spec.DataSourceRef = dataSourceRef
-
-		// Create a new claim and a pod that will use the new PVC.
-		c2, err := l.testCase.Client.CoreV1().PersistentVolumeClaims(pvc2.Namespace).Create(ctx, pvc2, metav1.CreateOptions{})
-		framework.ExpectNoError(err, "Failed to create pvc: %v", err)
-		createdClaims2 := []*v1.PersistentVolumeClaim{c2}
-		pod2, err := e2epod.CreatePod(ctx, l.testCase.Client, f.Namespace.Name, nil, createdClaims2, f.NamespacePodSecurityLevel, "")
-		framework.ExpectNoError(err, "Failed to create pod: %v", err)
-
-		// Mount path should not be empty.
-		mountpath2 := findVolumeMountPath(pod2, c2)
-		gomega.Expect(mountpath2).ShouldNot(gomega.BeEmpty())
-
-		// Get actual size of the restored filesystem.
-		restoredFSSize, err := getFilesystemSizeBytes(pod2, mountpath2)
-		framework.ExpectNoError(err, "Failed to obtain filesystem size of a volume mount: %v", err)
-
-		// Filesystem of a restored volume should be larger than the origin.
-		msg := fmt.Sprintf("Filesystem resize failed when restoring from snapshot to PVC with larger size. "+
-			"Restored fs size: %v bytes is not larger than origin fs size: %v bytes.\n"+
-			"HINT: Your driver needs to check the volume in NodeStageVolume and resize fs if needed.\n"+
-			"HINT: For an example patch see: https://github.com/kubernetes/cloud-provider-openstack/pull/1563/files",
-			restoredFSSize, originFSSize)
-		gomega.Expect(restoredFSSize).Should(gomega.BeNumerically(">", originFSSize), msg)
-	})
-
 	ginkgo.It("should provision storage with pvc data source", func(ctx context.Context) {
 		if !dInfo.Capabilities[storageframework.CapPVCDataSource] {
 			e2eskipper.Skipf("Driver %q does not support cloning - skipping", dInfo.Name)
 		}
-		init(ctx)
+		init()
 
 		if l.config.ClientNodeSelection.Name == "" {
 			// Schedule all pods to the same topology segment (e.g. a cloud availability zone), some
 			// drivers don't support cloning across them.
-			if err := ensureTopologyRequirements(ctx, &l.config.ClientNodeSelection, l.cs, dInfo, 1); err != nil {
+			if err := ensureTopologyRequirements(&l.config.ClientNodeSelection, l.cs, dInfo, 1); err != nil {
 				framework.Failf("Error setting topology requirements: %v", err)
 			}
 		}
 		testConfig := storageframework.ConvertTestConfig(l.config)
 		expectedContent := fmt.Sprintf("Hello from namespace %s", f.Namespace.Name)
-		dataSourceRef := preparePVCDataSourceForProvisioning(ctx, f, testConfig, l.cs, l.sourcePVC, l.sc, pattern.VolMode, expectedContent)
-		l.pvc.Spec.DataSourceRef = dataSourceRef
+		dataSource := preparePVCDataSourceForProvisioning(ctx, f, testConfig, l.cs, l.sourcePVC, l.sc, pattern.VolMode, expectedContent)
+		l.pvc.Spec.DataSource = dataSource
 		l.testCase.NodeSelection = testConfig.ClientNodeSelection
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
+		l.testCase.PvCheck = func(claim *v1.PersistentVolumeClaim) {
 			ginkgo.By("checking whether the created volume has the pre-populated data")
 			tests := []e2evolume.Test{
 				{
@@ -585,57 +439,15 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 					ExpectedContent: expectedContent,
 				},
 			}
-			e2evolume.TestVolumeClientSlow(ctx, f, testConfig, nil, "", tests)
+			e2evolume.TestVolumeClientSlow(f, testConfig, nil, "", tests)
 		}
 		// Cloning fails if the source disk is still in the process of detaching, so we wait for the VolumeAttachment to be removed before cloning.
-		volumeAttachment := e2evolume.GetVolumeAttachmentName(ctx, f.ClientSet, testConfig, l.testCase.Provisioner, dataSourceRef.Name, l.sourcePVC.Namespace)
-		framework.ExpectNoError(e2evolume.WaitForVolumeAttachmentTerminated(ctx, volumeAttachment, f.ClientSet, f.Timeouts.DataSourceProvision))
+		volumeAttachment := e2evolume.GetVolumeAttachmentName(f.ClientSet, testConfig, l.testCase.Provisioner, dataSource.Name, l.sourcePVC.Namespace)
+		e2evolume.WaitForVolumeAttachmentTerminated(volumeAttachment, f.ClientSet, f.Timeouts.DataSourceProvision)
 		l.testCase.TestDynamicProvisioning(ctx)
 	})
 
-	ginkgo.It("should provision storage with pvc data source (ROX mode)", func(ctx context.Context) {
-		if !dInfo.Capabilities[storageframework.CapPVCDataSource] {
-			e2eskipper.Skipf("Driver %q does not support cloning - skipping", dInfo.Name)
-		}
-		if !dInfo.Capabilities[storageframework.CapReadOnlyMany] {
-			e2eskipper.Skipf("Driver %q does not support ROX access mode - skipping", dInfo.Name)
-		}
-		init(ctx)
-
-		if l.config.ClientNodeSelection.Name == "" {
-			// Schedule all pods to the same topology segment (e.g. a cloud availability zone), some
-			// drivers don't support cloning across them.
-			if err := ensureTopologyRequirements(ctx, &l.config.ClientNodeSelection, l.cs, dInfo, 1); err != nil {
-				framework.Failf("Error setting topology requirements: %v", err)
-			}
-		}
-		testConfig := storageframework.ConvertTestConfig(l.config)
-		expectedContent := fmt.Sprintf("Hello from namespace %s", f.Namespace.Name)
-		dataSourceRef := preparePVCDataSourceForProvisioning(ctx, f, testConfig, l.cs, l.sourcePVC, l.sc, pattern.VolMode, expectedContent)
-		l.pvc.Spec.DataSourceRef = dataSourceRef
-		l.pvc.Spec.AccessModes = []v1.PersistentVolumeAccessMode{
-			v1.PersistentVolumeAccessMode(v1.ReadOnlyMany),
-		}
-		l.testCase.NodeSelection = testConfig.ClientNodeSelection
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
-			ginkgo.By("checking whether the created volume has the pre-populated data")
-			tests := []e2evolume.Test{
-				{
-					Volume:          *storageutils.CreateVolumeSource(claim.Name, false /* readOnly */),
-					Mode:            pattern.VolMode,
-					File:            "index.html",
-					ExpectedContent: expectedContent,
-				},
-			}
-			e2evolume.TestVolumeClientSlow(ctx, f, testConfig, nil, "", tests)
-		}
-		// Cloning fails if the source disk is still in the process of detaching, so we wait for the VolumeAttachment to be removed before cloning.
-		volumeAttachment := e2evolume.GetVolumeAttachmentName(ctx, f.ClientSet, testConfig, l.testCase.Provisioner, dataSourceRef.Name, l.sourcePVC.Namespace)
-		framework.ExpectNoError(e2evolume.WaitForVolumeAttachmentTerminated(ctx, volumeAttachment, f.ClientSet, f.Timeouts.DataSourceProvision))
-		l.testCase.TestDynamicProvisioning(ctx)
-	})
-
-	f.It("should provision storage with pvc data source in parallel", f.WithSlow(), func(ctx context.Context) {
+	ginkgo.It("should provision storage with pvc data source in parallel [Slow]", func(ctx context.Context) {
 		// Test cloning a single volume multiple times.
 		if !dInfo.Capabilities[storageframework.CapPVCDataSource] {
 			e2eskipper.Skipf("Driver %q does not support cloning - skipping", dInfo.Name)
@@ -644,22 +456,22 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			e2eskipper.Skipf("Driver %q does not support block volumes - skipping", dInfo.Name)
 		}
 
-		init(ctx)
+		init()
 
 		if l.config.ClientNodeSelection.Name == "" {
 			// Schedule all pods to the same topology segment (e.g. a cloud availability zone), some
 			// drivers don't support cloning across them.
-			if err := ensureTopologyRequirements(ctx, &l.config.ClientNodeSelection, l.cs, dInfo, 1); err != nil {
+			if err := ensureTopologyRequirements(&l.config.ClientNodeSelection, l.cs, dInfo, 1); err != nil {
 				framework.Failf("Error setting topology requirements: %v", err)
 			}
 		}
 		testConfig := storageframework.ConvertTestConfig(l.config)
 		expectedContent := fmt.Sprintf("Hello from namespace %s", f.Namespace.Name)
-		dataSourceRef := preparePVCDataSourceForProvisioning(ctx, f, testConfig, l.cs, l.sourcePVC, l.sc, pattern.VolMode, expectedContent)
-		l.pvc.Spec.DataSourceRef = dataSourceRef
+		dataSource := preparePVCDataSourceForProvisioning(ctx, f, testConfig, l.cs, l.sourcePVC, l.sc, pattern.VolMode, expectedContent)
+		l.pvc.Spec.DataSource = dataSource
 
 		var wg sync.WaitGroup
-		for i := range 5 {
+		for i := 0; i < 5; i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer ginkgo.GinkgoRecover()
@@ -671,7 +483,7 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 
 				t := *l.testCase
 				t.NodeSelection = testConfig.ClientNodeSelection
-				t.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
+				t.PvCheck = func(claim *v1.PersistentVolumeClaim) {
 					ginkgo.By(fmt.Sprintf("checking whether the created volume %d has the pre-populated data", i))
 					tests := []e2evolume.Test{
 						{
@@ -681,11 +493,11 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 							ExpectedContent: expectedContent,
 						},
 					}
-					e2evolume.TestVolumeClientSlow(ctx, f, myTestConfig, nil, "", tests)
+					e2evolume.TestVolumeClientSlow(f, myTestConfig, nil, "", tests)
 				}
 				// Cloning fails if the source disk is still in the process of detaching, so we wait for the VolumeAttachment to be removed before cloning.
-				volumeAttachment := e2evolume.GetVolumeAttachmentName(ctx, f.ClientSet, testConfig, l.testCase.Provisioner, dataSourceRef.Name, l.sourcePVC.Namespace)
-				framework.ExpectNoError(e2evolume.WaitForVolumeAttachmentTerminated(ctx, volumeAttachment, f.ClientSet, f.Timeouts.DataSourceProvision))
+				volumeAttachment := e2evolume.GetVolumeAttachmentName(f.ClientSet, testConfig, l.testCase.Provisioner, dataSource.Name, l.sourcePVC.Namespace)
+				e2evolume.WaitForVolumeAttachmentTerminated(volumeAttachment, f.ClientSet, f.Timeouts.DataSourceProvision)
 				t.TestDynamicProvisioning(ctx)
 			}(i)
 		}
@@ -704,9 +516,9 @@ func (p *provisioningTestSuite) DefineTests(driver storageframework.TestDriver, 
 			e2eskipper.Skipf("this driver does not support multiple PVs with the same volumeHandle")
 		}
 
-		init(ctx)
+		init()
 
-		l.testCase.PvCheck = func(ctx context.Context, claim *v1.PersistentVolumeClaim) {
+		l.testCase.PvCheck = func(claim *v1.PersistentVolumeClaim) {
 			MultiplePVMountSingleNodeCheck(ctx, l.cs, f.Timeouts, claim, l.config.ClientNodeSelection)
 		}
 		SetupStorageClass(ctx, l.testCase.Client, l.testCase.Class)
@@ -749,7 +561,7 @@ func SetupStorageClass(
 		}
 	} else {
 		// StorageClass is nil, so the default one will be used
-		scName, err := e2epv.GetDefaultStorageClassName(ctx, client)
+		scName, err := e2epv.GetDefaultStorageClassName(client)
 		framework.ExpectNoError(err)
 		ginkgo.By("Wanted storage class is nil, fetching default StorageClass=" + scName)
 		computedStorageClass, err = client.StorageV1().StorageClasses().Get(ctx, scName, metav1.GetOptions{})
@@ -787,7 +599,7 @@ func (t StorageClassTest) TestDynamicProvisioning(ctx context.Context) *v1.Persi
 	}()
 
 	// ensure that the claim refers to the provisioned StorageClass
-	gomega.Expect(*claim.Spec.StorageClassName).To(gomega.Equal(class.Name))
+	framework.ExpectEqual(*claim.Spec.StorageClassName, class.Name)
 
 	// if late binding is configured, create and delete a pod to provision the volume
 	if *class.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
@@ -799,15 +611,15 @@ func (t StorageClassTest) TestDynamicProvisioning(ctx context.Context) *v1.Persi
 		}
 
 		var pod *v1.Pod
-		pod, err := e2epod.CreateSecPod(ctx, client, podConfig, t.Timeouts.DataSourceProvision)
+		pod, err := e2epod.CreateSecPod(client, podConfig, t.Timeouts.DataSourceProvision)
 		// Delete pod now, otherwise PV can't be deleted below
 		framework.ExpectNoError(err)
-		e2epod.DeletePodOrFail(ctx, client, pod.Namespace, pod.Name)
+		e2epod.DeletePodOrFail(client, pod.Namespace, pod.Name)
 	}
 
 	// Run the checker
 	if t.PvCheck != nil {
-		t.PvCheck(ctx, claim)
+		t.PvCheck(claim)
 	}
 
 	pv := t.checkProvisioning(ctx, client, claim, class)
@@ -824,7 +636,7 @@ func (t StorageClassTest) TestDynamicProvisioning(ctx context.Context) *v1.Persi
 	// t.Timeouts.PVDeleteSlow) to recover from random cloud hiccups.
 	if pv != nil && pv.Spec.PersistentVolumeReclaimPolicy == v1.PersistentVolumeReclaimDelete {
 		ginkgo.By(fmt.Sprintf("deleting the claim's PV %q", pv.Name))
-		framework.ExpectNoError(e2epv.WaitForPersistentVolumeDeleted(ctx, client, pv.Name, 5*time.Second, t.Timeouts.PVDeleteSlow))
+		framework.ExpectNoError(e2epv.WaitForPersistentVolumeDeleted(client, pv.Name, 5*time.Second, t.Timeouts.PVDeleteSlow))
 	}
 
 	return pv
@@ -845,7 +657,7 @@ func getBoundPV(ctx context.Context, client clientset.Interface, pvc *v1.Persist
 
 // checkProvisioning verifies that the claim is bound and has the correct properties
 func (t StorageClassTest) checkProvisioning(ctx context.Context, client clientset.Interface, claim *v1.PersistentVolumeClaim, class *storagev1.StorageClass) *v1.PersistentVolume {
-	err := e2epv.WaitForPersistentVolumeClaimPhase(ctx, v1.ClaimBound, client, claim.Namespace, claim.Name, framework.Poll, t.Timeouts.ClaimProvision)
+	err := e2epv.WaitForPersistentVolumeClaimPhase(v1.ClaimBound, client, claim.Namespace, claim.Name, framework.Poll, t.Timeouts.ClaimProvision)
 	framework.ExpectNoError(err)
 
 	ginkgo.By("checking the claim")
@@ -879,17 +691,17 @@ func (t StorageClassTest) checkProvisioning(ctx context.Context, client clientse
 		}
 	}
 
-	gomega.Expect(pv.Spec.ClaimRef.Name).To(gomega.Equal(claim.ObjectMeta.Name))
-	gomega.Expect(pv.Spec.ClaimRef.Namespace).To(gomega.Equal(claim.ObjectMeta.Namespace))
+	framework.ExpectEqual(pv.Spec.ClaimRef.Name, claim.ObjectMeta.Name)
+	framework.ExpectEqual(pv.Spec.ClaimRef.Namespace, claim.ObjectMeta.Namespace)
 	if class == nil {
-		gomega.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(gomega.Equal(v1.PersistentVolumeReclaimDelete))
+		framework.ExpectEqual(pv.Spec.PersistentVolumeReclaimPolicy, v1.PersistentVolumeReclaimDelete)
 	} else {
-		gomega.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(gomega.Equal(*class.ReclaimPolicy))
-		gomega.Expect(pv.Spec.MountOptions).To(gomega.Equal(class.MountOptions))
+		framework.ExpectEqual(pv.Spec.PersistentVolumeReclaimPolicy, *class.ReclaimPolicy)
+		framework.ExpectEqual(pv.Spec.MountOptions, class.MountOptions)
 	}
 	if claim.Spec.VolumeMode != nil {
 		gomega.Expect(pv.Spec.VolumeMode).NotTo(gomega.BeNil())
-		gomega.Expect(*pv.Spec.VolumeMode).To(gomega.Equal(*claim.Spec.VolumeMode))
+		framework.ExpectEqual(*pv.Spec.VolumeMode, *claim.Spec.VolumeMode)
 	}
 	return pv
 }
@@ -912,11 +724,11 @@ func PVWriteReadSingleNodeCheck(ctx context.Context, client clientset.Interface,
 	ginkgo.By(fmt.Sprintf("checking the created volume is writable on node %+v", node))
 	command := "echo 'hello world' > /mnt/test/data"
 	pod := StartInPodWithVolume(ctx, client, claim.Namespace, claim.Name, "pvc-volume-tester-writer", command, node)
-	ginkgo.DeferCleanup(func(ctx context.Context) {
+	defer func() {
 		// pod might be nil now.
 		StopPod(ctx, client, pod)
-	})
-	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(ctx, client, pod.Name, pod.Namespace, timeouts.PodStartSlow))
+	}()
+	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(client, pod.Name, pod.Namespace, timeouts.PodStartSlow))
 	runningPod, err := client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err, "get pod")
 	actualNodeName := runningPod.Spec.NodeName
@@ -942,7 +754,8 @@ func PVWriteReadSingleNodeCheck(ctx context.Context, client clientset.Interface,
 		// agnhost doesn't support mount
 		command = "grep 'hello world' /mnt/test/data"
 	}
-	RunInPodWithVolume(ctx, client, timeouts, claim.Namespace, claim.Name, "pvc-volume-tester-reader", command, e2epod.NodeSelection{Name: actualNodeName, Selector: node.Selector})
+	RunInPodWithVolume(ctx, client, timeouts, claim.Namespace, claim.Name, "pvc-volume-tester-reader", command, e2epod.NodeSelection{Name: actualNodeName})
+
 	return e2evolume
 }
 
@@ -961,7 +774,7 @@ func PVWriteReadSingleNodeCheck(ctx context.Context, client clientset.Interface,
 //
 // This is a common test that can be called from a StorageClassTest.PvCheck.
 func PVMultiNodeCheck(ctx context.Context, client clientset.Interface, timeouts *framework.TimeoutContext, claim *v1.PersistentVolumeClaim, node e2epod.NodeSelection) {
-	gomega.Expect(node.Name).To(gomega.BeZero(), "this test only works when not locked onto a single node")
+	framework.ExpectEqual(node.Name, "", "this test only works when not locked onto a single node")
 
 	var pod *v1.Pod
 	defer func() {
@@ -972,7 +785,7 @@ func PVMultiNodeCheck(ctx context.Context, client clientset.Interface, timeouts 
 	ginkgo.By(fmt.Sprintf("checking the created volume is writable on node %+v", node))
 	command := "echo 'hello world' > /mnt/test/data"
 	pod = StartInPodWithVolume(ctx, client, claim.Namespace, claim.Name, "pvc-writer-node1", command, node)
-	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(ctx, client, pod.Name, pod.Namespace, timeouts.PodStartSlow))
+	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(client, pod.Name, pod.Namespace, timeouts.PodStartSlow))
 	runningPod, err := client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err, "get pod")
 	actualNodeName := runningPod.Spec.NodeName
@@ -985,10 +798,10 @@ func PVMultiNodeCheck(ctx context.Context, client clientset.Interface, timeouts 
 	ginkgo.By(fmt.Sprintf("checking the created volume is readable and retains data on another node %+v", secondNode))
 	command = "grep 'hello world' /mnt/test/data"
 	pod = StartInPodWithVolume(ctx, client, claim.Namespace, claim.Name, "pvc-reader-node2", command, secondNode)
-	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(ctx, client, pod.Name, pod.Namespace, timeouts.PodStartSlow))
+	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(client, pod.Name, pod.Namespace, timeouts.PodStartSlow))
 	runningPod, err = client.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err, "get pod")
-	gomega.Expect(runningPod.Spec.NodeName).ToNot(gomega.Equal(actualNodeName), "second pod should have run on a different node")
+	framework.ExpectNotEqual(runningPod.Spec.NodeName, actualNodeName, "second pod should have run on a different node")
 	StopPod(ctx, client, pod)
 	pod = nil
 }
@@ -996,7 +809,7 @@ func PVMultiNodeCheck(ctx context.Context, client clientset.Interface, timeouts 
 // TestBindingWaitForFirstConsumerMultiPVC tests the binding with WaitForFirstConsumer mode
 func (t StorageClassTest) TestBindingWaitForFirstConsumerMultiPVC(ctx context.Context, claims []*v1.PersistentVolumeClaim, nodeSelector map[string]string, expectUnschedulable bool) ([]*v1.PersistentVolume, *v1.Node) {
 	var err error
-	gomega.Expect(claims).ToNot(gomega.BeEmpty())
+	framework.ExpectNotEqual(len(claims), 0)
 	namespace := claims[0].Namespace
 
 	ginkgo.By("creating claims")
@@ -1011,7 +824,7 @@ func (t StorageClassTest) TestBindingWaitForFirstConsumerMultiPVC(ctx context.Co
 	defer func() {
 		errors := map[string]error{}
 		for _, claim := range createdClaims {
-			err := e2epv.DeletePersistentVolumeClaim(ctx, t.Client, claim.Name, claim.Namespace)
+			err := e2epv.DeletePersistentVolumeClaim(t.Client, claim.Name, claim.Namespace)
 			if err != nil {
 				errors[claim.Name] = err
 			}
@@ -1025,23 +838,23 @@ func (t StorageClassTest) TestBindingWaitForFirstConsumerMultiPVC(ctx context.Co
 
 	// Wait for ClaimProvisionTimeout (across all PVCs in parallel) and make sure the phase did not become Bound i.e. the Wait errors out
 	ginkgo.By("checking the claims are in pending state")
-	err = e2epv.WaitForPersistentVolumeClaimsPhase(ctx, v1.ClaimBound, t.Client, namespace, claimNames, 2*time.Second /* Poll */, t.Timeouts.ClaimProvisionShort, true)
-	gomega.Expect(err).To(gomega.MatchError(gomega.ContainSubstring("not all in phase Bound")))
+	err = e2epv.WaitForPersistentVolumeClaimsPhase(v1.ClaimBound, t.Client, namespace, claimNames, 2*time.Second /* Poll */, t.Timeouts.ClaimProvisionShort, true)
+	framework.ExpectError(err)
 	verifyPVCsPending(ctx, t.Client, createdClaims)
 
 	ginkgo.By("creating a pod referring to the claims")
 	// Create a pod referring to the claim and wait for it to get to running
 	var pod *v1.Pod
 	if expectUnschedulable {
-		pod, err = e2epod.CreateUnschedulablePod(ctx, t.Client, namespace, nodeSelector, createdClaims, admissionapi.LevelPrivileged, "" /* command */)
+		pod, err = e2epod.CreateUnschedulablePod(t.Client, namespace, nodeSelector, createdClaims, true /* isPrivileged */, "" /* command */)
 	} else {
-		pod, err = e2epod.CreatePod(ctx, t.Client, namespace, nil /* nodeSelector */, createdClaims, admissionapi.LevelPrivileged, "" /* command */)
+		pod, err = e2epod.CreatePod(t.Client, namespace, nil /* nodeSelector */, createdClaims, true /* isPrivileged */, "" /* command */)
 	}
 	framework.ExpectNoError(err)
-	ginkgo.DeferCleanup(func(ctx context.Context) error {
-		e2epod.DeletePodOrFail(ctx, t.Client, pod.Namespace, pod.Name)
-		return e2epod.WaitForPodNotFoundInNamespace(ctx, t.Client, pod.Name, pod.Namespace, t.Timeouts.PodDelete)
-	})
+	defer func() {
+		e2epod.DeletePodOrFail(t.Client, pod.Namespace, pod.Name)
+		e2epod.WaitForPodToDisappear(t.Client, pod.Namespace, pod.Name, labels.Everything(), framework.Poll, t.Timeouts.PodDelete)
+	}()
 	if expectUnschedulable {
 		// Verify that no claims are provisioned.
 		verifyPVCsPending(ctx, t.Client, createdClaims)
@@ -1059,14 +872,14 @@ func (t StorageClassTest) TestBindingWaitForFirstConsumerMultiPVC(ctx context.Co
 		claim, err = t.Client.CoreV1().PersistentVolumeClaims(claim.Namespace).Get(ctx, claim.Name, metav1.GetOptions{})
 		framework.ExpectNoError(err)
 		// make sure claim did bind
-		err = e2epv.WaitForPersistentVolumeClaimPhase(ctx, v1.ClaimBound, t.Client, claim.Namespace, claim.Name, framework.Poll, t.Timeouts.ClaimProvision)
+		err = e2epv.WaitForPersistentVolumeClaimPhase(v1.ClaimBound, t.Client, claim.Namespace, claim.Name, framework.Poll, t.Timeouts.ClaimProvision)
 		framework.ExpectNoError(err)
 
 		pv, err := t.Client.CoreV1().PersistentVolumes().Get(ctx, claim.Spec.VolumeName, metav1.GetOptions{})
 		framework.ExpectNoError(err)
 		pvs = append(pvs, pv)
 	}
-	gomega.Expect(pvs).To(gomega.HaveLen(len(createdClaims)))
+	framework.ExpectEqual(len(pvs), len(createdClaims))
 	return pvs, node
 }
 
@@ -1075,7 +888,7 @@ func (t StorageClassTest) TestBindingWaitForFirstConsumerMultiPVC(ctx context.Co
 func RunInPodWithVolume(ctx context.Context, c clientset.Interface, t *framework.TimeoutContext, ns, claimName, podName, command string, node e2epod.NodeSelection) *v1.Pod {
 	pod := StartInPodWithVolume(ctx, c, ns, claimName, podName, command, node)
 	defer StopPod(ctx, c, pod)
-	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(ctx, c, pod.Name, pod.Namespace, t.PodStartSlow))
+	framework.ExpectNoError(e2epod.WaitForPodSuccessInNamespaceTimeout(c, pod.Name, pod.Namespace, t.PodStartSlow))
 	// get the latest status of the pod
 	pod, err := c.CoreV1().Pods(pod.Namespace).Get(ctx, pod.Name, metav1.GetOptions{})
 	framework.ExpectNoError(err)
@@ -1148,7 +961,7 @@ func StopPod(ctx context.Context, c clientset.Interface, pod *v1.Pod) {
 	} else {
 		framework.Logf("Pod %s has the following logs: %s", pod.Name, body)
 	}
-	framework.ExpectNoError(e2epod.DeletePodWithWait(ctx, c, pod))
+	e2epod.DeletePodWithWait(c, pod)
 }
 
 // StopPodAndDependents first tries to log the output of the pod's container,
@@ -1202,13 +1015,13 @@ func StopPodAndDependents(ctx context.Context, c clientset.Interface, timeouts *
 		framework.Logf("pod Delete API error: %v", err)
 	}
 	framework.Logf("Wait up to %v for pod %q to be fully deleted", timeouts.PodDelete, pod.Name)
-	framework.ExpectNoError(e2epod.WaitForPodNotFoundInNamespace(ctx, c, pod.Name, pod.Namespace, timeouts.PodDelete))
+	e2epod.WaitForPodNotFoundInNamespace(c, pod.Name, pod.Namespace, timeouts.PodDelete)
 	if len(podPVs) > 0 {
 		for _, pv := range podPVs {
 			// As with CSI inline volumes, we use the pod delete timeout here because conceptually
 			// the volume deletion needs to be that fast (whatever "that" is).
 			framework.Logf("Wait up to %v for pod PV %s to be fully deleted", timeouts.PodDelete, pv.Name)
-			framework.ExpectNoError(e2epv.WaitForPersistentVolumeDeleted(ctx, c, pv.Name, 5*time.Second, timeouts.PVDeleteSlow))
+			e2epv.WaitForPersistentVolumeDeleted(c, pv.Name, 5*time.Second, timeouts.PodDelete)
 		}
 	}
 }
@@ -1218,7 +1031,7 @@ func verifyPVCsPending(ctx context.Context, client clientset.Interface, pvcs []*
 		// Get new copy of the claim
 		claim, err := client.CoreV1().PersistentVolumeClaims(claim.Namespace).Get(ctx, claim.Name, metav1.GetOptions{})
 		framework.ExpectNoError(err)
-		gomega.Expect(claim.Status.Phase).To(gomega.Equal(v1.ClaimPending))
+		framework.ExpectEqual(claim.Status.Phase, v1.ClaimPending)
 	}
 }
 
@@ -1235,7 +1048,7 @@ func prepareSnapshotDataSourceForProvisioning(
 	sDriver storageframework.SnapshottableTestDriver,
 	mode v1.PersistentVolumeMode,
 	injectContent string,
-) *v1.TypedObjectReference {
+) *v1.TypedLocalObjectReference {
 	SetupStorageClass(ctx, client, class)
 
 	if initClaim.ResourceVersion != "" {
@@ -1259,12 +1072,12 @@ func prepareSnapshotDataSourceForProvisioning(
 			ExpectedContent: injectContent,
 		},
 	}
-	e2evolume.InjectContent(ctx, f, config, nil, "", tests)
+	e2evolume.InjectContent(f, config, nil, "", tests)
 
 	parameters := map[string]string{}
-	snapshotResource := storageframework.CreateSnapshotResource(ctx, sDriver, perTestConfig, pattern, initClaim.GetName(), initClaim.GetNamespace(), f.Timeouts, parameters)
+	snapshotResource := storageframework.CreateSnapshotResource(sDriver, perTestConfig, pattern, initClaim.GetName(), initClaim.GetNamespace(), f.Timeouts, parameters)
 	group := "snapshot.storage.k8s.io"
-	dataSourceRef := &v1.TypedObjectReference{
+	dataSourceRef := &v1.TypedLocalObjectReference{
 		APIGroup: &group,
 		Kind:     "VolumeSnapshot",
 		Name:     snapshotResource.Vs.GetName(),
@@ -1277,7 +1090,7 @@ func prepareSnapshotDataSourceForProvisioning(
 			framework.Failf("Error deleting initClaim %q. Error: %v", initClaim.Name, err)
 		}
 
-		err = snapshotResource.CleanupResource(ctx, f.Timeouts)
+		err = snapshotResource.CleanupResource(f.Timeouts)
 		framework.ExpectNoError(err)
 	}
 	ginkgo.DeferCleanup(cleanupFunc)
@@ -1294,7 +1107,7 @@ func preparePVCDataSourceForProvisioning(
 	class *storagev1.StorageClass,
 	mode v1.PersistentVolumeMode,
 	injectContent string,
-) *v1.TypedObjectReference {
+) *v1.TypedLocalObjectReference {
 	SetupStorageClass(ctx, client, class)
 
 	if source.ResourceVersion != "" {
@@ -1314,9 +1127,9 @@ func preparePVCDataSourceForProvisioning(
 			ExpectedContent: injectContent,
 		},
 	}
-	e2evolume.InjectContent(ctx, f, config, nil, "", tests)
+	e2evolume.InjectContent(f, config, nil, "", tests)
 
-	dataSourceRef := &v1.TypedObjectReference{
+	dataSourceRef := &v1.TypedLocalObjectReference{
 		Kind: "PersistentVolumeClaim",
 		Name: source.GetName(),
 	}
@@ -1333,146 +1146,6 @@ func preparePVCDataSourceForProvisioning(
 	return dataSourceRef
 }
 
-// findVolumeMountPath looks for a claim name inside a pod and returns an absolute path of its volume mount point.
-func findVolumeMountPath(pod *v1.Pod, claim *v1.PersistentVolumeClaim) string {
-	// Find volume name that the pod2 assigned to pvc.
-	volumeName = ""
-	for _, volume := range pod.Spec.Volumes {
-		if volume.PersistentVolumeClaim.ClaimName == claim.Name {
-			volumeName = volume.Name
-			break
-		}
-	}
-
-	// Find where the pod mounted the volume inside a container.
-	containerMountPath := ""
-	for _, volumeMount := range pod.Spec.Containers[0].VolumeMounts {
-		if volumeMount.Name == volumeName {
-			containerMountPath = volumeMount.MountPath
-			break
-		}
-	}
-	return containerMountPath
-}
-
-// getFilesystemSizeBytes returns the total capacity of the filesystem mounted inside a pod
-// at the given mountPath. It selects the appropriate platform-specific logic (Windows/Linux).
-// This function relies on the `framework.NodeOSDistroIs` helper to determine the target OS.
-func getFilesystemSizeBytes(pod *v1.Pod, mountPath string) (int64, error) {
-	if framework.NodeOSDistroIs("windows") {
-		return getFilesystemSizeBytesWindows(pod, mountPath)
-	}
-	return getFilesystemSizeBytesLinux(pod, mountPath)
-}
-
-// getFilesystemSizeBytesLinux returns the total size of a filesystem using 'stat' (block size * block count).
-func getFilesystemSizeBytesLinux(pod *v1.Pod, mountPath string) (int64, error) {
-	// Get Block Size: Executes 'stat -f -c %s <mountPath>' inside the pod.
-	cmd := fmt.Sprintf("stat -f -c %%s %v", mountPath)
-	blockSize, err := e2ekubectl.RunKubectl(pod.Namespace, "exec", pod.Name, "--", "/bin/sh", "-c", cmd)
-	if err != nil {
-		return 0, err
-	}
-
-	cmd = fmt.Sprintf("stat -f -c %%b %v", mountPath)
-	blockCount, err := e2ekubectl.RunKubectl(pod.Namespace, "exec", pod.Name, "--", "/bin/sh", "-c", cmd)
-	if err != nil {
-		return 0, err
-	}
-
-	bs, err := strconv.Atoi(strings.TrimSuffix(blockSize, "\n"))
-	if err != nil {
-		return 0, err
-	}
-
-	bc, err := strconv.Atoi(strings.TrimSuffix(blockCount, "\n"))
-	if err != nil {
-		return 0, err
-	}
-
-	return int64(bs * bc), nil
-}
-
-// getFilesystemSizeBytesWindows returns the total size of the filesystem backing
-// the given mountPath inside a Windows pod.
-func getFilesystemSizeBytesWindows(pod *v1.Pod, mountPath string) (int64, error) {
-	// Resolve the underlying volume by executing: (Get-Item -Path "<mountPath>").Target
-	resolveVolumeIDCmd := fmt.Sprintf(`(Get-Item -Path "%s").Target`, mountPath)
-	out, err := e2ekubectl.RunKubectl(
-		pod.Namespace,
-		"exec", pod.Name, "--",
-		"powershell.exe",
-		"-NoProfile",
-		"-NonInteractive",
-		"-Command", fmt.Sprintf("& { %s }", resolveVolumeIDCmd),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("failed resolving underlying volume for mountPath %q: %w", mountPath, err)
-	}
-
-	volumeID := strings.Trim(out, "\x00 \r\n\t")
-
-	if volumeID == "" {
-		return 0, fmt.Errorf("resolved empty volumeID for mountPath %q", mountPath)
-	}
-	// If this is a normal drive letter volume (like "C:" or "D:"),
-	// then Get-Volume -DriveLetter works fine.
-	if len(volumeID) == 2 && volumeID[1] == ':' {
-		driveLetter := volumeID[:1] // "C"
-		psCmd := fmt.Sprintf(`(Get-Volume -DriveLetter %s).Size`, driveLetter)
-
-		return runGetVolumeSize(pod, psCmd, fmt.Sprintf("drive %s", driveLetter))
-	}
-	// Otherwise, this is a real volume GUID:
-	// This path usually requires resolving to the Disk Number first, following CSI Proxy logic.
-	// We simplify the final step by executing a sequence of commands to resolve the Disk Number and get the Size.
-	psDiskNumCmd := fmt.Sprintf(`(Get-Volume -UniqueId "%s" | Get-Partition).DiskNumber`, volumeID)
-
-	diskOut, err := e2ekubectl.RunKubectl(
-		pod.Namespace,
-		"exec", pod.Name, "--",
-		"powershell.exe",
-		"-NoProfile",
-		"-NonInteractive",
-		"-Command", fmt.Sprintf("& { %s }", psDiskNumCmd),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("failed to get DiskNumber for volumeID %q: %w", volumeID, err)
-	}
-
-	diskNumStr := strings.Trim(diskOut, "\x00 \r\n\t")
-	if diskNumStr == "" {
-		return 0, fmt.Errorf("DiskNumber is empty for volume %q", volumeID)
-	}
-
-	diskSizeCmd := fmt.Sprintf(`(Get-Disk -Number %s).Size`, diskNumStr)
-	return runGetVolumeSize(pod, diskSizeCmd, fmt.Sprintf("disk %s (volumeID=%s)", diskNumStr, volumeID))
-}
-
-// runGetVolumeSize is a shared helper function that executes a PowerShell command
-// expected to return a single integer (the size in bytes) and parses it.
-func runGetVolumeSize(pod *v1.Pod, psCmd, debugTag string) (int64, error) {
-	out, err := e2ekubectl.RunKubectl(
-		pod.Namespace,
-		"exec", pod.Name, "--",
-		"powershell.exe",
-		"-NoProfile",
-		"-NonInteractive",
-		"-Command", fmt.Sprintf("& { %s }", psCmd),
-	)
-	if err != nil {
-		return 0, fmt.Errorf("failed running PowerShell Get-Volume for %s: %w", debugTag, err)
-	}
-	// Clean output of null bytes, carriage returns, and whitespace for safe parsing.
-	cleaned := strings.Trim(out, "\x00 \r\n\t")
-	totalBytes, err := strconv.ParseInt(cleaned, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("failed parsing PowerShell output %q for %s: %w",
-			cleaned, debugTag, err)
-	}
-	return totalBytes, nil
-}
-
 // MultiplePVMountSingleNodeCheck checks that multiple PV pointing to the same underlying storage can be mounted simultaneously on a single node.
 //
 // Steps:
@@ -1485,11 +1158,11 @@ func MultiplePVMountSingleNodeCheck(ctx context.Context, client clientset.Interf
 		NodeSelection: node,
 		PVCs:          []*v1.PersistentVolumeClaim{claim},
 	}
-	pod1, err := e2epod.CreateSecPodWithNodeSelection(ctx, client, &pod1Config, timeouts.PodStart)
+	pod1, err := e2epod.CreateSecPodWithNodeSelection(client, &pod1Config, timeouts.PodStart)
 	framework.ExpectNoError(err)
 	defer func() {
 		ginkgo.By(fmt.Sprintf("Deleting Pod %s/%s", pod1.Namespace, pod1.Name))
-		framework.ExpectNoError(e2epod.DeletePodWithWait(ctx, client, pod1))
+		framework.ExpectNoError(e2epod.DeletePodWithWait(client, pod1))
 	}()
 	ginkgo.By(fmt.Sprintf("Created Pod %s/%s on node %s", pod1.Namespace, pod1.Name, pod1.Spec.NodeName))
 
@@ -1512,25 +1185,25 @@ func MultiplePVMountSingleNodeCheck(ctx context.Context, client clientset.Interf
 		VolumeMode:       e2evolume.Spec.VolumeMode,
 	}
 
-	pv2, pvc2, err := e2epv.CreatePVCPV(ctx, client, timeouts, pv2Config, pvc2Config, claim.Namespace, true)
+	pv2, pvc2, err := e2epv.CreatePVCPV(client, timeouts, pv2Config, pvc2Config, claim.Namespace, true)
 	framework.ExpectNoError(err, "PVC, PV creation failed")
 	framework.Logf("Created PVC %s/%s and PV %s", pvc2.Namespace, pvc2.Name, pv2.Name)
 
 	pod2Config := e2epod.Config{
 		NS:            pvc2.Namespace,
-		NodeSelection: e2epod.NodeSelection{Name: pod1.Spec.NodeName, Selector: node.Selector},
+		NodeSelection: e2epod.NodeSelection{Name: pod1.Spec.NodeName},
 		PVCs:          []*v1.PersistentVolumeClaim{pvc2},
 	}
-	pod2, err := e2epod.CreateSecPodWithNodeSelection(ctx, client, &pod2Config, timeouts.PodStart)
+	pod2, err := e2epod.CreateSecPodWithNodeSelection(client, &pod2Config, timeouts.PodStart)
 	framework.ExpectNoError(err)
 	ginkgo.By(fmt.Sprintf("Created Pod %s/%s on node %s", pod2.Namespace, pod2.Name, pod2.Spec.NodeName))
 
 	ginkgo.By(fmt.Sprintf("Deleting Pod %s/%s", pod2.Namespace, pod2.Name))
-	framework.ExpectNoError(e2epod.DeletePodWithWait(ctx, client, pod2))
+	framework.ExpectNoError(e2epod.DeletePodWithWait(client, pod2))
 
-	err = e2epv.DeletePersistentVolumeClaim(ctx, client, pvc2.Name, pvc2.Namespace)
+	err = e2epv.DeletePersistentVolumeClaim(client, pvc2.Name, pvc2.Namespace)
 	framework.ExpectNoError(err, "Failed to delete PVC: %s/%s", pvc2.Namespace, pvc2.Name)
 
-	err = e2epv.DeletePersistentVolume(ctx, client, pv2.Name)
+	err = e2epv.DeletePersistentVolume(client, pv2.Name)
 	framework.ExpectNoError(err, "Failed to delete PV: %s", pv2.Name)
 }

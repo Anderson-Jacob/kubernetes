@@ -19,7 +19,7 @@ package testing
 import (
 	"fmt"
 
-	"sigs.k8s.io/randfill"
+	fuzz "github.com/google/gofuzz"
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
@@ -38,11 +38,9 @@ import (
 	corefuzzer "k8s.io/kubernetes/pkg/apis/core/fuzzer"
 	discoveryfuzzer "k8s.io/kubernetes/pkg/apis/discovery/fuzzer"
 	extensionsfuzzer "k8s.io/kubernetes/pkg/apis/extensions/fuzzer"
-	flowcontrolfuzzer "k8s.io/kubernetes/pkg/apis/flowcontrol/fuzzer"
 	networkingfuzzer "k8s.io/kubernetes/pkg/apis/networking/fuzzer"
 	policyfuzzer "k8s.io/kubernetes/pkg/apis/policy/fuzzer"
 	rbacfuzzer "k8s.io/kubernetes/pkg/apis/rbac/fuzzer"
-	resourcefuzzer "k8s.io/kubernetes/pkg/apis/resource/fuzzer"
 	schedulingfuzzer "k8s.io/kubernetes/pkg/apis/scheduling/fuzzer"
 	storagefuzzer "k8s.io/kubernetes/pkg/apis/storage/fuzzer"
 )
@@ -51,9 +49,9 @@ import (
 // values in a Kubernetes context.
 func overrideGenericFuncs(codecs runtimeserializer.CodecFactory) []interface{} {
 	return []interface{}{
-		func(j *runtime.Object, c randfill.Continue) {
+		func(j *runtime.Object, c fuzz.Continue) {
 			// TODO: uncomment when round trip starts from a versioned object
-			if true { // c.Bool() {
+			if true { //c.RandBool() {
 				*j = &runtime.Unknown{
 					// We do not set TypeMeta here because it is not carried through a round trip
 					Raw:         []byte(`{"apiVersion":"unknown.group/unknown","kind":"Something","someKey":"someValue"}`),
@@ -62,15 +60,15 @@ func overrideGenericFuncs(codecs runtimeserializer.CodecFactory) []interface{} {
 			} else {
 				types := []runtime.Object{&api.Pod{}, &api.ReplicationController{}}
 				t := types[c.Rand.Intn(len(types))]
-				c.Fill(t)
+				c.Fuzz(t)
 				*j = t
 			}
 		},
-		func(r *runtime.RawExtension, c randfill.Continue) {
+		func(r *runtime.RawExtension, c fuzz.Continue) {
 			// Pick an arbitrary type and fuzz it
 			types := []runtime.Object{&api.Pod{}, &apps.Deployment{}, &api.Service{}}
 			obj := types[c.Rand.Intn(len(types))]
-			c.Fill(obj)
+			c.Fuzz(obj)
 
 			var codec runtime.Codec
 			switch obj.(type) {
@@ -102,7 +100,6 @@ var FuzzerFuncs = fuzzer.MergeFuzzerFuncs(
 	autoscalingfuzzer.Funcs,
 	rbacfuzzer.Funcs,
 	policyfuzzer.Funcs,
-	resourcefuzzer.Funcs,
 	certificatesfuzzer.Funcs,
 	admissionregistrationfuzzer.Funcs,
 	storagefuzzer.Funcs,
@@ -110,5 +107,4 @@ var FuzzerFuncs = fuzzer.MergeFuzzerFuncs(
 	metafuzzer.Funcs,
 	schedulingfuzzer.Funcs,
 	discoveryfuzzer.Funcs,
-	flowcontrolfuzzer.Funcs,
 )

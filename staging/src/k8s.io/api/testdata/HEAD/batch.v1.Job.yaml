@@ -35,12 +35,9 @@ metadata:
 spec:
   activeDeadlineSeconds: 3
   backoffLimit: 7
-  backoffLimitPerIndex: 12
   completionMode: completionModeValue
   completions: 2
-  managedBy: managedByValue
   manualSelector: true
-  maxFailedIndexes: 13
   parallelism: 1
   podFailurePolicy:
     rules:
@@ -53,7 +50,6 @@ spec:
       onPodConditions:
       - status: statusValue
         type: typeValue
-  podReplacementPolicy: podReplacementPolicyValue
   selector:
     matchExpressions:
     - key: keyValue
@@ -62,10 +58,6 @@ spec:
       - valuesValue
     matchLabels:
       matchLabelsKey: matchLabelsValue
-  successPolicy:
-    rules:
-    - succeededCount: 2
-      succeededIndexes: succeededIndexesValue
   suspend: true
   template:
     metadata:
@@ -140,10 +132,6 @@ spec:
                   - valuesValue
                 matchLabels:
                   matchLabelsKey: matchLabelsValue
-              matchLabelKeys:
-              - matchLabelKeysValue
-              mismatchLabelKeys:
-              - mismatchLabelKeysValue
               namespaceSelector:
                 matchExpressions:
                 - key: keyValue
@@ -165,10 +153,6 @@ spec:
                 - valuesValue
               matchLabels:
                 matchLabelsKey: matchLabelsValue
-            matchLabelKeys:
-            - matchLabelKeysValue
-            mismatchLabelKeys:
-            - mismatchLabelKeysValue
             namespaceSelector:
               matchExpressions:
               - key: keyValue
@@ -191,10 +175,6 @@ spec:
                   - valuesValue
                 matchLabels:
                   matchLabelsKey: matchLabelsValue
-              matchLabelKeys:
-              - matchLabelKeysValue
-              mismatchLabelKeys:
-              - mismatchLabelKeysValue
               namespaceSelector:
                 matchExpressions:
                 - key: keyValue
@@ -216,10 +196,6 @@ spec:
                 - valuesValue
               matchLabels:
                 matchLabelsKey: matchLabelsValue
-            matchLabelKeys:
-            - matchLabelKeysValue
-            mismatchLabelKeys:
-            - mismatchLabelKeysValue
             namespaceSelector:
               matchExpressions:
               - key: keyValue
@@ -248,11 +224,6 @@ spec:
             fieldRef:
               apiVersion: apiVersionValue
               fieldPath: fieldPathValue
-            fileKeyRef:
-              key: keyValue
-              optional: true
-              path: pathValue
-              volumeName: volumeNameValue
             resourceFieldRef:
               containerName: containerNameValue
               divisor: "0"
@@ -284,8 +255,6 @@ spec:
               path: pathValue
               port: portValue
               scheme: schemeValue
-            sleep:
-              seconds: 1
             tcpSocket:
               host: hostValue
               port: portValue
@@ -301,12 +270,9 @@ spec:
               path: pathValue
               port: portValue
               scheme: schemeValue
-            sleep:
-              seconds: 1
             tcpSocket:
               host: hostValue
               port: portValue
-          stopSignal: stopSignalValue
         livenessProbe:
           exec:
             command:
@@ -362,29 +328,13 @@ spec:
             port: portValue
           terminationGracePeriodSeconds: 7
           timeoutSeconds: 3
-        resizePolicy:
-        - resourceName: resourceNameValue
-          restartPolicy: restartPolicyValue
         resources:
-          claims:
-          - name: nameValue
-            request: requestValue
           limits:
             limitsKey: "0"
           requests:
             requestsKey: "0"
-        restartPolicy: restartPolicyValue
-        restartPolicyRules:
-        - action: actionValue
-          exitCodes:
-            operator: operatorValue
-            values:
-            - 2
         securityContext:
           allowPrivilegeEscalation: true
-          appArmorProfile:
-            localhostProfile: localhostProfileValue
-            type: typeValue
           capabilities:
             add:
             - addValue
@@ -446,7 +396,6 @@ spec:
           mountPropagation: mountPropagationValue
           name: nameValue
           readOnly: true
-          recursiveReadOnly: recursiveReadOnlyValue
           subPath: subPathValue
           subPathExpr: subPathExprValue
         workingDir: workingDirValue
@@ -476,11 +425,6 @@ spec:
             fieldRef:
               apiVersion: apiVersionValue
               fieldPath: fieldPathValue
-            fileKeyRef:
-              key: keyValue
-              optional: true
-              path: pathValue
-              volumeName: volumeNameValue
             resourceFieldRef:
               containerName: containerNameValue
               divisor: "0"
@@ -512,8 +456,6 @@ spec:
               path: pathValue
               port: portValue
               scheme: schemeValue
-            sleep:
-              seconds: 1
             tcpSocket:
               host: hostValue
               port: portValue
@@ -529,12 +471,9 @@ spec:
               path: pathValue
               port: portValue
               scheme: schemeValue
-            sleep:
-              seconds: 1
             tcpSocket:
               host: hostValue
               port: portValue
-          stopSignal: stopSignalValue
         livenessProbe:
           exec:
             command:
@@ -590,29 +529,13 @@ spec:
             port: portValue
           terminationGracePeriodSeconds: 7
           timeoutSeconds: 3
-        resizePolicy:
-        - resourceName: resourceNameValue
-          restartPolicy: restartPolicyValue
         resources:
-          claims:
-          - name: nameValue
-            request: requestValue
           limits:
             limitsKey: "0"
           requests:
             requestsKey: "0"
-        restartPolicy: restartPolicyValue
-        restartPolicyRules:
-        - action: actionValue
-          exitCodes:
-            operator: operatorValue
-            values:
-            - 2
         securityContext:
           allowPrivilegeEscalation: true
-          appArmorProfile:
-            localhostProfile: localhostProfileValue
-            type: typeValue
           capabilities:
             add:
             - addValue
@@ -675,7 +598,6 @@ spec:
           mountPropagation: mountPropagationValue
           name: nameValue
           readOnly: true
-          recursiveReadOnly: recursiveReadOnlyValue
           subPath: subPathValue
           subPathExpr: subPathExprValue
         workingDir: workingDirValue
@@ -688,7 +610,6 @@ spec:
       hostPID: true
       hostUsers: true
       hostname: hostnameValue
-      hostnameOverride: hostnameOverrideValue
       imagePullSecrets:
       - name: nameValue
       initContainers:
@@ -707,11 +628,6 @@ spec:
             fieldRef:
               apiVersion: apiVersionValue
               fieldPath: fieldPathValue
-            fileKeyRef:
-              key: keyValue
-              optional: true
-              path: pathValue
-              volumeName: volumeNameValue
             resourceFieldRef:
               containerName: containerNameValue
               divisor: "0"
@@ -743,8 +659,6 @@ spec:
               path: pathValue
               port: portValue
               scheme: schemeValue
-            sleep:
-              seconds: 1
             tcpSocket:
               host: hostValue
               port: portValue
@@ -760,12 +674,9 @@ spec:
               path: pathValue
               port: portValue
               scheme: schemeValue
-            sleep:
-              seconds: 1
             tcpSocket:
               host: hostValue
               port: portValue
-          stopSignal: stopSignalValue
         livenessProbe:
           exec:
             command:
@@ -821,29 +732,13 @@ spec:
             port: portValue
           terminationGracePeriodSeconds: 7
           timeoutSeconds: 3
-        resizePolicy:
-        - resourceName: resourceNameValue
-          restartPolicy: restartPolicyValue
         resources:
-          claims:
-          - name: nameValue
-            request: requestValue
           limits:
             limitsKey: "0"
           requests:
             requestsKey: "0"
-        restartPolicy: restartPolicyValue
-        restartPolicyRules:
-        - action: actionValue
-          exitCodes:
-            operator: operatorValue
-            values:
-            - 2
         securityContext:
           allowPrivilegeEscalation: true
-          appArmorProfile:
-            localhostProfile: localhostProfileValue
-            type: typeValue
           capabilities:
             add:
             - addValue
@@ -905,7 +800,6 @@ spec:
           mountPropagation: mountPropagationValue
           name: nameValue
           readOnly: true
-          recursiveReadOnly: recursiveReadOnlyValue
           subPath: subPathValue
           subPathExpr: subPathExprValue
         workingDir: workingDirValue
@@ -921,35 +815,15 @@ spec:
       priorityClassName: priorityClassNameValue
       readinessGates:
       - conditionType: conditionTypeValue
-      resourceClaims:
-      - name: nameValue
-        resourceClaimName: resourceClaimNameValue
-        resourceClaimTemplateName: resourceClaimTemplateNameValue
-      resources:
-        claims:
-        - name: nameValue
-          request: requestValue
-        limits:
-          limitsKey: "0"
-        requests:
-          requestsKey: "0"
       restartPolicy: restartPolicyValue
       runtimeClassName: runtimeClassNameValue
       schedulerName: schedulerNameValue
-      schedulingGates:
-      - name: nameValue
-      schedulingGroup:
-        podGroupName: podGroupNameValue
       securityContext:
-        appArmorProfile:
-          localhostProfile: localhostProfileValue
-          type: typeValue
         fsGroup: 5
         fsGroupChangePolicy: fsGroupChangePolicyValue
         runAsGroup: 6
         runAsNonRoot: true
         runAsUser: 2
-        seLinuxChangePolicy: seLinuxChangePolicyValue
         seLinuxOptions:
           level: levelValue
           role: roleValue
@@ -960,7 +834,6 @@ spec:
           type: typeValue
         supplementalGroups:
         - 4
-        supplementalGroupsPolicy: supplementalGroupsPolicyValue
         sysctls:
         - name: nameValue
           value: valueValue
@@ -1106,7 +979,6 @@ spec:
                 apiGroup: apiGroupValue
                 kind: kindValue
                 name: nameValue
-                namespace: namespaceValue
               resources:
                 limits:
                   limitsKey: "0"
@@ -1121,7 +993,6 @@ spec:
                 matchLabels:
                   matchLabelsKey: matchLabelsValue
               storageClassName: storageClassNameValue
-              volumeAttributesClassName: volumeAttributesClassNameValue
               volumeMode: volumeModeValue
               volumeName: volumeNameValue
         fc:
@@ -1159,9 +1030,6 @@ spec:
         hostPath:
           path: pathValue
           type: typeValue
-        image:
-          pullPolicy: pullPolicyValue
-          reference: referenceValue
         iscsi:
           chapAuthDiscovery: true
           chapAuthSession: true
@@ -1194,20 +1062,7 @@ spec:
         projected:
           defaultMode: 2
           sources:
-          - clusterTrustBundle:
-              labelSelector:
-                matchExpressions:
-                - key: keyValue
-                  operator: operatorValue
-                  values:
-                  - valuesValue
-                matchLabels:
-                  matchLabelsKey: matchLabelsValue
-              name: nameValue
-              optional: true
-              path: pathValue
-              signerName: signerNameValue
-            configMap:
+          - configMap:
               items:
               - key: keyValue
                 mode: 3
@@ -1225,15 +1080,6 @@ spec:
                   containerName: containerNameValue
                   divisor: "0"
                   resource: resourceValue
-            podCertificate:
-              certificateChainPath: certificateChainPathValue
-              credentialBundlePath: credentialBundlePathValue
-              keyPath: keyPathValue
-              keyType: keyTypeValue
-              maxExpirationSeconds: 3
-              signerName: signerNameValue
-              userAnnotations:
-                userAnnotationsKey: userAnnotationsValue
             secret:
               items:
               - key: keyValue
@@ -1308,11 +1154,9 @@ status:
     status: statusValue
     type: typeValue
   failed: 6
-  failedIndexes: failedIndexesValue
   ready: 9
   startTime: "2002-01-01T01:01:01Z"
   succeeded: 5
-  terminating: 11
   uncountedTerminatedPods:
     failed:
     - failedValue

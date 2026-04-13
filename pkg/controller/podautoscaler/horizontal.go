@@ -18,7 +18,6 @@ package podautoscaler
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"math"
 	"sync"
@@ -28,7 +27,7 @@ import (
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,7 +36,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	autoscalinginformers "k8s.io/client-go/informers/autoscaling/v2"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/scheme"
@@ -48,26 +46,15 @@ import (
 	scaleclient "k8s.io/client-go/scale"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/controller"
 	metricsclient "k8s.io/kubernetes/pkg/controller/podautoscaler/metrics"
-	"k8s.io/kubernetes/pkg/controller/podautoscaler/monitor"
-	"k8s.io/kubernetes/pkg/controller/util/selectors"
-	"k8s.io/kubernetes/pkg/features"
 )
 
 var (
 	scaleUpLimitFactor  = 2.0
 	scaleUpLimitMinimum = 4.0
-)
-
-var (
-	// errSpec is used to determine if the error comes from the spec of HPA object in reconcileAutoscaler.
-	// All such errors should have this error as a root error so that the upstream function can distinguish spec errors from internal errors.
-	// e.g., fmt.Errorf("invalid spec%w", errSpec)
-	errSpec error = errors.New("")
 )
 
 type timestampedRecommendation struct {
@@ -89,13 +76,10 @@ type HorizontalController struct {
 	hpaNamespacer   autoscalingclient.HorizontalPodAutoscalersGetter
 	mapper          apimeta.RESTMapper
 
-	tolerance     float64
 	replicaCalc   *ReplicaCalculator
 	eventRecorder record.EventRecorder
 
 	downscaleStabilisationWindow time.Duration
-
-	monitor monitor.Monitor
 
 	// hpaLister is able to list/get HPAs from the shared cache from the informer passed in to
 	// NewHorizontalController.
@@ -108,7 +92,7 @@ type HorizontalController struct {
 	podListerSynced cache.InformerSynced
 
 	// Controllers that need to be synced
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 
 	// Latest unstabilized recommendations for each autoscaler.
 	recommendations     map[string][]timestampedRecommendation
@@ -119,15 +103,10 @@ type HorizontalController struct {
 	scaleUpEventsLock   sync.RWMutex
 	scaleDownEvents     map[string][]timestampedScaleEvent
 	scaleDownEventsLock sync.RWMutex
-
-	// Storage of HPAs and their selectors.
-	hpaSelectors    *selectors.BiMultimap
-	hpaSelectorsMux sync.Mutex
 }
 
 // NewHorizontalController creates a new HorizontalController.
 func NewHorizontalController(
-	ctx context.Context,
 	evtNamespacer v1core.EventsGetter,
 	scaleNamespacer scaleclient.ScalesGetter,
 	hpaNamespacer autoscalingclient.HorizontalPodAutoscalersGetter,
@@ -140,9 +119,10 @@ func NewHorizontalController(
 	tolerance float64,
 	cpuInitializationPeriod,
 	delayOfInitialReadinessStatus time.Duration,
+
 ) *HorizontalController {
-	broadcaster := record.NewBroadcaster(record.WithContext(ctx))
-	broadcaster.StartStructuredLogging(3)
+	broadcaster := record.NewBroadcaster()
+	broadcaster.StartStructuredLogging(0)
 	broadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: evtNamespacer.Events("")})
 	recorder := broadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "horizontal-pod-autoscaler"})
 
@@ -150,23 +130,15 @@ func NewHorizontalController(
 		eventRecorder:                recorder,
 		scaleNamespacer:              scaleNamespacer,
 		hpaNamespacer:                hpaNamespacer,
-		tolerance:                    tolerance,
 		downscaleStabilisationWindow: downscaleStabilisationWindow,
-		monitor:                      monitor.New(),
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			NewDefaultHPARateLimiter(resyncPeriod),
-			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "horizontalpodautoscaler",
-			},
-		),
-		mapper:              mapper,
-		recommendations:     map[string][]timestampedRecommendation{},
-		recommendationsLock: sync.Mutex{},
-		scaleUpEvents:       map[string][]timestampedScaleEvent{},
-		scaleUpEventsLock:   sync.RWMutex{},
-		scaleDownEvents:     map[string][]timestampedScaleEvent{},
-		scaleDownEventsLock: sync.RWMutex{},
-		hpaSelectors:        selectors.NewBiMultimap(),
+		queue:                        workqueue.NewNamedRateLimitingQueue(NewDefaultHPARateLimiter(resyncPeriod), "horizontalpodautoscaler"),
+		mapper:                       mapper,
+		recommendations:              map[string][]timestampedRecommendation{},
+		recommendationsLock:          sync.Mutex{},
+		scaleUpEvents:                map[string][]timestampedScaleEvent{},
+		scaleUpEventsLock:            sync.RWMutex{},
+		scaleDownEvents:              map[string][]timestampedScaleEvent{},
+		scaleDownEventsLock:          sync.RWMutex{},
 	}
 
 	hpaInformer.Informer().AddEventHandlerWithResyncPeriod(
@@ -186,12 +158,11 @@ func NewHorizontalController(
 	replicaCalc := NewReplicaCalculator(
 		metricsClient,
 		hpaController.podLister,
+		tolerance,
 		cpuInitializationPeriod,
 		delayOfInitialReadinessStatus,
 	)
 	hpaController.replicaCalc = replicaCalc
-
-	monitor.Register()
 
 	return hpaController
 }
@@ -199,26 +170,19 @@ func NewHorizontalController(
 // Run begins watching and syncing.
 func (a *HorizontalController) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
+	defer a.queue.ShutDown()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting HPA controller")
+	klog.Infof("Starting HPA controller")
+	defer klog.Infof("Shutting down HPA controller")
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down HPA controller")
-		a.queue.ShutDown()
-		wg.Wait()
-	}()
-
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, a.hpaListerSynced, a.podListerSynced) {
+	if !cache.WaitForNamedCacheSync("HPA", ctx.Done(), a.hpaListerSynced, a.podListerSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, a.worker, time.Second)
-		})
+		go wait.UntilWithContext(ctx, a.worker, time.Second)
 	}
+
 	<-ctx.Done()
 }
 
@@ -239,17 +203,6 @@ func (a *HorizontalController) enqueueHPA(obj interface{}) {
 	// request for the HPA in the queue then a new request is always dropped. Requests spend resync
 	// interval in queue so HPAs are processed every resync interval.
 	a.queue.AddRateLimited(key)
-
-	// Register HPA in the hpaSelectors map if it's not present yet. Attaching the Nothing selector
-	// that does not select objects. The actual selector is going to be updated
-	// when it's available during the autoscaler reconciliation.
-	a.hpaSelectorsMux.Lock()
-	defer a.hpaSelectorsMux.Unlock()
-	if hpaKey := selectors.Parse(key); !a.hpaSelectors.SelectorExists(hpaKey) {
-		a.hpaSelectors.PutSelector(hpaKey, labels.Nothing())
-		// Observe HPA addition - only when it's a new HPA
-		a.monitor.ObserveHPAAddition()
-	}
 }
 
 func (a *HorizontalController) deleteHPA(obj interface{}) {
@@ -261,20 +214,12 @@ func (a *HorizontalController) deleteHPA(obj interface{}) {
 
 	// TODO: could we leak if we fail to get the key?
 	a.queue.Forget(key)
-
-	// Remove HPA and attached selector.
-	a.hpaSelectorsMux.Lock()
-	defer a.hpaSelectorsMux.Unlock()
-	a.hpaSelectors.DeleteSelector(selectors.Parse(key))
-	// Observe HPA deletion
-	a.monitor.ObserveHPADeletion()
 }
 
 func (a *HorizontalController) worker(ctx context.Context) {
 	for a.processNextWorkItem(ctx) {
 	}
-	logger := klog.FromContext(ctx)
-	logger.Info("Horizontal Pod Autoscaler controller worker shutting down")
+	klog.Infof("horizontal pod autoscaler controller worker shutting down")
 }
 
 func (a *HorizontalController) processNextWorkItem(ctx context.Context) bool {
@@ -284,7 +229,7 @@ func (a *HorizontalController) processNextWorkItem(ctx context.Context) bool {
 	}
 	defer a.queue.Done(key)
 
-	deleted, err := a.reconcileKey(ctx, key)
+	deleted, err := a.reconcileKey(ctx, key.(string))
 	if err != nil {
 		utilruntime.HandleError(err)
 	}
@@ -296,7 +241,7 @@ func (a *HorizontalController) processNextWorkItem(ctx context.Context) bool {
 	// happens quite often because there is race condition between adding request after resyncPeriod
 	// and removing them from queue. Request can be added by resync before previous request is
 	// removed from queue. If we didn't add request here then in this case one request would be dropped
-	// and HPA would process after 2 x resyncPeriod.
+	// and HPA would processed after 2 x resyncPeriod.
 	if !deleted {
 		a.queue.AddRateLimited(key)
 	}
@@ -305,17 +250,23 @@ func (a *HorizontalController) processNextWorkItem(ctx context.Context) bool {
 }
 
 // computeReplicasForMetrics computes the desired number of replicas for the metric specifications listed in the HPA,
-// returning the maximum of the computed replica counts, a description of the associated metric, and the statuses of
+// returning the maximum  of the computed replica counts, a description of the associated metric, and the statuses of
 // all metrics computed.
-// It may return both valid metricDesiredReplicas and an error,
-// when some metrics still work and HPA should perform scaling based on them.
-// If HPA cannot do anything due to error, it returns -1 in metricDesiredReplicas as a failure signal.
 func (a *HorizontalController) computeReplicasForMetrics(ctx context.Context, hpa *autoscalingv2.HorizontalPodAutoscaler, scale *autoscalingv1.Scale,
 	metricSpecs []autoscalingv2.MetricSpec) (replicas int32, metric string, statuses []autoscalingv2.MetricStatus, timestamp time.Time, err error) {
+	if scale.Status.Selector == "" {
+		errMsg := "selector is required"
+		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "SelectorRequired", errMsg)
+		setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "InvalidSelector", "the HPA target's scale is missing a selector")
+		return 0, "", nil, time.Time{}, fmt.Errorf(errMsg)
+	}
 
-	selector, err := a.validateAndParseSelector(hpa, scale.Status.Selector)
+	selector, err := labels.Parse(scale.Status.Selector)
 	if err != nil {
-		return -1, "", nil, time.Time{}, err
+		errMsg := fmt.Sprintf("couldn't convert selector into a corresponding internal selector object: %v", err)
+		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "InvalidSelector", errMsg)
+		setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "InvalidSelector", errMsg)
+		return 0, "", nil, time.Time{}, fmt.Errorf(errMsg)
 	}
 
 	specReplicas := scale.Spec.Replicas
@@ -335,103 +286,23 @@ func (a *HorizontalController) computeReplicasForMetrics(ctx context.Context, hp
 				invalidMetricError = err
 			}
 			invalidMetricsCount++
-			continue
 		}
-		if replicas == 0 || replicaCountProposal > replicas {
+		if err == nil && (replicas == 0 || replicaCountProposal > replicas) {
 			timestamp = timestampProposal
 			replicas = replicaCountProposal
 			metric = metricNameProposal
 		}
 	}
 
-	if invalidMetricError != nil {
-		invalidMetricError = fmt.Errorf("invalid metrics (%v invalid out of %v), first error is: %v", invalidMetricsCount, len(metricSpecs), invalidMetricError)
-	}
-
 	// If all metrics are invalid or some are invalid and we would scale down,
 	// return an error and set the condition of the hpa based on the first invalid metric.
 	// Otherwise set the condition as scaling active as we're going to scale
 	if invalidMetricsCount >= len(metricSpecs) || (invalidMetricsCount > 0 && replicas < specReplicas) {
-		setCondition(hpa, invalidMetricCondition.Type, invalidMetricCondition.Status, invalidMetricCondition.Reason, "%s", invalidMetricCondition.Message)
-		return -1, "", statuses, time.Time{}, invalidMetricError
+		setCondition(hpa, invalidMetricCondition.Type, invalidMetricCondition.Status, invalidMetricCondition.Reason, invalidMetricCondition.Message)
+		return 0, "", statuses, time.Time{}, fmt.Errorf("invalid metrics (%v invalid out of %v), first error is: %v", invalidMetricsCount, len(metricSpecs), invalidMetricError)
 	}
 	setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionTrue, "ValidMetricFound", "the HPA was able to successfully calculate a replica count from %s", metric)
-
-	return replicas, metric, statuses, timestamp, invalidMetricError
-}
-
-// hpasControllingPodsUnderSelector returns a list of keys of all HPAs that control a given list of pods.
-func (a *HorizontalController) hpasControllingPodsUnderSelector(pods []*v1.Pod) []selectors.Key {
-	a.hpaSelectorsMux.Lock()
-	defer a.hpaSelectorsMux.Unlock()
-
-	hpas := map[selectors.Key]struct{}{}
-	for _, p := range pods {
-		podKey := selectors.Key{Name: p.Name, Namespace: p.Namespace}
-		a.hpaSelectors.Put(podKey, p.Labels)
-
-		selectingHpas, ok := a.hpaSelectors.ReverseSelect(podKey)
-		if !ok {
-			continue
-		}
-		for _, hpa := range selectingHpas {
-			hpas[hpa] = struct{}{}
-		}
-	}
-	// Clean up all added pods.
-	a.hpaSelectors.KeepOnly([]selectors.Key{})
-
-	hpaList := []selectors.Key{}
-	for hpa := range hpas {
-		hpaList = append(hpaList, hpa)
-	}
-	return hpaList
-}
-
-// validateAndParseSelector verifies that:
-// - selector is not empty;
-// - selector format is valid;
-// - all pods by current selector are controlled by only one HPA.
-// Returns an error if the check has failed or the parsed selector if succeeded.
-// In case of an error the ScalingActive is set to false with the corresponding reason.
-func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.HorizontalPodAutoscaler, selector string) (labels.Selector, error) {
-	if selector == "" {
-		errMsg := "selector is required"
-		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "SelectorRequired", errMsg)
-		setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "InvalidSelector", "the HPA target's scale is missing a selector")
-		return nil, errors.New(errMsg)
-	}
-
-	parsedSelector, err := labels.Parse(selector)
-	if err != nil {
-		errMsg := fmt.Sprintf("couldn't convert selector into a corresponding internal selector object: %v", err)
-		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "InvalidSelector", errMsg)
-		setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "InvalidSelector", "%s", errMsg)
-		return nil, errors.New(errMsg)
-	}
-
-	hpaKey := selectors.Key{Name: hpa.Name, Namespace: hpa.Namespace}
-	a.hpaSelectorsMux.Lock()
-	if a.hpaSelectors.SelectorExists(hpaKey) {
-		// Update HPA selector only if the HPA was registered in enqueueHPA.
-		a.hpaSelectors.PutSelector(hpaKey, parsedSelector)
-	}
-	a.hpaSelectorsMux.Unlock()
-
-	pods, err := a.podLister.Pods(hpa.Namespace).List(parsedSelector)
-	if err != nil {
-		return nil, err
-	}
-
-	selectingHpas := a.hpasControllingPodsUnderSelector(pods)
-	if len(selectingHpas) > 1 {
-		errMsg := fmt.Sprintf("pods by selector %v are controlled by multiple HPAs: %v", selector, selectingHpas)
-		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "AmbiguousSelector", errMsg)
-		setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "AmbiguousSelector", "%s", errMsg)
-		return nil, errors.New(errMsg)
-	}
-
-	return parsedSelector, nil
+	return replicas, metric, statuses, timestamp, nil
 }
 
 // Computes the desired number of replicas for a specific hpa and metric specification,
@@ -439,29 +310,6 @@ func (a *HorizontalController) validateAndParseSelector(hpa *autoscalingv2.Horiz
 func (a *HorizontalController) computeReplicasForMetric(ctx context.Context, hpa *autoscalingv2.HorizontalPodAutoscaler, spec autoscalingv2.MetricSpec,
 	specReplicas, statusReplicas int32, selector labels.Selector, status *autoscalingv2.MetricStatus) (replicaCountProposal int32, metricNameProposal string,
 	timestampProposal time.Time, condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	// actionLabel is used to report which actions this reconciliation has taken.
-	start := time.Now()
-	defer func() {
-		actionLabel := monitor.ActionLabelNone
-		switch {
-		case replicaCountProposal > hpa.Status.CurrentReplicas:
-			actionLabel = monitor.ActionLabelScaleUp
-		case replicaCountProposal < hpa.Status.CurrentReplicas:
-			actionLabel = monitor.ActionLabelScaleDown
-		}
-
-		errorLabel := monitor.ErrorLabelNone
-		if err != nil {
-			// In case of error, set "internal" as default.
-			errorLabel = monitor.ErrorLabelInternal
-			actionLabel = monitor.ActionLabelNone
-		}
-		if errors.Is(err, errSpec) {
-			errorLabel = monitor.ErrorLabelSpec
-		}
-
-		a.monitor.ObserveMetricComputationResult(actionLabel, errorLabel, time.Since(start), spec.Type)
-	}()
 
 	switch spec.Type {
 	case autoscalingv2.ObjectMetricSourceType:
@@ -500,8 +348,8 @@ func (a *HorizontalController) computeReplicasForMetric(ctx context.Context, hpa
 			return 0, "", time.Time{}, condition, fmt.Errorf("failed to get %s external metric value: %v", spec.External.Metric.Name, err)
 		}
 	default:
-		// It shouldn't reach here as invalid metric source type is filtered out in the api-server's validation.
-		err = fmt.Errorf("unknown metric source type %q%w", string(spec.Type), errSpec)
+		errMsg := fmt.Sprintf("unknown metric source type %q", string(spec.Type))
+		err = fmt.Errorf(errMsg)
 		condition := a.getUnableComputeReplicaCountCondition(hpa, "InvalidMetricSourceType", err)
 		return 0, "", time.Time{}, condition, err
 	}
@@ -514,11 +362,9 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 		return true, err
 	}
 
-	logger := klog.FromContext(ctx)
-
 	hpa, err := a.hpaLister.HorizontalPodAutoscalers(namespace).Get(name)
-	if k8serrors.IsNotFound(err) {
-		logger.Info("Horizontal Pod Autoscaler has been deleted", "HPA", klog.KRef(namespace, name))
+	if errors.IsNotFound(err) {
+		klog.Infof("Horizontal Pod Autoscaler %s has been deleted in %s", name, namespace)
 
 		a.recommendationsLock.Lock()
 		delete(a.recommendations, key)
@@ -543,46 +389,55 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 
 // computeStatusForObjectMetric computes the desired number of replicas for the specified metric of type ObjectMetricSourceType.
 func (a *HorizontalController) computeStatusForObjectMetric(specReplicas, statusReplicas int32, metricSpec autoscalingv2.MetricSpec, hpa *autoscalingv2.HorizontalPodAutoscaler, selector labels.Selector, status *autoscalingv2.MetricStatus, metricSelector labels.Selector) (replicas int32, timestamp time.Time, metricName string, condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	metricStatus := autoscalingv2.MetricStatus{
-		Type: autoscalingv2.ObjectMetricSourceType,
-		Object: &autoscalingv2.ObjectMetricStatus{
-			DescribedObject: metricSpec.Object.DescribedObject,
-			Metric: autoscalingv2.MetricIdentifier{
-				Name:     metricSpec.Object.Metric.Name,
-				Selector: metricSpec.Object.Metric.Selector,
-			},
-		},
-	}
-	tolerances := a.tolerancesForHpa(hpa)
-	if metricSpec.Object.Target.Type == autoscalingv2.ValueMetricType && metricSpec.Object.Target.Value != nil {
-		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetObjectMetricReplicas(specReplicas, metricSpec.Object.Target.Value.MilliValue(), metricSpec.Object.Metric.Name, tolerances, hpa.Namespace, &metricSpec.Object.DescribedObject, selector, metricSelector)
+	if metricSpec.Object.Target.Type == autoscalingv2.ValueMetricType {
+		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetObjectMetricReplicas(specReplicas, metricSpec.Object.Target.Value.MilliValue(), metricSpec.Object.Metric.Name, hpa.Namespace, &metricSpec.Object.DescribedObject, selector, metricSelector)
 		if err != nil {
 			condition := a.getUnableComputeReplicaCountCondition(hpa, "FailedGetObjectMetric", err)
 			return 0, timestampProposal, "", condition, err
 		}
-		metricStatus.Object.Current.Value = resource.NewMilliQuantity(usageProposal, resource.DecimalSI)
-		*status = metricStatus
+		*status = autoscalingv2.MetricStatus{
+			Type: autoscalingv2.ObjectMetricSourceType,
+			Object: &autoscalingv2.ObjectMetricStatus{
+				DescribedObject: metricSpec.Object.DescribedObject,
+				Metric: autoscalingv2.MetricIdentifier{
+					Name:     metricSpec.Object.Metric.Name,
+					Selector: metricSpec.Object.Metric.Selector,
+				},
+				Current: autoscalingv2.MetricValueStatus{
+					Value: resource.NewMilliQuantity(usageProposal, resource.DecimalSI),
+				},
+			},
+		}
 		return replicaCountProposal, timestampProposal, fmt.Sprintf("%s metric %s", metricSpec.Object.DescribedObject.Kind, metricSpec.Object.Metric.Name), autoscalingv2.HorizontalPodAutoscalerCondition{}, nil
-	} else if metricSpec.Object.Target.Type == autoscalingv2.AverageValueMetricType && metricSpec.Object.Target.AverageValue != nil {
-		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetObjectPerPodMetricReplicas(statusReplicas, metricSpec.Object.Target.AverageValue.MilliValue(), metricSpec.Object.Metric.Name, tolerances, hpa.Namespace, &metricSpec.Object.DescribedObject, metricSelector)
+	} else if metricSpec.Object.Target.Type == autoscalingv2.AverageValueMetricType {
+		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetObjectPerPodMetricReplicas(statusReplicas, metricSpec.Object.Target.AverageValue.MilliValue(), metricSpec.Object.Metric.Name, hpa.Namespace, &metricSpec.Object.DescribedObject, metricSelector)
 		if err != nil {
 			condition := a.getUnableComputeReplicaCountCondition(hpa, "FailedGetObjectMetric", err)
 			return 0, time.Time{}, "", condition, fmt.Errorf("failed to get %s object metric: %v", metricSpec.Object.Metric.Name, err)
 		}
-		metricStatus.Object.Current.AverageValue = resource.NewMilliQuantity(usageProposal, resource.DecimalSI)
-		*status = metricStatus
+		*status = autoscalingv2.MetricStatus{
+			Type: autoscalingv2.ObjectMetricSourceType,
+			Object: &autoscalingv2.ObjectMetricStatus{
+				Metric: autoscalingv2.MetricIdentifier{
+					Name:     metricSpec.Object.Metric.Name,
+					Selector: metricSpec.Object.Metric.Selector,
+				},
+				Current: autoscalingv2.MetricValueStatus{
+					AverageValue: resource.NewMilliQuantity(usageProposal, resource.DecimalSI),
+				},
+			},
+		}
 		return replicaCountProposal, timestampProposal, fmt.Sprintf("external metric %s(%+v)", metricSpec.Object.Metric.Name, metricSpec.Object.Metric.Selector), autoscalingv2.HorizontalPodAutoscalerCondition{}, nil
 	}
 	errMsg := "invalid object metric source: neither a value target nor an average value target was set"
-	err = errors.New(errMsg)
+	err = fmt.Errorf(errMsg)
 	condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetObjectMetric", err)
 	return 0, time.Time{}, "", condition, err
 }
 
 // computeStatusForPodsMetric computes the desired number of replicas for the specified metric of type PodsMetricSourceType.
 func (a *HorizontalController) computeStatusForPodsMetric(currentReplicas int32, metricSpec autoscalingv2.MetricSpec, hpa *autoscalingv2.HorizontalPodAutoscaler, selector labels.Selector, status *autoscalingv2.MetricStatus, metricSelector labels.Selector) (replicaCountProposal int32, timestampProposal time.Time, metricNameProposal string, condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	tolerances := a.tolerancesForHpa(hpa)
-	replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetMetricReplicas(currentReplicas, metricSpec.Pods.Target.AverageValue.MilliValue(), metricSpec.Pods.Metric.Name, tolerances, hpa.Namespace, selector, metricSelector)
+	replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetMetricReplicas(currentReplicas, metricSpec.Pods.Target.AverageValue.MilliValue(), metricSpec.Pods.Metric.Name, hpa.Namespace, selector, metricSelector)
 	if err != nil {
 		condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetPodsMetric", err)
 		return 0, timestampProposal, "", condition, err
@@ -604,67 +459,46 @@ func (a *HorizontalController) computeStatusForPodsMetric(currentReplicas int32,
 }
 
 func (a *HorizontalController) computeStatusForResourceMetricGeneric(ctx context.Context, currentReplicas int32, target autoscalingv2.MetricTarget,
-	resourceName v1.ResourceName, hpa *autoscalingv2.HorizontalPodAutoscaler, container string, selector labels.Selector, sourceType autoscalingv2.MetricSourceType) (replicaCountProposal int32,
+	resourceName v1.ResourceName, namespace string, container string, selector labels.Selector) (replicaCountProposal int32,
 	metricStatus *autoscalingv2.MetricValueStatus, timestampProposal time.Time, metricNameProposal string,
 	condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	namespace := hpa.Namespace
-	tolerances := a.tolerancesForHpa(hpa)
 	if target.AverageValue != nil {
 		var rawProposal int64
-		replicaCountProposal, rawProposal, timestampProposal, err := a.replicaCalc.GetRawResourceReplicas(ctx, currentReplicas, target.AverageValue.MilliValue(), resourceName, tolerances, namespace, selector, container)
+		replicaCountProposal, rawProposal, timestampProposal, err := a.replicaCalc.GetRawResourceReplicas(ctx, currentReplicas, target.AverageValue.MilliValue(), resourceName, namespace, selector, container)
 		if err != nil {
 			return 0, nil, time.Time{}, "", condition, fmt.Errorf("failed to get %s usage: %v", resourceName, err)
 		}
 		metricNameProposal = fmt.Sprintf("%s resource", resourceName.String())
-		quantity := buildQuantity(resourceName, rawProposal)
 		status := autoscalingv2.MetricValueStatus{
-			AverageValue: &quantity,
+			AverageValue: resource.NewMilliQuantity(rawProposal, resource.DecimalSI),
 		}
 		return replicaCountProposal, &status, timestampProposal, metricNameProposal, autoscalingv2.HorizontalPodAutoscalerCondition{}, nil
 	}
 
 	if target.AverageUtilization == nil {
 		errMsg := "invalid resource metric source: neither an average utilization target nor an average value (usage) target was set"
-		return 0, nil, time.Time{}, "", condition, errors.New(errMsg)
+		return 0, nil, time.Time{}, "", condition, fmt.Errorf(errMsg)
 	}
 
 	targetUtilization := *target.AverageUtilization
-	replicaCountProposal, percentageProposal, rawProposal, timestampProposal, err := a.replicaCalc.GetResourceReplicas(ctx, currentReplicas, targetUtilization, resourceName, tolerances, namespace, selector, container)
+	replicaCountProposal, percentageProposal, rawProposal, timestampProposal, err := a.replicaCalc.GetResourceReplicas(ctx, currentReplicas, targetUtilization, resourceName, namespace, selector, container)
 	if err != nil {
 		return 0, nil, time.Time{}, "", condition, fmt.Errorf("failed to get %s utilization: %v", resourceName, err)
 	}
 
 	metricNameProposal = fmt.Sprintf("%s resource utilization (percentage of request)", resourceName)
-	if sourceType == autoscalingv2.ContainerResourceMetricSourceType {
-		metricNameProposal = fmt.Sprintf("%s container resource utilization (percentage of request)", resourceName)
-	}
-	quantity := buildQuantity(resourceName, rawProposal)
 	status := autoscalingv2.MetricValueStatus{
 		AverageUtilization: &percentageProposal,
-		AverageValue:       &quantity,
+		AverageValue:       resource.NewMilliQuantity(rawProposal, resource.DecimalSI),
 	}
 	return replicaCountProposal, &status, timestampProposal, metricNameProposal, autoscalingv2.HorizontalPodAutoscalerCondition{}, nil
-}
-
-// buildQuantity creates a resource.Quantity for HPA metrics based on the resource type.
-//
-// For memory, rawProposal is expected in bytes and uses BinarySI formatting (Ki/Mi/Gi).
-// For CPU or other resources, rawProposal is expected in milli-units (e.g., 500 = 0.5 cores) and uses DecimalSI formatting (m).
-func buildQuantity(resourceName v1.ResourceName, rawProposal int64) resource.Quantity {
-	format := resource.DecimalSI
-	// to match what we return in the metrics server,
-	// see https://github.com/kubernetes-sigs/metrics-server/blob/55b4961bc1eceffd0a37809dc271e9ae38de9deb/pkg/storage/types.go#L63-L64
-	if resourceName == v1.ResourceMemory {
-		format = resource.BinarySI
-	}
-	return *resource.NewMilliQuantity(rawProposal, format)
 }
 
 // computeStatusForResourceMetric computes the desired number of replicas for the specified metric of type ResourceMetricSourceType.
 func (a *HorizontalController) computeStatusForResourceMetric(ctx context.Context, currentReplicas int32, metricSpec autoscalingv2.MetricSpec, hpa *autoscalingv2.HorizontalPodAutoscaler,
 	selector labels.Selector, status *autoscalingv2.MetricStatus) (replicaCountProposal int32, timestampProposal time.Time,
 	metricNameProposal string, condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	replicaCountProposal, metricValueStatus, timestampProposal, metricNameProposal, condition, err := a.computeStatusForResourceMetricGeneric(ctx, currentReplicas, metricSpec.Resource.Target, metricSpec.Resource.Name, hpa, "", selector, autoscalingv2.ResourceMetricSourceType)
+	replicaCountProposal, metricValueStatus, timestampProposal, metricNameProposal, condition, err := a.computeStatusForResourceMetricGeneric(ctx, currentReplicas, metricSpec.Resource.Target, metricSpec.Resource.Name, hpa.Namespace, "", selector)
 	if err != nil {
 		condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetResourceMetric", err)
 		return replicaCountProposal, timestampProposal, metricNameProposal, condition, err
@@ -683,7 +517,7 @@ func (a *HorizontalController) computeStatusForResourceMetric(ctx context.Contex
 func (a *HorizontalController) computeStatusForContainerResourceMetric(ctx context.Context, currentReplicas int32, metricSpec autoscalingv2.MetricSpec, hpa *autoscalingv2.HorizontalPodAutoscaler,
 	selector labels.Selector, status *autoscalingv2.MetricStatus) (replicaCountProposal int32, timestampProposal time.Time,
 	metricNameProposal string, condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	replicaCountProposal, metricValueStatus, timestampProposal, metricNameProposal, condition, err := a.computeStatusForResourceMetricGeneric(ctx, currentReplicas, metricSpec.ContainerResource.Target, metricSpec.ContainerResource.Name, hpa, metricSpec.ContainerResource.Container, selector, autoscalingv2.ContainerResourceMetricSourceType)
+	replicaCountProposal, metricValueStatus, timestampProposal, metricNameProposal, condition, err := a.computeStatusForResourceMetricGeneric(ctx, currentReplicas, metricSpec.ContainerResource.Target, metricSpec.ContainerResource.Name, hpa.Namespace, metricSpec.ContainerResource.Container, selector)
 	if err != nil {
 		condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetContainerResourceMetric", err)
 		return replicaCountProposal, timestampProposal, metricNameProposal, condition, err
@@ -701,9 +535,8 @@ func (a *HorizontalController) computeStatusForContainerResourceMetric(ctx conte
 
 // computeStatusForExternalMetric computes the desired number of replicas for the specified metric of type ExternalMetricSourceType.
 func (a *HorizontalController) computeStatusForExternalMetric(specReplicas, statusReplicas int32, metricSpec autoscalingv2.MetricSpec, hpa *autoscalingv2.HorizontalPodAutoscaler, selector labels.Selector, status *autoscalingv2.MetricStatus) (replicaCountProposal int32, timestampProposal time.Time, metricNameProposal string, condition autoscalingv2.HorizontalPodAutoscalerCondition, err error) {
-	tolerances := a.tolerancesForHpa(hpa)
 	if metricSpec.External.Target.AverageValue != nil {
-		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetExternalPerPodMetricReplicas(statusReplicas, metricSpec.External.Target.AverageValue.MilliValue(), metricSpec.External.Metric.Name, tolerances, hpa.Namespace, metricSpec.External.Metric.Selector)
+		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetExternalPerPodMetricReplicas(statusReplicas, metricSpec.External.Target.AverageValue.MilliValue(), metricSpec.External.Metric.Name, hpa.Namespace, metricSpec.External.Metric.Selector)
 		if err != nil {
 			condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetExternalMetric", err)
 			return 0, time.Time{}, "", condition, fmt.Errorf("failed to get %s external metric: %v", metricSpec.External.Metric.Name, err)
@@ -723,7 +556,7 @@ func (a *HorizontalController) computeStatusForExternalMetric(specReplicas, stat
 		return replicaCountProposal, timestampProposal, fmt.Sprintf("external metric %s(%+v)", metricSpec.External.Metric.Name, metricSpec.External.Metric.Selector), autoscalingv2.HorizontalPodAutoscalerCondition{}, nil
 	}
 	if metricSpec.External.Target.Value != nil {
-		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetExternalMetricReplicas(specReplicas, metricSpec.External.Target.Value.MilliValue(), metricSpec.External.Metric.Name, tolerances, hpa.Namespace, metricSpec.External.Metric.Selector, selector)
+		replicaCountProposal, usageProposal, timestampProposal, err := a.replicaCalc.GetExternalMetricReplicas(specReplicas, metricSpec.External.Target.Value.MilliValue(), metricSpec.External.Metric.Name, hpa.Namespace, metricSpec.External.Metric.Selector, selector)
 		if err != nil {
 			condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetExternalMetric", err)
 			return 0, time.Time{}, "", condition, fmt.Errorf("failed to get external metric %s: %v", metricSpec.External.Metric.Name, err)
@@ -743,9 +576,9 @@ func (a *HorizontalController) computeStatusForExternalMetric(specReplicas, stat
 		return replicaCountProposal, timestampProposal, fmt.Sprintf("external metric %s(%+v)", metricSpec.External.Metric.Name, metricSpec.External.Metric.Selector), autoscalingv2.HorizontalPodAutoscalerCondition{}, nil
 	}
 	errMsg := "invalid external metric source: neither a value target nor an average value target was set"
-	err = errors.New(errMsg)
+	err = fmt.Errorf(errMsg)
 	condition = a.getUnableComputeReplicaCountCondition(hpa, "FailedGetExternalMetric", err)
-	return 0, time.Time{}, "", condition, errors.New(errMsg)
+	return 0, time.Time{}, "", condition, fmt.Errorf(errMsg)
 }
 
 func (a *HorizontalController) recordInitialRecommendation(currentReplicas int32, key string) {
@@ -756,37 +589,7 @@ func (a *HorizontalController) recordInitialRecommendation(currentReplicas int32
 	}
 }
 
-// shouldComputeMetricsForZeroReplicas determines the scaling behavior when current replicas is zero.
-// Returns:
-//   - needsMetricComputation: true if metrics should be computed to determine desired replicas
-//   - shouldDisable: true if scaling should be disabled (workload was manually scaled to zero)
-func (a *HorizontalController) shouldComputeMetricsForZeroReplicas(
-	minReplicas int32,
-	scaledToZeroCondition, canScaleFromZero bool,
-) (needsMetricComputation bool, shouldDisable bool) {
-	if (minReplicas != 0 && scaledToZeroCondition) || canScaleFromZero {
-		return true, false
-	}
-	return false, true
-}
-
-func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShared *autoscalingv2.HorizontalPodAutoscaler, key string) (retErr error) {
-	// actionLabel is used to report which actions this reconciliation has taken.
-	actionLabel := monitor.ActionLabelNone
-	start := time.Now()
-	defer func() {
-		errorLabel := monitor.ErrorLabelNone
-		if retErr != nil {
-			// In case of error, set "internal" as default.
-			errorLabel = monitor.ErrorLabelInternal
-		}
-		if errors.Is(retErr, errSpec) {
-			errorLabel = monitor.ErrorLabelSpec
-		}
-
-		a.monitor.ObserveReconciliationResult(actionLabel, errorLabel, time.Since(start))
-	}()
-
+func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShared *autoscalingv2.HorizontalPodAutoscaler, key string) error {
 	// make a copy so that we never mutate the shared informer cache (conversion can mutate the object)
 	hpa := hpaShared.DeepCopy()
 	hpaStatusOriginal := hpa.Status.DeepCopy()
@@ -800,7 +603,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
 			utilruntime.HandleError(err)
 		}
-		return fmt.Errorf("invalid API version in scale target reference: %v%w", err, errSpec)
+		return fmt.Errorf("invalid API version in scale target reference: %v", err)
 	}
 
 	targetGK := schema.GroupKind{
@@ -850,66 +653,31 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 	}
 
 	rescale := true
-	logger := klog.FromContext(ctx)
 
-	// Pre-compute scale-to-zero related conditions
-	scaleToZeroFeatureEnabled := utilfeature.DefaultFeatureGate.Enabled(features.HPAScaleToZero)
-	hasObjectOrExtMetrics := hasObjectOrExternalMetrics(hpa)
-	scaledToZeroCondition := scaleToZeroFeatureEnabled && getScaledToZeroConditionStatus(hpa)
-	canScaleFromZero := scaledToZeroCondition && hasObjectOrExtMetrics
-
-	needsMetricComputation := true
-
-	if currentReplicas == 0 {
-		var shouldDisable bool
-		needsMetricComputation, shouldDisable = a.shouldComputeMetricsForZeroReplicas(minReplicas, scaledToZeroCondition, canScaleFromZero)
-		if shouldDisable {
-			desiredReplicas = 0
-			rescale = false
-			setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "ScalingDisabled", "scaling is disabled since the replica count of the target is zero")
-			if !scaleToZeroFeatureEnabled {
-				removeCondition(hpa, autoscalingv2.ScaledToZero)
-			}
-		}
+	if scale.Spec.Replicas == 0 && minReplicas != 0 {
+		// Autoscaling is disabled for this resource
+		desiredReplicas = 0
+		rescale = false
+		setCondition(hpa, autoscalingv2.ScalingActive, v1.ConditionFalse, "ScalingDisabled", "scaling is disabled since the replica count of the target is zero")
 	} else if currentReplicas > hpa.Spec.MaxReplicas {
 		rescaleReason = "Current number of replicas above Spec.MaxReplicas"
 		desiredReplicas = hpa.Spec.MaxReplicas
-		needsMetricComputation = false
 	} else if currentReplicas < minReplicas {
 		rescaleReason = "Current number of replicas below Spec.MinReplicas"
 		desiredReplicas = minReplicas
-		needsMetricComputation = false
-	}
-
-	// Compute metrics and normalize desired replicas for cases that require metric-based scaling
-	if needsMetricComputation {
+	} else {
 		var metricTimestamp time.Time
 		metricDesiredReplicas, metricName, metricStatuses, metricTimestamp, err = a.computeReplicasForMetrics(ctx, hpa, scale, hpa.Spec.Metrics)
-		// computeReplicasForMetrics may return both non-zero metricDesiredReplicas and an error.
-		// That means some metrics still work and HPA should perform scaling based on them.
-		if err != nil && metricDesiredReplicas == -1 {
-			a.setCurrentReplicasAndMetricsInStatus(hpa, currentReplicas, metricStatuses)
+		if err != nil {
+			a.setCurrentReplicasInStatus(hpa, currentReplicas)
 			if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
 				utilruntime.HandleError(err)
 			}
 			a.eventRecorder.Event(hpa, v1.EventTypeWarning, "FailedComputeMetricsReplicas", err.Error())
 			return fmt.Errorf("failed to compute desired number of replicas based on listed metrics for %s: %v", reference, err)
 		}
-		if err != nil {
-			// We proceed to scaling, but return this error from reconcileAutoscaler() finally.
-			retErr = err
-		}
 
-		logMessage := "Proposing desired replicas"
-		if currentReplicas == 0 {
-			logMessage = "Proposing desired replicas from zero"
-		}
-		logger.V(4).Info(logMessage,
-			"desiredReplicas", metricDesiredReplicas,
-			"metric", metricName,
-			"tolerances", a.tolerancesForHpa(hpa),
-			"timestamp", metricTimestamp,
-			"scaleTarget", reference)
+		klog.V(4).Infof("proposing %v desired replicas (based on %s from %s) for %s", metricDesiredReplicas, metricName, metricTimestamp, reference)
 
 		rescaleMetric := ""
 		if metricDesiredReplicas > desiredReplicas {
@@ -927,103 +695,33 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		} else {
 			desiredReplicas = a.normalizeDesiredReplicasWithBehaviors(hpa, key, currentReplicas, desiredReplicas, minReplicas)
 		}
-		// Ensure we scale to at least minReplicas when scaling from zero with increased minReplicas
-		if currentReplicas == 0 && minReplicas != 0 && scaledToZeroCondition && desiredReplicas < minReplicas {
-			desiredReplicas = minReplicas
-			if rescaleReason == "" {
-				rescaleReason = "Current number of replicas below Spec.MinReplicas"
-			}
-		}
 		rescale = desiredReplicas != currentReplicas
 	}
+
 	if rescale {
-		err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			// On each retry, set the desired replicas on the scale object.
-			// A deep copy is not needed here as the 'scale' object was read
-			// directly from the API server and is not from a shared cache.
-			scale.Spec.Replicas = desiredReplicas
-
-			// Attempt to UPDATE the scale subresource.
-			_, updateErr := a.scaleNamespacer.Scales(hpa.Namespace).Update(ctx, targetGR, scale, metav1.UpdateOptions{})
-
-			if updateErr == nil {
-				return nil // Success
-			}
-
-			// If the update failed, get the latest version of the scale object to refresh the resource version for the next retry.
-			latestScale, getErr := a.scaleNamespacer.Scales(hpa.Namespace).Get(ctx, targetGR, hpa.Spec.ScaleTargetRef.Name, metav1.GetOptions{})
-			if getErr == nil {
-				// Update our scale object to the latest version for the next attempt.
-				scale = latestScale
-			} else {
-				utilruntime.HandleError(fmt.Errorf("error getting latest scale for %s during conflict retry: %w", reference, getErr))
-			}
-
-			// Return the original update error to be checked by RetryOnConflict.
-			return updateErr
-		})
-
+		scale.Spec.Replicas = desiredReplicas
+		_, err = a.scaleNamespacer.Scales(hpa.Namespace).Update(ctx, targetGR, scale, metav1.UpdateOptions{})
 		if err != nil {
-			// This block executes if retries were exhausted or a non-conflict error occurred.
 			a.eventRecorder.Eventf(hpa, v1.EventTypeWarning, "FailedRescale", "New size: %d; reason: %s; error: %v", desiredReplicas, rescaleReason, err.Error())
 			setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionFalse, "FailedUpdateScale", "the HPA controller was unable to update the target scale: %v", err)
-			a.setCurrentReplicasAndMetricsInStatus(hpa, currentReplicas, metricStatuses)
+			a.setCurrentReplicasInStatus(hpa, currentReplicas)
 			if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
 				utilruntime.HandleError(err)
 			}
 			return fmt.Errorf("failed to rescale %s: %v", reference, err)
 		}
-
-		// This block executes only on a successful rescale.
 		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionTrue, "SucceededRescale", "the HPA controller was able to update the target scale to %d", desiredReplicas)
 		a.eventRecorder.Eventf(hpa, v1.EventTypeNormal, "SuccessfulRescale", "New size: %d; reason: %s", desiredReplicas, rescaleReason)
 		a.storeScaleEvent(hpa.Spec.Behavior, key, currentReplicas, desiredReplicas)
-		logger.Info("Successfully rescaled",
-			"HPA", klog.KObj(hpa),
-			"currentReplicas", currentReplicas,
-			"desiredReplicas", desiredReplicas,
-			"reason", rescaleReason)
-
-		// Set ScaledToZero condition on every rescale so the condition is never stale.
-		if scaleToZeroFeatureEnabled {
-			if currentReplicas > 0 && desiredReplicas == 0 && minReplicas == 0 && hasObjectOrExtMetrics {
-				setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionTrue, "ScaledToZero", "the HPA controller scaled the workload to zero")
-			} else {
-				setCondition(hpa, autoscalingv2.ScaledToZero, v1.ConditionFalse, "NotScaledToZero", "the HPA controller did not scale the workload to zero")
-			}
-		} else {
-			removeCondition(hpa, autoscalingv2.ScaledToZero)
-		}
-
-		if desiredReplicas > currentReplicas {
-			actionLabel = monitor.ActionLabelScaleUp
-		} else {
-			actionLabel = monitor.ActionLabelScaleDown
-		}
+		klog.Infof("Successful rescale of %s, old size: %d, new size: %d, reason: %s",
+			hpa.Name, currentReplicas, desiredReplicas, rescaleReason)
 	} else {
-		lastScaleTime := ""
-		if hpa.Status.LastScaleTime != nil {
-			lastScaleTime = hpa.Status.LastScaleTime.String()
-		}
-		logger.V(4).Info("Decided not to scale",
-			"scaleTarget", reference,
-			"desiredReplicas", desiredReplicas,
-			"lastScaleTime", lastScaleTime)
+		klog.V(4).Infof("decided not to scale %s to %v (last scale time was %s)", reference, desiredReplicas, hpa.Status.LastScaleTime)
 		desiredReplicas = currentReplicas
 	}
 
 	a.setStatus(hpa, currentReplicas, desiredReplicas, metricStatuses, rescale)
-
-	// Monitor the desired replicas
-	a.monitor.ObserveDesiredReplicas(hpa.Namespace, hpa.Name, desiredReplicas)
-
-	err = a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa)
-	if err != nil {
-		// we can overwrite retErr in this case because it's an internal error.
-		return err
-	}
-
-	return retErr
+	return a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa)
 }
 
 // stabilizeRecommendation:
@@ -1063,12 +761,12 @@ func (a *HorizontalController) normalizeDesiredReplicas(hpa *autoscalingv2.Horiz
 		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionTrue, "ReadyForNewScale", "recommended size matches current size")
 	}
 
-	desiredReplicas, reason, message := convertDesiredReplicasWithRules(currentReplicas, stabilizedRecommendation, minReplicas, hpa.Spec.MaxReplicas)
+	desiredReplicas, condition, reason := convertDesiredReplicasWithRules(currentReplicas, stabilizedRecommendation, minReplicas, hpa.Spec.MaxReplicas)
 
 	if desiredReplicas == stabilizedRecommendation {
-		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionFalse, reason, "%s", message)
+		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionFalse, condition, reason)
 	} else {
-		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionTrue, reason, "%s", message)
+		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionTrue, condition, reason)
 	}
 
 	return desiredReplicas
@@ -1104,15 +802,15 @@ func (a *HorizontalController) normalizeDesiredReplicasWithBehaviors(hpa *autosc
 	normalizationArg.DesiredReplicas = stabilizedRecommendation
 	if stabilizedRecommendation != prenormalizedDesiredReplicas {
 		// "ScaleUpStabilized" || "ScaleDownStabilized"
-		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionTrue, reason, "%s", message)
+		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionTrue, reason, message)
 	} else {
 		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionTrue, "ReadyForNewScale", "recommended size matches current size")
 	}
 	desiredReplicas, reason, message := a.convertDesiredReplicasWithBehaviorRate(normalizationArg)
 	if desiredReplicas == stabilizedRecommendation {
-		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionFalse, reason, "%s", message)
+		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionFalse, reason, message)
 	} else {
-		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionTrue, reason, "%s", message)
+		setCondition(hpa, autoscalingv2.ScalingLimited, v1.ConditionTrue, reason, message)
 	}
 
 	return desiredReplicas
@@ -1388,10 +1086,10 @@ func calculateScaleUpLimitWithScalingRules(currentReplicas int32, scaleUpEvents,
 		return currentReplicas // Scaling is disabled
 	} else if *scalingRules.SelectPolicy == autoscalingv2.MinChangePolicySelect {
 		result = math.MaxInt32
-		selectPolicyFn = minInt32 // For scaling up, the lowest change ('min' policy) produces a minimum value
+		selectPolicyFn = min // For scaling up, the lowest change ('min' policy) produces a minimum value
 	} else {
 		result = math.MinInt32
-		selectPolicyFn = maxInt32 // Use the default policy otherwise to produce a highest possible change
+		selectPolicyFn = max // Use the default policy otherwise to produce a highest possible change
 	}
 	for _, policy := range scalingRules.Policies {
 		replicasAddedInCurrentPeriod := getReplicasChangePerPeriod(policy.PeriodSeconds, scaleUpEvents)
@@ -1417,10 +1115,10 @@ func calculateScaleDownLimitWithBehaviors(currentReplicas int32, scaleUpEvents, 
 		return currentReplicas // Scaling is disabled
 	} else if *scalingRules.SelectPolicy == autoscalingv2.MinChangePolicySelect {
 		result = math.MinInt32
-		selectPolicyFn = maxInt32 // For scaling down, the lowest change ('min' policy) produces a maximum value
+		selectPolicyFn = max // For scaling down, the lowest change ('min' policy) produces a maximum value
 	} else {
 		result = math.MaxInt32
-		selectPolicyFn = minInt32 // Use the default policy otherwise to produce a highest possible change
+		selectPolicyFn = min // Use the default policy otherwise to produce a highest possible change
 	}
 	for _, policy := range scalingRules.Policies {
 		replicasAddedInCurrentPeriod := getReplicasChangePerPeriod(policy.PeriodSeconds, scaleUpEvents)
@@ -1465,9 +1163,9 @@ func (a *HorizontalController) scaleForResourceMappings(ctx context.Context, nam
 	return nil, schema.GroupResource{}, firstErr
 }
 
-// setCurrentReplicasAndMetricsInStatus sets the current replica count and metrics in the status of the HPA.
-func (a *HorizontalController) setCurrentReplicasAndMetricsInStatus(hpa *autoscalingv2.HorizontalPodAutoscaler, currentReplicas int32, metricStatuses []autoscalingv2.MetricStatus) {
-	a.setStatus(hpa, currentReplicas, hpa.Status.DesiredReplicas, metricStatuses, false)
+// setCurrentReplicasInStatus sets the current replica count in the status of the HPA.
+func (a *HorizontalController) setCurrentReplicasInStatus(hpa *autoscalingv2.HorizontalPodAutoscaler, currentReplicas int32) {
+	a.setStatus(hpa, currentReplicas, hpa.Status.DesiredReplicas, hpa.Status.CurrentMetrics, false)
 }
 
 // setStatus recreates the status of the given HPA, updating the current and
@@ -1503,28 +1201,8 @@ func (a *HorizontalController) updateStatus(ctx context.Context, hpa *autoscalin
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "FailedUpdateStatus", err.Error())
 		return fmt.Errorf("failed to update status for %s: %v", hpa.Name, err)
 	}
-	logger := klog.FromContext(ctx)
-	logger.V(2).Info("Successfully updated status", "HPA", klog.KObj(hpa))
+	klog.V(2).Infof("Successfully updated status for %s", hpa.Name)
 	return nil
-}
-
-// tolerancesForHpa returns the metrics usage ratio tolerances for a given HPA.
-// It ignores configurable tolerances set in the HPA spec.behavior field if the
-// HPAConfigurableTolerance feature gate is disabled.
-func (a *HorizontalController) tolerancesForHpa(hpa *autoscalingv2.HorizontalPodAutoscaler) Tolerances {
-	t := Tolerances{a.tolerance, a.tolerance}
-	behavior := hpa.Spec.Behavior
-	allowConfigurableTolerances := utilfeature.DefaultFeatureGate.Enabled(features.HPAConfigurableTolerance)
-	if behavior == nil || !allowConfigurableTolerances {
-		return t
-	}
-	if behavior.ScaleDown != nil && behavior.ScaleDown.Tolerance != nil {
-		t.scaleDown = behavior.ScaleDown.Tolerance.AsApproximateFloat64()
-	}
-	if behavior.ScaleUp != nil && behavior.ScaleUp.Tolerance != nil {
-		t.scaleUp = behavior.ScaleUp.Tolerance.AsApproximateFloat64()
-	}
-	return t
 }
 
 // setCondition sets the specific condition type on the given HPA to the specified value with the given reason
@@ -1532,36 +1210,6 @@ func (a *HorizontalController) tolerancesForHpa(hpa *autoscalingv2.HorizontalPod
 // not present.
 func setCondition(hpa *autoscalingv2.HorizontalPodAutoscaler, conditionType autoscalingv2.HorizontalPodAutoscalerConditionType, status v1.ConditionStatus, reason, message string, args ...interface{}) {
 	hpa.Status.Conditions = setConditionInList(hpa.Status.Conditions, conditionType, status, reason, message, args...)
-}
-
-func removeCondition(hpa *autoscalingv2.HorizontalPodAutoscaler, conditionType autoscalingv2.HorizontalPodAutoscalerConditionType) {
-	filtered := hpa.Status.Conditions[:0]
-	for _, c := range hpa.Status.Conditions {
-		if c.Type != conditionType {
-			filtered = append(filtered, c)
-		}
-	}
-	hpa.Status.Conditions = filtered
-}
-
-// hasObjectOrExternalMetrics checks if the HPA has at least one object or external metric.
-func hasObjectOrExternalMetrics(hpa *autoscalingv2.HorizontalPodAutoscaler) bool {
-	for _, metric := range hpa.Spec.Metrics {
-		if metric.Type == autoscalingv2.ObjectMetricSourceType || metric.Type == autoscalingv2.ExternalMetricSourceType {
-			return true
-		}
-	}
-	return false
-}
-
-// getScaledToZeroConditionStatus returns true if the ScaledToZero condition exists and is True.
-func getScaledToZeroConditionStatus(hpa *autoscalingv2.HorizontalPodAutoscaler) bool {
-	for _, condition := range hpa.Status.Conditions {
-		if condition.Type == autoscalingv2.ScaledToZero {
-			return condition.Status == v1.ConditionTrue
-		}
-	}
-	return false
 }
 
 // setConditionInList sets the specific condition type on the given HPA to the specified value with the given
@@ -1596,12 +1244,16 @@ func setConditionInList(inputList []autoscalingv2.HorizontalPodAutoscalerConditi
 	return resList
 }
 
-// minInt32 is a wrapper around the min builtin to be used as a function value.
-func minInt32(a, b int32) int32 {
-	return min(a, b)
+func max(a, b int32) int32 {
+	if a >= b {
+		return a
+	}
+	return b
 }
 
-// maxInt32 is a wrapper around the max builtin to be used as a function value.
-func maxInt32(a, b int32) int32 {
-	return max(a, b)
+func min(a, b int32) int32 {
+	if a <= b {
+		return a
+	}
+	return b
 }

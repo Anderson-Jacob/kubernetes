@@ -19,8 +19,6 @@ package framework
 import (
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
-	"k8s.io/kubernetes/test/e2e/feature"
-	"k8s.io/kubernetes/test/e2e/framework"
 	e2evolume "k8s.io/kubernetes/test/e2e/framework/volume"
 )
 
@@ -60,10 +58,6 @@ var (
 	DynamicCreatedSnapshot TestSnapshotType = "DynamicSnapshot"
 	// PreprovisionedCreatedSnapshot represents a snapshot type for pre-provisioned snapshot
 	PreprovisionedCreatedSnapshot TestSnapshotType = "PreprovisionedSnapshot"
-	// VolumeGroupSnapshot represents a group snapshot type for dynamic created volumegroupsnapshot
-	VolumeGroupSnapshot TestSnapshotType = "VolumeGroupSnapshot"
-	// PreprovisionedCreatedVolumeGroupSnapshot represents a group snapshot type for pre-provisioned volumegroupsnapshot
-	PreprovisionedCreatedVolumeGroupSnapshot TestSnapshotType = "PreprovisionedVolumeGroupSnapshot"
 )
 
 // TestSnapshotDeletionPolicy represents the deletion policy of the snapshot class
@@ -83,7 +77,7 @@ func (t TestSnapshotDeletionPolicy) String() string {
 // TestPattern represents a combination of parameters to be tested in a TestSuite
 type TestPattern struct {
 	Name                   string                      // Name of TestPattern
-	TestTags               []interface{}               // additional parameters for framework.It, like framework.WithDisruptive()
+	FeatureTag             string                      // featureTag for the TestSuite
 	VolType                TestVolType                 // Volume type of the volume
 	FsType                 string                      // Fstype of the volume
 	VolMode                v1.PersistentVolumeMode     // PersistentVolumeMode of the volume
@@ -197,79 +191,78 @@ var (
 
 	// XfsInlineVolume is TestPattern for "Inline-volume (xfs)"
 	XfsInlineVolume = TestPattern{
-		Name:     "Inline-volume (xfs)",
-		VolType:  InlineVolume,
-		FsType:   "xfs",
-		TestTags: []interface{}{framework.WithSlow()},
+		Name:       "Inline-volume (xfs)",
+		VolType:    InlineVolume,
+		FsType:     "xfs",
+		FeatureTag: "[Slow]",
 	}
 	// XfsCSIEphemeralVolume is TestPattern for "CSI Ephemeral-volume (xfs)"
 	XfsCSIEphemeralVolume = TestPattern{
-		Name:     "CSI Ephemeral-volume (xfs)",
-		VolType:  CSIInlineVolume,
-		FsType:   "xfs",
-		TestTags: []interface{}{framework.WithSlow()},
+		Name:       "CSI Ephemeral-volume (xfs)",
+		VolType:    CSIInlineVolume,
+		FsType:     "xfs",
+		FeatureTag: "[Slow]",
 	}
 	// XfsGenericEphemeralVolume is TestPattern for "Generic Ephemeral-volume (xfs)"
 	XfsGenericEphemeralVolume = TestPattern{
-		Name:     "Generic Ephemeral-volume (xfs)",
-		VolType:  GenericEphemeralVolume,
-		FsType:   "xfs",
-		TestTags: []interface{}{framework.WithSlow()},
+		Name:       "Generic Ephemeral-volume (xfs)",
+		VolType:    GenericEphemeralVolume,
+		FsType:     "xfs",
+		FeatureTag: "[Slow]",
 	}
 	// XfsPreprovisionedPV is TestPattern for "Pre-provisioned PV (xfs)"
 	XfsPreprovisionedPV = TestPattern{
-		Name:     "Pre-provisioned PV (xfs)",
-		VolType:  PreprovisionedPV,
-		FsType:   "xfs",
-		TestTags: []interface{}{framework.WithSlow()},
+		Name:       "Pre-provisioned PV (xfs)",
+		VolType:    PreprovisionedPV,
+		FsType:     "xfs",
+		FeatureTag: "[Slow]",
 	}
 	// XfsDynamicPV is TestPattern for "Dynamic PV (xfs)"
 	XfsDynamicPV = TestPattern{
 		Name:                   "Dynamic PV (xfs)",
 		VolType:                DynamicPV,
 		FsType:                 "xfs",
-		TestTags:               []interface{}{framework.WithSlow()},
+		FeatureTag:             "[Slow]",
 		SnapshotType:           DynamicCreatedSnapshot,
 		SnapshotDeletionPolicy: DeleteSnapshot,
-		AllowExpansion:         true,
 	}
 
 	// Definitions for ntfs
 
 	// NtfsInlineVolume is TestPattern for "Inline-volume (ntfs)"
 	NtfsInlineVolume = TestPattern{
-		Name:     "Inline-volume (ntfs)",
-		VolType:  InlineVolume,
-		FsType:   "ntfs",
-		TestTags: []interface{}{feature.Windows},
+		Name:       "Inline-volume (ntfs)",
+		VolType:    InlineVolume,
+		FsType:     "ntfs",
+		FeatureTag: "[Feature:Windows]",
 	}
 	// NtfsCSIEphemeralVolume is TestPattern for "CSI Ephemeral-volume (ntfs)"
 	NtfsCSIEphemeralVolume = TestPattern{
-		Name:     "CSI Ephemeral-volume (ntfs) [alpha]",
-		VolType:  CSIInlineVolume,
-		FsType:   "ntfs",
-		TestTags: []interface{}{feature.Windows},
+		Name:       "CSI Ephemeral-volume (ntfs) [alpha]",
+		VolType:    CSIInlineVolume,
+		FsType:     "ntfs",
+		FeatureTag: "[Feature:Windows]",
 	}
 	// NtfsGenericEphemeralVolume is TestPattern for "Generic Ephemeral-volume (ntfs)"
 	NtfsGenericEphemeralVolume = TestPattern{
-		Name:     "Generic Ephemeral-volume (ntfs)",
-		VolType:  GenericEphemeralVolume,
-		FsType:   "ntfs",
-		TestTags: []interface{}{feature.Windows},
+		Name:       "Generic Ephemeral-volume (ntfs)",
+		VolType:    GenericEphemeralVolume,
+		FsType:     "ntfs",
+		FeatureTag: "[Feature:Windows]",
 	}
 	// NtfsPreprovisionedPV is TestPattern for "Pre-provisioned PV (ntfs)"
 	NtfsPreprovisionedPV = TestPattern{
-		Name:     "Pre-provisioned PV (ntfs)",
-		VolType:  PreprovisionedPV,
-		FsType:   "ntfs",
-		TestTags: []interface{}{feature.Windows},
+		Name:       "Pre-provisioned PV (ntfs)",
+		VolType:    PreprovisionedPV,
+		FsType:     "ntfs",
+		FeatureTag: "[Feature:Windows]",
 	}
 	// NtfsDynamicPV is TestPattern for "Dynamic PV (ntfs)"
 	NtfsDynamicPV = TestPattern{
 		Name:                   "Dynamic PV (ntfs)",
 		VolType:                DynamicPV,
 		FsType:                 "ntfs",
-		TestTags:               []interface{}{feature.Windows},
+		FeatureTag:             "[Feature:Windows]",
 		SnapshotDeletionPolicy: DeleteSnapshot,
 		SnapshotType:           DynamicCreatedSnapshot,
 	}
@@ -314,15 +307,6 @@ var (
 		AllowExpansion: true,
 	}
 
-	// Definition for snapshot metadata
-	SnapshotMetadata = TestPattern{
-		Name:                   "SnapshotMetadata",
-		VolType:                DynamicPV,
-		VolMode:                v1.PersistentVolumeBlock,
-		SnapshotType:           DynamicCreatedSnapshot,
-		SnapshotDeletionPolicy: DeleteSnapshot,
-	}
-
 	// Definitions for snapshot case
 
 	// DynamicSnapshotDelete is TestPattern for "Dynamic snapshot"
@@ -332,39 +316,6 @@ var (
 		SnapshotDeletionPolicy: DeleteSnapshot,
 		VolType:                DynamicPV,
 	}
-
-	// VolumeGroupSnapshotDelete is TestPattern for "VolumeGroupSnapshot"
-	VolumeGroupSnapshotDelete = TestPattern{
-		Name:                   " (delete policy)",
-		SnapshotType:           VolumeGroupSnapshot,
-		SnapshotDeletionPolicy: DeleteSnapshot,
-		VolType:                DynamicPV,
-	}
-
-	// VolumeGroupSnapshotRetain is TestPattern for "VolumeGroupSnapshot"
-	VolumeGroupSnapshotRetain = TestPattern{
-		Name:                   " (retain policy)",
-		SnapshotType:           VolumeGroupSnapshot,
-		SnapshotDeletionPolicy: RetainSnapshot,
-		VolType:                DynamicPV,
-	}
-
-	// PreprovisionedVolumeGroupSnapshotDelete is TestPattern for "Pre-provisioned VolumeGroupSnapshot"
-	PreprovisionedVolumeGroupSnapshotDelete = TestPattern{
-		Name:                   "Pre-provisioned VolumeGroupSnapshot (delete policy)",
-		SnapshotType:           PreprovisionedCreatedVolumeGroupSnapshot,
-		SnapshotDeletionPolicy: DeleteSnapshot,
-		VolType:                DynamicPV,
-	}
-
-	// PreprovisionedVolumeGroupSnapshotRetain is TestPattern for "Pre-provisioned VolumeGroupSnapshot"
-	PreprovisionedVolumeGroupSnapshotRetain = TestPattern{
-		Name:                   "Pre-provisioned VolumeGroupSnapshot (retain policy)",
-		SnapshotType:           PreprovisionedCreatedVolumeGroupSnapshot,
-		SnapshotDeletionPolicy: RetainSnapshot,
-		VolType:                DynamicPV,
-	}
-
 	// PreprovisionedSnapshotDelete is TestPattern for "Pre-provisioned snapshot"
 	PreprovisionedSnapshotDelete = TestPattern{
 		Name:                   "Pre-provisioned Snapshot (delete policy)",
@@ -394,7 +345,7 @@ var (
 		SnapshotDeletionPolicy: RetainSnapshot,
 		VolType:                DynamicPV,
 	}
-	// EphemeralSnapshotRetain is TestPattern for snapshotting of a generic ephemeral volume
+	// EphemeralSnapshotDelete is TestPattern for snapshotting of a generic ephemeral volume
 	// where snapshots are preserved.
 	EphemeralSnapshotRetain = TestPattern{
 		Name:                   "Ephemeral Snapshot (retain policy)",
@@ -418,7 +369,7 @@ var (
 		VolType:        DynamicPV,
 		AllowExpansion: true,
 		FsType:         "ntfs",
-		TestTags:       []interface{}{feature.Windows},
+		FeatureTag:     "[Feature:Windows]",
 	}
 
 	// BlockVolModeDynamicPVAllowExpansion is TestPattern for "Dynamic PV (block volmode)(allowExpansion)"

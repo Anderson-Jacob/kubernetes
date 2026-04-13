@@ -26,126 +26,84 @@ import (
 	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-	"k8s.io/kubernetes/pkg/features"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/runtimeclass"
 	rctest "k8s.io/kubernetes/pkg/kubelet/runtimeclass/testing"
-	"k8s.io/kubernetes/test/utils/ktesting"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
-
-const testPodLogsDirectory = "/var/log/pods"
-
-func TestGeneratePodSandboxConfig(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	_, _, m, err := createTestRuntimeManager(tCtx)
-	require.NoError(t, err)
-	pod := newTestPod()
-
-	expectedLogDirectory := filepath.Join(testPodLogsDirectory, pod.Namespace+"_"+pod.Name+"_12345678")
-	expectedLabels := map[string]string{
-		"io.kubernetes.pod.name":      pod.Name,
-		"io.kubernetes.pod.namespace": pod.Namespace,
-		"io.kubernetes.pod.uid":       string(pod.UID),
-	}
-	expectedMetadata := &runtimeapi.PodSandboxMetadata{
-		Name:      pod.Name,
-		Namespace: pod.Namespace,
-		Uid:       string(pod.UID),
-		Attempt:   uint32(1),
-	}
-	expectedPortMappings := []*runtimeapi.PortMapping{
-		{
-			HostPort: 8080,
-		},
-	}
-
-	podSandboxConfig, err := m.generatePodSandboxConfig(tCtx, pod, 1)
-	assert.NoError(t, err)
-	assert.Equal(t, expectedLabels, podSandboxConfig.Labels)
-	assert.Equal(t, expectedLogDirectory, podSandboxConfig.LogDirectory)
-	assert.Equal(t, expectedMetadata, podSandboxConfig.Metadata)
-	assert.Equal(t, expectedPortMappings, podSandboxConfig.PortMappings)
-}
 
 // TestCreatePodSandbox tests creating sandbox and its corresponding pod log directory.
 func TestCreatePodSandbox(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	fakeRuntime, _, m, err := createTestRuntimeManager(tCtx)
+	fakeRuntime, _, m, err := createTestRuntimeManager()
 	require.NoError(t, err)
 	pod := newTestPod()
 
 	fakeOS := m.osInterface.(*containertest.FakeOS)
 	fakeOS.MkdirAllFn = func(path string, perm os.FileMode) error {
 		// Check pod logs root directory is created.
-		assert.Equal(t, filepath.Join(testPodLogsDirectory, pod.Namespace+"_"+pod.Name+"_12345678"), path)
+		assert.Equal(t, filepath.Join(podLogsRootDirectory, pod.Namespace+"_"+pod.Name+"_12345678"), path)
 		assert.Equal(t, os.FileMode(0755), perm)
 		return nil
 	}
-	id, _, err := m.createPodSandbox(tCtx, pod, 1)
+	id, _, err := m.createPodSandbox(pod, 1)
 	assert.NoError(t, err)
 	assert.Contains(t, fakeRuntime.Called, "RunPodSandbox")
-	sandboxes, err := fakeRuntime.ListPodSandbox(tCtx, &runtimeapi.PodSandboxFilter{Id: id})
+	sandboxes, err := fakeRuntime.ListPodSandbox(&runtimeapi.PodSandboxFilter{Id: id})
 	assert.NoError(t, err)
-	assert.Len(t, sandboxes, 1)
-	assert.Equal(t, sandboxes[0].Id, fmt.Sprintf("%s_%s_%s_1", pod.Name, pod.Namespace, pod.UID))
-	assert.Equal(t, runtimeapi.PodSandboxState_SANDBOX_READY, sandboxes[0].State)
+	assert.Equal(t, len(sandboxes), 1)
+	// TODO Check pod sandbox configuration
 }
 
 func TestGeneratePodSandboxLinuxConfigSeccomp(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	_, _, m, err := createTestRuntimeManager(tCtx)
+	_, _, m, err := createTestRuntimeManager()
 	require.NoError(t, err)
 
 	tests := []struct {
 		description     string
 		pod             *v1.Pod
-		expectedProfile v1.SeccompProfileType
+		expectedProfile string
 	}{
 		{
 			description:     "no seccomp defined at pod level should return runtime/default",
 			pod:             newSeccompPod(nil, nil, "", "runtime/default"),
-			expectedProfile: v1.SeccompProfileTypeRuntimeDefault,
+			expectedProfile: "runtime/default",
 		},
 		{
 			description:     "seccomp field defined at pod level should not be honoured",
 			pod:             newSeccompPod(&v1.SeccompProfile{Type: v1.SeccompProfileTypeUnconfined}, nil, "", ""),
-			expectedProfile: v1.SeccompProfileTypeRuntimeDefault,
+			expectedProfile: "runtime/default",
 		},
 		{
 			description:     "seccomp field defined at container level should not be honoured",
 			pod:             newSeccompPod(nil, &v1.SeccompProfile{Type: v1.SeccompProfileTypeUnconfined}, "", ""),
-			expectedProfile: v1.SeccompProfileTypeRuntimeDefault,
+			expectedProfile: "runtime/default",
 		},
 		{
 			description:     "seccomp annotation defined at pod level should not be honoured",
 			pod:             newSeccompPod(nil, nil, "unconfined", ""),
-			expectedProfile: v1.SeccompProfileTypeRuntimeDefault,
+			expectedProfile: "runtime/default",
 		},
 		{
 			description:     "seccomp annotation defined at container level should not be honoured",
 			pod:             newSeccompPod(nil, nil, "", "unconfined"),
-			expectedProfile: v1.SeccompProfileTypeRuntimeDefault,
+			expectedProfile: "runtime/default",
 		},
 	}
 
 	for i, test := range tests {
-		config, _ := m.generatePodSandboxLinuxConfig(tCtx, test.pod)
-		actualProfile := config.SecurityContext.Seccomp.ProfileType.String()
-		assert.EqualValues(t, test.expectedProfile, actualProfile, "TestCase[%d]: %s", i, test.description)
+		config, _ := m.generatePodSandboxLinuxConfig(test.pod)
+		actualProfile := config.SecurityContext.SeccompProfilePath
+		assert.Equal(t, test.expectedProfile, actualProfile, "TestCase[%d]: %s", i, test.description)
 	}
 }
 
 // TestCreatePodSandbox_RuntimeClass tests creating sandbox with RuntimeClasses enabled.
 func TestCreatePodSandbox_RuntimeClass(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	rcm := runtimeclass.NewManager(rctest.NewPopulatedClient())
 	defer rctest.StartManagerSync(rcm)()
 
-	fakeRuntime, _, m, err := createTestRuntimeManager(tCtx)
+	fakeRuntime, _, m, err := createTestRuntimeManager()
 	require.NoError(t, err)
 	m.runtimeClassManager = rcm
 
@@ -155,8 +113,8 @@ func TestCreatePodSandbox_RuntimeClass(t *testing.T) {
 		expectError     bool
 	}{
 		"unspecified RuntimeClass": {rcn: nil, expectedHandler: ""},
-		"valid RuntimeClass":       {rcn: ptr.To(rctest.SandboxRuntimeClass), expectedHandler: rctest.SandboxRuntimeHandler},
-		"missing RuntimeClass":     {rcn: ptr.To("phantom"), expectError: true},
+		"valid RuntimeClass":       {rcn: pointer.StringPtr(rctest.SandboxRuntimeClass), expectedHandler: rctest.SandboxRuntimeHandler},
+		"missing RuntimeClass":     {rcn: pointer.StringPtr("phantom"), expectError: true},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -164,7 +122,7 @@ func TestCreatePodSandbox_RuntimeClass(t *testing.T) {
 			pod := newTestPod()
 			pod.Spec.RuntimeClassName = test.rcn
 
-			id, _, err := m.createPodSandbox(tCtx, pod, 1)
+			id, _, err := m.createPodSandbox(pod, 1)
 			if test.expectError {
 				assert.Error(t, err)
 			} else {
@@ -189,11 +147,6 @@ func newTestPod() *v1.Pod {
 					Name:            "foo",
 					Image:           "busybox",
 					ImagePullPolicy: v1.PullIfNotPresent,
-					Ports: []v1.ContainerPort{
-						{
-							HostPort: 8080,
-						},
-					},
 				},
 			},
 		},
@@ -215,9 +168,8 @@ func newSeccompPod(podFieldProfile, containerFieldProfile *v1.SeccompProfile, po
 	return pod
 }
 
-func TestGeneratePodSandboxWindowsConfig_HostProcess(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	_, _, m, err := createTestRuntimeManager(tCtx)
+func TestGeneratePodSandboxWindowsConfig(t *testing.T) {
+	_, _, m, err := createTestRuntimeManager()
 	require.NoError(t, err)
 
 	const containerName = "container"
@@ -384,14 +336,13 @@ func TestGeneratePodSandboxWindowsConfig_HostProcess(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsHostNetwork, false)
 			pod := &v1.Pod{}
 			pod.Spec = *testCase.podSpec
 
 			wc, err := m.generatePodSandboxWindowsConfig(pod)
 
-			assert.Equal(t, testCase.expectedWindowsConfig, wc)
-			assert.Equal(t, testCase.expectedError, err)
+			assert.Equal(t, wc, testCase.expectedWindowsConfig)
+			assert.Equal(t, err, testCase.expectedError)
 		})
 	}
 }

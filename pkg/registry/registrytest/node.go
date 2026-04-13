@@ -37,15 +37,21 @@ type NodeRegistry struct {
 }
 
 // MakeNodeList constructs api.NodeList from list of node names and a NodeResource.
-func MakeNodeList(nodes []string, nodeResources api.ResourceList) *api.NodeList {
+func MakeNodeList(nodes []string, nodeResources api.NodeResources) *api.NodeList {
 	list := api.NodeList{
 		Items: make([]api.Node, len(nodes)),
 	}
 	for i := range nodes {
 		list.Items[i].Name = nodes[i]
-		list.Items[i].Status.Capacity = nodeResources
+		list.Items[i].Status.Capacity = nodeResources.Capacity
 	}
 	return &list
+}
+
+func NewNodeRegistry(nodes []string, nodeResources api.NodeResources) *NodeRegistry {
+	return &NodeRegistry{
+		Nodes: *MakeNodeList(nodes, nodeResources),
+	}
 }
 
 func (r *NodeRegistry) SetError(err error) {

@@ -51,31 +51,7 @@
       "version": "versionValue",
       "resource": "resourceValue",
       "subresource": "subresourceValue",
-      "name": "nameValue",
-      "fieldSelector": {
-        "rawSelector": "rawSelectorValue",
-        "requirements": [
-          {
-            "key": "keyValue",
-            "operator": "operatorValue",
-            "values": [
-              "valuesValue"
-            ]
-          }
-        ]
-      },
-      "labelSelector": {
-        "rawSelector": "rawSelectorValue",
-        "requirements": [
-          {
-            "key": "keyValue",
-            "operator": "operatorValue",
-            "values": [
-              "valuesValue"
-            ]
-          }
-        ]
-      }
+      "name": "nameValue"
     },
     "nonResourceAttributes": {
       "path": "pathValue",

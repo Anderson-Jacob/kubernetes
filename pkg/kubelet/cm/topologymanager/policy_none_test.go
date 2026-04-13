@@ -18,8 +18,6 @@ package topologymanager
 
 import (
 	"testing"
-
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func TestPolicyNoneName(t *testing.T) {
@@ -103,11 +101,9 @@ func TestPolicyNoneMerge(t *testing.T) {
 		},
 	}
 
-	logger, _ := ktesting.NewTestContext(t)
-
 	for _, tc := range tcases {
 		policy := NewNonePolicy()
-		result, admit := policy.Merge(logger, tc.providersHints)
+		result, admit := policy.Merge(tc.providersHints)
 		if !result.IsEqual(tc.expectedHint) || admit != tc.expectedAdmit {
 			t.Errorf("Test Case: %s: Expected merge hint to be %v, got %v", tc.name, tc.expectedHint, result)
 		}

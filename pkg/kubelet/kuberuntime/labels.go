@@ -17,15 +17,14 @@ limitations under the License.
 package kuberuntime
 
 import (
-	"context"
 	"encoding/json"
 	"strconv"
 
 	v1 "k8s.io/api/core/v1"
 	kubetypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
-	"k8s.io/kubelet/pkg/types"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/types"
 )
 
 const (
@@ -105,8 +104,7 @@ func newContainerLabels(container *v1.Container, pod *v1.Pod) map[string]string 
 }
 
 // newContainerAnnotations creates container annotations from v1.Container and v1.Pod.
-func newContainerAnnotations(ctx context.Context, container *v1.Container, pod *v1.Pod, restartCount int, opts *kubecontainer.RunContainerOptions) map[string]string {
-	logger := klog.FromContext(ctx)
+func newContainerAnnotations(container *v1.Container, pod *v1.Pod, restartCount int, opts *kubecontainer.RunContainerOptions) map[string]string {
 	annotations := map[string]string{}
 
 	// Kubelet always overrides device plugin annotations if they are conflicting
@@ -130,7 +128,7 @@ func newContainerAnnotations(ctx context.Context, container *v1.Container, pod *
 		// Using json encoding so that the PreStop handler object is readable after writing as a label
 		rawPreStop, err := json.Marshal(container.Lifecycle.PreStop)
 		if err != nil {
-			logger.Error(err, "Unable to marshal lifecycle PreStop handler for container", "containerName", container.Name, "pod", klog.KObj(pod))
+			klog.ErrorS(err, "Unable to marshal lifecycle PreStop handler for container", "containerName", container.Name, "pod", klog.KObj(pod))
 		} else {
 			annotations[containerPreStopHandlerLabel] = string(rawPreStop)
 		}
@@ -139,7 +137,7 @@ func newContainerAnnotations(ctx context.Context, container *v1.Container, pod *
 	if len(container.Ports) > 0 {
 		rawContainerPorts, err := json.Marshal(container.Ports)
 		if err != nil {
-			logger.Error(err, "Unable to marshal container ports for container", "containerName", container.Name, "pod", klog.KObj(pod))
+			klog.ErrorS(err, "Unable to marshal container ports for container", "containerName", container.Name, "pod", klog.KObj(pod))
 		} else {
 			annotations[containerPortsLabel] = string(rawContainerPorts)
 		}
@@ -149,13 +147,12 @@ func newContainerAnnotations(ctx context.Context, container *v1.Container, pod *
 }
 
 // getPodSandboxInfoFromLabels gets labeledPodSandboxInfo from labels.
-func getPodSandboxInfoFromLabels(ctx context.Context, labels map[string]string) *labeledPodSandboxInfo {
-	logger := klog.FromContext(ctx)
+func getPodSandboxInfoFromLabels(labels map[string]string) *labeledPodSandboxInfo {
 	podSandboxInfo := &labeledPodSandboxInfo{
 		Labels:       make(map[string]string),
-		PodName:      getStringValueFromLabel(logger, labels, types.KubernetesPodNameLabel),
-		PodNamespace: getStringValueFromLabel(logger, labels, types.KubernetesPodNamespaceLabel),
-		PodUID:       kubetypes.UID(getStringValueFromLabel(logger, labels, types.KubernetesPodUIDLabel)),
+		PodName:      getStringValueFromLabel(labels, types.KubernetesPodNameLabel),
+		PodNamespace: getStringValueFromLabel(labels, types.KubernetesPodNamespaceLabel),
+		PodUID:       kubetypes.UID(getStringValueFromLabel(labels, types.KubernetesPodUIDLabel)),
 	}
 
 	// Remain only labels from v1.Pod
@@ -176,48 +173,46 @@ func getPodSandboxInfoFromAnnotations(annotations map[string]string) *annotatedP
 }
 
 // getContainerInfoFromLabels gets labeledContainerInfo from labels.
-func getContainerInfoFromLabels(ctx context.Context, labels map[string]string) *labeledContainerInfo {
-	logger := klog.FromContext(ctx)
+func getContainerInfoFromLabels(labels map[string]string) *labeledContainerInfo {
 	return &labeledContainerInfo{
-		PodName:       getStringValueFromLabel(logger, labels, types.KubernetesPodNameLabel),
-		PodNamespace:  getStringValueFromLabel(logger, labels, types.KubernetesPodNamespaceLabel),
-		PodUID:        kubetypes.UID(getStringValueFromLabel(logger, labels, types.KubernetesPodUIDLabel)),
-		ContainerName: getStringValueFromLabel(logger, labels, types.KubernetesContainerNameLabel),
+		PodName:       getStringValueFromLabel(labels, types.KubernetesPodNameLabel),
+		PodNamespace:  getStringValueFromLabel(labels, types.KubernetesPodNamespaceLabel),
+		PodUID:        kubetypes.UID(getStringValueFromLabel(labels, types.KubernetesPodUIDLabel)),
+		ContainerName: getStringValueFromLabel(labels, types.KubernetesContainerNameLabel),
 	}
 }
 
 // getContainerInfoFromAnnotations gets annotatedContainerInfo from annotations.
-func getContainerInfoFromAnnotations(ctx context.Context, annotations map[string]string) *annotatedContainerInfo {
-	logger := klog.FromContext(ctx)
+func getContainerInfoFromAnnotations(annotations map[string]string) *annotatedContainerInfo {
 	var err error
 	containerInfo := &annotatedContainerInfo{
-		TerminationMessagePath:   getStringValueFromLabel(logger, annotations, containerTerminationMessagePathLabel),
-		TerminationMessagePolicy: v1.TerminationMessagePolicy(getStringValueFromLabel(logger, annotations, containerTerminationMessagePolicyLabel)),
+		TerminationMessagePath:   getStringValueFromLabel(annotations, containerTerminationMessagePathLabel),
+		TerminationMessagePolicy: v1.TerminationMessagePolicy(getStringValueFromLabel(annotations, containerTerminationMessagePolicyLabel)),
 	}
 
-	if containerInfo.Hash, err = getUint64ValueFromLabel(ctx, annotations, containerHashLabel); err != nil {
-		logger.Error(err, "Unable to get label value from annotations", "label", containerHashLabel, "annotations", annotations)
+	if containerInfo.Hash, err = getUint64ValueFromLabel(annotations, containerHashLabel); err != nil {
+		klog.ErrorS(err, "Unable to get label value from annotations", "label", containerHashLabel, "annotations", annotations)
 	}
-	if containerInfo.RestartCount, err = getIntValueFromLabel(logger, annotations, containerRestartCountLabel); err != nil {
-		logger.Error(err, "Unable to get label value from annotations", "label", containerRestartCountLabel, "annotations", annotations)
+	if containerInfo.RestartCount, err = getIntValueFromLabel(annotations, containerRestartCountLabel); err != nil {
+		klog.ErrorS(err, "Unable to get label value from annotations", "label", containerRestartCountLabel, "annotations", annotations)
 	}
-	if containerInfo.PodDeletionGracePeriod, err = getInt64PointerFromLabel(logger, annotations, podDeletionGracePeriodLabel); err != nil {
-		logger.Error(err, "Unable to get label value from annotations", "label", podDeletionGracePeriodLabel, "annotations", annotations)
+	if containerInfo.PodDeletionGracePeriod, err = getInt64PointerFromLabel(annotations, podDeletionGracePeriodLabel); err != nil {
+		klog.ErrorS(err, "Unable to get label value from annotations", "label", podDeletionGracePeriodLabel, "annotations", annotations)
 	}
-	if containerInfo.PodTerminationGracePeriod, err = getInt64PointerFromLabel(logger, annotations, podTerminationGracePeriodLabel); err != nil {
-		logger.Error(err, "Unable to get label value from annotations", "label", podTerminationGracePeriodLabel, "annotations", annotations)
+	if containerInfo.PodTerminationGracePeriod, err = getInt64PointerFromLabel(annotations, podTerminationGracePeriodLabel); err != nil {
+		klog.ErrorS(err, "Unable to get label value from annotations", "label", podTerminationGracePeriodLabel, "annotations", annotations)
 	}
 
 	preStopHandler := &v1.LifecycleHandler{}
-	if found, err := getJSONObjectFromLabel(logger, annotations, containerPreStopHandlerLabel, preStopHandler); err != nil {
-		logger.Error(err, "Unable to get label value from annotations", "label", containerPreStopHandlerLabel, "annotations", annotations)
+	if found, err := getJSONObjectFromLabel(annotations, containerPreStopHandlerLabel, preStopHandler); err != nil {
+		klog.ErrorS(err, "Unable to get label value from annotations", "label", containerPreStopHandlerLabel, "annotations", annotations)
 	} else if found {
 		containerInfo.PreStopHandler = preStopHandler
 	}
 
 	containerPorts := []v1.ContainerPort{}
-	if found, err := getJSONObjectFromLabel(logger, annotations, containerPortsLabel, &containerPorts); err != nil {
-		logger.Error(err, "Unable to get label value from annotations", "label", containerPortsLabel, "annotations", annotations)
+	if found, err := getJSONObjectFromLabel(annotations, containerPortsLabel, &containerPorts); err != nil {
+		klog.ErrorS(err, "Unable to get label value from annotations", "label", containerPortsLabel, "annotations", annotations)
 	} else if found {
 		containerInfo.ContainerPorts = containerPorts
 	}
@@ -225,17 +220,17 @@ func getContainerInfoFromAnnotations(ctx context.Context, annotations map[string
 	return containerInfo
 }
 
-func getStringValueFromLabel(logger klog.Logger, labels map[string]string, label string) string {
+func getStringValueFromLabel(labels map[string]string, label string) string {
 	if value, found := labels[label]; found {
 		return value
 	}
 	// Do not report error, because there should be many old containers without label now.
-	logger.V(3).Info("Container doesn't have requested label, it may be an old or invalid container", "label", label)
+	klog.V(3).InfoS("Container doesn't have requested label, it may be an old or invalid container", "label", label)
 	// Return empty string "" for these containers, the caller will get value by other ways.
 	return ""
 }
 
-func getIntValueFromLabel(logger klog.Logger, labels map[string]string, label string) (int, error) {
+func getIntValueFromLabel(labels map[string]string, label string) (int, error) {
 	if strValue, found := labels[label]; found {
 		intValue, err := strconv.Atoi(strValue)
 		if err != nil {
@@ -245,13 +240,12 @@ func getIntValueFromLabel(logger klog.Logger, labels map[string]string, label st
 		return intValue, nil
 	}
 	// Do not report error, because there should be many old containers without label now.
-	logger.V(3).Info("Container doesn't have requested label, it may be an old or invalid container", "label", label)
+	klog.V(3).InfoS("Container doesn't have requested label, it may be an old or invalid container", "label", label)
 	// Just set the value to 0
 	return 0, nil
 }
 
-func getUint64ValueFromLabel(ctx context.Context, labels map[string]string, label string) (uint64, error) {
-	logger := klog.FromContext(ctx)
+func getUint64ValueFromLabel(labels map[string]string, label string) (uint64, error) {
 	if strValue, found := labels[label]; found {
 		intValue, err := strconv.ParseUint(strValue, 16, 64)
 		if err != nil {
@@ -261,12 +255,12 @@ func getUint64ValueFromLabel(ctx context.Context, labels map[string]string, labe
 		return intValue, nil
 	}
 	// Do not report error, because there should be many old containers without label now.
-	logger.V(3).Info("Container doesn't have requested label, it may be an old or invalid container", "label", label)
+	klog.V(3).InfoS("Container doesn't have requested label, it may be an old or invalid container", "label", label)
 	// Just set the value to 0
 	return 0, nil
 }
 
-func getInt64PointerFromLabel(logger klog.Logger, labels map[string]string, label string) (*int64, error) {
+func getInt64PointerFromLabel(labels map[string]string, label string) (*int64, error) {
 	if strValue, found := labels[label]; found {
 		int64Value, err := strconv.ParseInt(strValue, 10, 64)
 		if err != nil {
@@ -275,17 +269,15 @@ func getInt64PointerFromLabel(logger klog.Logger, labels map[string]string, labe
 		return &int64Value, nil
 	}
 	// If the label is not found, return pointer nil.
-	logger.V(4).Info("Label not found", "label", label)
 	return nil, nil
 }
 
 // getJSONObjectFromLabel returns a bool value indicating whether an object is found.
-func getJSONObjectFromLabel(logger klog.Logger, labels map[string]string, label string, value interface{}) (bool, error) {
+func getJSONObjectFromLabel(labels map[string]string, label string, value interface{}) (bool, error) {
 	if strValue, found := labels[label]; found {
 		err := json.Unmarshal([]byte(strValue), value)
 		return found, err
 	}
 	// If the label is not found, return not found.
-	logger.V(4).Info("Label not found", "label", label)
 	return false, nil
 }

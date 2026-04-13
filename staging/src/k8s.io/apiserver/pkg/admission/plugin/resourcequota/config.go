@@ -19,6 +19,7 @@ package resourcequota
 import (
 	"fmt"
 	"io"
+	"io/ioutil"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
@@ -29,7 +30,7 @@ import (
 
 var (
 	scheme = runtime.NewScheme()
-	codecs = serializer.NewCodecFactory(scheme, serializer.EnableStrict)
+	codecs = serializer.NewCodecFactory(scheme)
 )
 
 func init() {
@@ -49,7 +50,7 @@ func LoadConfiguration(config io.Reader) (*resourcequotaapi.Configuration, error
 		return internalConfig, nil
 	}
 	// we have a config so parse it.
-	data, err := io.ReadAll(config)
+	data, err := ioutil.ReadAll(config)
 	if err != nil {
 		return nil, err
 	}

@@ -2,17 +2,16 @@
 
 approvers:
   - deads2k
+  - lavalamp
   - liggitt
   - sttts
-  - jpbetz
 reviewers:
   - deads2k
+  - lavalamp
   - liggitt
   - sttts
   - cheftako
-  - jpbetz
+  - logicalhan
 labels:
   - sig/api-machinery
   - area/apiserver
-emeritus_approvers:
-  - lavalamp

@@ -39,9 +39,9 @@ func TestPolicyBestEffortCanAdmitPodResult(t *testing.T) {
 	}
 
 	for _, tc := range tcases {
-		numaInfo := commonNUMAInfoTwoNodes()
-		policy := &bestEffortPolicy{numaInfo: numaInfo}
-		result := policy.canAdmitPodResult(&tc.hint)
+		numaNodes := []int{0, 1}
+		policy := NewBestEffortPolicy(numaNodes)
+		result := policy.(*bestEffortPolicy).canAdmitPodResult(&tc.hint)
 
 		if result != tc.expected {
 			t.Errorf("Expected result to be %t, got %t", tc.expected, result)
@@ -50,26 +50,11 @@ func TestPolicyBestEffortCanAdmitPodResult(t *testing.T) {
 }
 
 func TestPolicyBestEffortMerge(t *testing.T) {
-	numaInfo := commonNUMAInfoFourNodes()
-	policy := &bestEffortPolicy{numaInfo: numaInfo}
+	numaNodes := []int{0, 1, 2, 3}
+	policy := NewBestEffortPolicy(numaNodes)
 
-	tcases := commonPolicyMergeTestCases(numaInfo.Nodes)
-	tcases = append(tcases, policy.mergeTestCases(numaInfo.Nodes)...)
-	tcases = append(tcases, policy.mergeTestCasesNoPolicies(numaInfo.Nodes)...)
-
-	testPolicyMerge(policy, tcases, t)
-}
-
-func TestPolicyBestEffortMergeClosestNUMA(t *testing.T) {
-	numaInfo := commonNUMAInfoEightNodes()
-	opts := PolicyOptions{
-		PreferClosestNUMA: true,
-	}
-	policy := &bestEffortPolicy{numaInfo: numaInfo, opts: opts}
-
-	tcases := commonPolicyMergeTestCases(numaInfo.Nodes)
-	tcases = append(tcases, policy.mergeTestCases(numaInfo.Nodes)...)
-	tcases = append(tcases, policy.mergeTestCasesClosestNUMA(numaInfo.Nodes)...)
+	tcases := commonPolicyMergeTestCases(numaNodes)
+	tcases = append(tcases, policy.(*bestEffortPolicy).mergeTestCases(numaNodes)...)
 
 	testPolicyMerge(policy, tcases, t)
 }

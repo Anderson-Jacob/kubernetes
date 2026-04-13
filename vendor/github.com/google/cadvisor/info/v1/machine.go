@@ -44,7 +44,6 @@ type Node struct {
 	HugePages []HugePagesInfo `json:"hugepages"`
 	Cores     []Core          `json:"cores"`
 	Caches    []Cache         `json:"caches"`
-	Distances []uint64        `json:"distances"`
 }
 
 type Core struct {
@@ -53,8 +52,6 @@ type Core struct {
 	Caches       []Cache `json:"caches"`
 	UncoreCaches []Cache `json:"uncore_caches"`
 	SocketID     int     `json:"socket_id"`
-	BookID       string  `json:"book_id,omitempty"`
-	DrawerID     string  `json:"drawer_id,omitempty"`
 }
 
 type Cache struct {
@@ -193,20 +190,11 @@ type MachineInfo struct {
 	// The number of cpu sockets in this machine.
 	NumSockets int `json:"num_sockets"`
 
-	// The number of cpu books in this machine.
-	NumBooks int `json:"num_books,omitempty"`
-
-	// The number of cpu drawers in this machine.
-	NumDrawers int `json:"num_drawers,omitempty"`
-
 	// Maximum clock speed for the cores, in KHz.
 	CpuFrequency uint64 `json:"cpu_frequency_khz"`
 
 	// The amount of memory (in bytes) in this machine
 	MemoryCapacity uint64 `json:"memory_capacity"`
-
-	// The amount of swap (in bytes) in this machine
-	SwapCapacity uint64 `json:"swap_capacity"`
 
 	// Memory capacity and number of DIMMs by memory type
 	MemoryByType map[string]*MemoryInfo `json:"memory_by_type"`
@@ -269,11 +257,8 @@ func (m *MachineInfo) Clone() *MachineInfo {
 		NumCores:         m.NumCores,
 		NumPhysicalCores: m.NumPhysicalCores,
 		NumSockets:       m.NumSockets,
-		NumBooks:         m.NumBooks,
-		NumDrawers:       m.NumDrawers,
 		CpuFrequency:     m.CpuFrequency,
 		MemoryCapacity:   m.MemoryCapacity,
-		SwapCapacity:     m.SwapCapacity,
 		MemoryByType:     memoryByType,
 		NVMInfo:          m.NVMInfo,
 		HugePages:        m.HugePages,

@@ -13,17 +13,18 @@
 // limitations under the License.
 
 //go:build freebsd || darwin || linux
+// +build freebsd darwin linux
 
 package machine
 
 import (
 	"fmt"
+	"io/ioutil"
 	"os"
+	"os/exec"
 	"regexp"
 	"runtime"
 	"strings"
-
-	"golang.org/x/sys/unix"
 )
 
 var rex = regexp.MustCompile("(PRETTY_NAME)=(.*)")
@@ -31,17 +32,17 @@ var rex = regexp.MustCompile("(PRETTY_NAME)=(.*)")
 // getOperatingSystem gets the name of the current operating system.
 func getOperatingSystem() (string, error) {
 	if runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" {
-		uname := unix.Utsname{}
-		err := unix.Uname(&uname)
+		cmd := exec.Command("uname", "-s")
+		osName, err := cmd.Output()
 		if err != nil {
 			return "", err
 		}
-		return unix.ByteSliceToString(uname.Sysname[:]), nil
+		return string(osName), nil
 	}
-	bytes, err := os.ReadFile("/etc/os-release")
+	bytes, err := ioutil.ReadFile("/etc/os-release")
 	if err != nil && os.IsNotExist(err) {
 		// /usr/lib/os-release in stateless systems like Clear Linux
-		bytes, err = os.ReadFile("/usr/lib/os-release")
+		bytes, err = ioutil.ReadFile("/usr/lib/os-release")
 	}
 	if err != nil {
 		return "", fmt.Errorf("error opening file : %v", err)

@@ -20,66 +20,64 @@ import (
 	"context"
 	"fmt"
 	"net"
-	"testing"
+	"os"
 	"time"
 
 	"github.com/spf13/pflag"
 
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilcompatibility "k8s.io/apiserver/pkg/util/compatibility"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes"
-	"k8s.io/component-base/compatibility"
-	"k8s.io/component-base/configz"
-	"k8s.io/component-base/featuregate"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	logsapi "k8s.io/component-base/logs/api/v1"
-	"k8s.io/klog/v2"
+	restclient "k8s.io/client-go/rest"
 	"k8s.io/kubernetes/cmd/kube-controller-manager/app"
 	kubecontrollerconfig "k8s.io/kubernetes/cmd/kube-controller-manager/app/config"
 	"k8s.io/kubernetes/cmd/kube-controller-manager/app/options"
-)
 
-func init() {
-	// If instantiated more than once or together with other servers, the
-	// servers would try to modify the global logging state. This must get
-	// ignored during testing.
-	logsapi.ReapplyHandling = logsapi.ReapplyHandlingIgnoreUnchanged
-}
+	"k8s.io/klog/v2"
+)
 
 // TearDownFunc is to be called to tear down a test server.
 type TearDownFunc func()
 
 // TestServer return values supplied by kube-test-ApiServer
 type TestServer struct {
-	Options    *options.KubeControllerManagerOptions
-	Config     *kubecontrollerconfig.Config
-	TearDownFn TearDownFunc // TearDown function
-	TmpDir     string       // Temp Dir used, by the apiserver
+	LoopbackClientConfig *restclient.Config // Rest client config using the magic token
+	Options              *options.KubeControllerManagerOptions
+	Config               *kubecontrollerconfig.Config
+	TearDownFn           TearDownFunc // TearDown function
+	TmpDir               string       // Temp Dir used, by the apiserver
+}
+
+// Logger allows t.Testing and b.Testing to be passed to StartTestServer and StartTestServerOrDie
+type Logger interface {
+	Errorf(format string, args ...interface{})
+	Fatalf(format string, args ...interface{})
+	Logf(format string, args ...interface{})
 }
 
 // StartTestServer starts a kube-controller-manager. A rest client config and a tear-down func,
 // and location of the tmpdir are returned.
 //
 // Note: we return a tear-down func instead of a stop channel because the later will leak temporary
-// files that because Golang testing's call to os.Exit will not give a stop channel go routine
-// enough time to remove temporary files.
-func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (result TestServer, err error) {
-	logger := klog.FromContext(ctx)
-	ctx, cancel := context.WithCancel(ctx)
+//
+//	files that because Golang testing's call to os.Exit will not give a stop channel go routine
+//	enough time to remove temporary files.
+func StartTestServer(t Logger, customFlags []string) (result TestServer, err error) {
+	stopCh := make(chan struct{})
 	var errCh chan error
 	tearDown := func() {
-		cancel()
+		close(stopCh)
 
 		// If the kube-controller-manager was started, let's wait for
-		// it to shutdown cleanly.
+		// it to shutdown clearly.
 		if errCh != nil {
 			err, ok := <-errCh
 			if ok && err != nil {
-				logger.Error(err, "Failed to shutdown test server cleanly")
+				klog.Errorf("Failed to shutdown test server clearly: %v", err)
 			}
 		}
-		configz.Delete(app.ConfigzName)
+		if len(result.TmpDir) != 0 {
+			os.RemoveAll(result.TmpDir)
+		}
 	}
 	defer func() {
 		if result.TearDownFn == nil {
@@ -87,7 +85,10 @@ func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (r
 		}
 	}()
 
-	result.TmpDir = t.TempDir()
+	result.TmpDir, err = os.MkdirTemp("", "kube-controller-manager")
+	if err != nil {
+		return result, fmt.Errorf("failed to create temp dir: %v", err)
+	}
 
 	fs := pflag.NewFlagSet("test", pflag.PanicOnError)
 
@@ -95,42 +96,12 @@ func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (r
 	if err != nil {
 		return TestServer{}, err
 	}
-	// set up new instance of ComponentGlobalsRegistry instead of using the DefaultComponentGlobalsRegistry to avoid contention in parallel tests.
-	featureGate := utilfeature.DefaultMutableFeatureGate.DeepCopy()
-	effectiveVersion := utilcompatibility.DefaultKubeEffectiveVersionForTest()
-	effectiveVersion.SetEmulationVersion(featureGate.EmulationVersion())
-	effectiveVersion.SetMinCompatibilityVersion(featureGate.MinCompatibilityVersion())
-	componentGlobalsRegistry := compatibility.NewComponentGlobalsRegistry()
-	if err := componentGlobalsRegistry.Register(compatibility.DefaultKubeComponent, effectiveVersion, featureGate); err != nil {
-		return result, err
-	}
-	s.ComponentGlobalsRegistry = componentGlobalsRegistry
-
-	all, disabled, aliases := app.KnownControllers(), app.ControllersDisabledByDefault(), app.ControllerAliases()
-	namedFlagSets := s.Flags(all, disabled, aliases)
+	all, disabled := app.KnownControllers(), app.ControllersDisabledByDefault.List()
+	namedFlagSets := s.Flags(all, disabled)
 	for _, f := range namedFlagSets.FlagSets {
 		fs.AddFlagSet(f)
 	}
 	fs.Parse(customFlags)
-	s.ParsedFlags = &namedFlagSets
-
-	if err := s.ComponentGlobalsRegistry.Set(); err != nil {
-		return result, err
-	}
-	// If the local ComponentGlobalsRegistry is changed by the flags,
-	// we need to copy the new feature values back to the DefaultFeatureGate because most feature checks still use the DefaultFeatureGate.
-	if !featureGate.EmulationVersion().EqualTo(utilfeature.DefaultMutableFeatureGate.EmulationVersion()) || !featureGate.MinCompatibilityVersion().EqualTo(utilfeature.DefaultMutableFeatureGate.MinCompatibilityVersion()) {
-		featuregatetesting.SetFeatureGateVersionsDuringTest(t, utilfeature.DefaultMutableFeatureGate, effectiveVersion.EmulationVersion(), effectiveVersion.MinCompatibilityVersion())
-	}
-	featureOverrides := map[featuregate.Feature]bool{}
-	for f := range utilfeature.DefaultMutableFeatureGate.GetAll() {
-		if featureGate.Enabled(f) != utilfeature.DefaultFeatureGate.Enabled(f) {
-			featureOverrides[f] = featureGate.Enabled(f)
-		}
-	}
-	if len(featureOverrides) > 0 {
-		featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featureOverrides)
-	}
 
 	if s.SecureServing.BindPort != 0 {
 		s.SecureServing.Listener, s.SecureServing.BindPort, err = createListenerOnFreePort()
@@ -139,32 +110,30 @@ func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (r
 		}
 		s.SecureServing.ServerCert.CertDirectory = result.TmpDir
 
-		logger.Info("kube-controller-manager will listen securely", "port", s.SecureServing.BindPort)
+		t.Logf("kube-controller-manager will listen securely on port %d...", s.SecureServing.BindPort)
 	}
 
-	config, err := s.Config(ctx, all, disabled, aliases)
+	config, err := s.Config(all, disabled)
 	if err != nil {
 		return result, fmt.Errorf("failed to create config from options: %v", err)
 	}
 
 	errCh = make(chan error)
-	go func(ctx context.Context) {
+	go func(stopCh <-chan struct{}) {
 		defer close(errCh)
 
-		if err := app.Run(ctx, config.Complete()); err != nil {
+		if err := app.Run(config.Complete(), stopCh); err != nil {
 			errCh <- err
 		}
-	}(ctx)
+	}(stopCh)
 
-	logger.Info("Waiting for /healthz to be ok...")
-	client, err := kubernetes.NewForConfig(config.Kubeconfig)
+	t.Logf("Waiting for /healthz to be ok...")
+	client, err := kubernetes.NewForConfig(config.LoopbackClientConfig)
 	if err != nil {
 		return result, fmt.Errorf("failed to create a client: %v", err)
 	}
-	err = wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 30*time.Second, false, func(ctx context.Context) (bool, error) {
+	err = wait.Poll(100*time.Millisecond, 30*time.Second, func() (bool, error) {
 		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
 		case err := <-errCh:
 			return false, err
 		default:
@@ -183,6 +152,7 @@ func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (r
 	}
 
 	// from here the caller must call tearDown
+	result.LoopbackClientConfig = config.LoopbackClientConfig
 	result.Options = s
 	result.Config = config
 	result.TearDownFn = tearDown
@@ -191,12 +161,14 @@ func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (r
 }
 
 // StartTestServerOrDie calls StartTestServer t.Fatal if it does not succeed.
-func StartTestServerOrDie(t *testing.T, ctx context.Context, flags []string) *TestServer {
-	result, err := StartTestServer(t, ctx, flags)
-	if err != nil {
-		t.Fatalf("failed to launch server: %v", err)
+func StartTestServerOrDie(t Logger, flags []string) *TestServer {
+	result, err := StartTestServer(t, flags)
+	if err == nil {
+		return &result
 	}
-	return &result
+
+	t.Fatalf("failed to launch server: %v", err)
+	return nil
 }
 
 func createListenerOnFreePort() (net.Listener, int, error) {

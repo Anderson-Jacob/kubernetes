@@ -28,8 +28,6 @@ import (
 
 	csipbv1 "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/stretchr/testify/assert"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 
 	api "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -68,10 +66,10 @@ func newFakeCsiDriverClientWithVolumeStats(t *testing.T, volumeStatsSet bool) *f
 	}
 }
 
-func newFakeCsiDriverClientWithVolumeStatsAndCondition(t *testing.T, volumeStatsSet, volumeConditionSet, setVolumeStat, setVolumeCondition bool) *fakeCsiDriverClient {
+func newFakeCsiDriverClientWithVolumeStatsAndCondition(t *testing.T, volumeStatsSet, volumeConditionSet bool) *fakeCsiDriverClient {
 	return &fakeCsiDriverClient{
 		t:          t,
-		nodeClient: fake.NewNodeClientWithVolumeStatsAndCondition(volumeStatsSet, volumeConditionSet, setVolumeStat, setVolumeCondition),
+		nodeClient: fake.NewNodeClientWithVolumeStatsAndCondition(volumeStatsSet, volumeConditionSet),
 	}
 }
 
@@ -102,21 +100,16 @@ func (c *fakeCsiDriverClient) NodeGetVolumeStats(ctx context.Context, volID stri
 		VolumeId:   volID,
 		VolumePath: targetPath,
 	}
-	fakeResp := &csipbv1.NodeGetVolumeStatsResponse{}
-	if c.nodeClient.SetVolumeStats {
-		fakeResp = getRawVolumeInfo()
-	}
-	if c.nodeClient.SetVolumecondition {
-		fakeResp.VolumeCondition = &csipbv1.VolumeCondition{
-			Abnormal: true,
-			Message:  "Volume is abnormal",
-		}
-	}
-	c.nodeClient.SetNodeVolumeStatsResp(fakeResp)
 
+	c.nodeClient.SetNodeVolumeStatsResp(getRawVolumeInfo())
 	resp, err := c.nodeClient.NodeGetVolumeStats(ctx, req)
 	if err != nil {
 		return nil, err
+	}
+
+	usages := resp.GetUsage()
+	if usages == nil {
+		return nil, nil
 	}
 
 	metrics := &volume.Metrics{}
@@ -131,10 +124,6 @@ func (c *fakeCsiDriverClient) NodeGetVolumeStats(ctx context.Context, volID stri
 		metrics.Abnormal, metrics.Message = &abnormal, &message
 	}
 
-	usages := resp.GetUsage()
-	if !isSupportNodeVolumeCondition && usages == nil {
-		return nil, errors.New("volume usage is nil")
-	}
 	for _, usage := range usages {
 		if usage == nil {
 			continue
@@ -388,8 +377,8 @@ func setupClientWithExpansion(t *testing.T, stageUnstageSet bool, expansionSet b
 	return newFakeCsiDriverClientWithExpansion(t, stageUnstageSet, expansionSet)
 }
 
-func setupClientWithVolumeStatsAndCondition(t *testing.T, volumeStatsSet, volumeConditionSet, setVolumeStat, setVolumecondition bool) csiClient {
-	return newFakeCsiDriverClientWithVolumeStatsAndCondition(t, volumeStatsSet, volumeConditionSet, setVolumeStat, setVolumecondition)
+func setupClientWithVolumeStatsAndCondition(t *testing.T, volumeStatsSet, volumeConditionSet bool) csiClient {
+	return newFakeCsiDriverClientWithVolumeStatsAndCondition(t, volumeStatsSet, volumeConditionSet)
 }
 
 func setupClientWithVolumeStats(t *testing.T, volumeStatsSet bool) csiClient {
@@ -700,27 +689,6 @@ func TestClientNodeUnstageVolume(t *testing.T) {
 	}
 }
 
-func TestNodeSupportsStageUnstageReturnNewUncertainProgressError(t *testing.T) {
-	fakeCloser := fake.NewCloser(t)
-	client := &csiDriverClient{
-		driverName: "Fake Driver Name",
-		nodeV1ClientCreator: func(addr csiAddr, m *MetricsManager) (csipbv1.NodeClient, io.Closer, error) {
-			nodeClient := fake.NewNodeClient(true)
-			nodeClient.SetGetCapabilitiesErr(status.Errorf(codes.Unavailable, "connection error"))
-			return nodeClient, fakeCloser, nil
-		},
-	}
-
-	_, err := client.NodeSupportsStageUnstage(context.Background())
-
-	uncertainProgressError := volumetypes.IsUncertainProgressError(err)
-	if !uncertainProgressError {
-		t.Errorf("Expected IsUncertainProgressError to be true, got %v", uncertainProgressError)
-	}
-
-	fakeCloser.Check()
-}
-
 func TestClientNodeSupportsStageUnstage(t *testing.T) {
 	testClientNodeSupportsCapabilities(t,
 		func(client *csiDriverClient) (bool, error) {
@@ -866,22 +834,18 @@ type VolumeStatsOptions struct {
 }
 
 func TestVolumeHealthEnable(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, true)
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, true)()
 	spec := volume.NewSpecFromPersistentVolume(makeTestPV("test-pv", 10, "metrics", "test-vol"), false)
 	tests := []struct {
 		name               string
 		volumeStatsSet     bool
-		setVolumeStat      bool
-		setVolumecondition bool
 		volumeConditionSet bool
 		volumeData         VolumeStatsOptions
 		success            bool
 	}{
 		{
-			name:               "when nodeVolumeStats=on, volumeStatsSet=on, setVolumeStat=on, volumeCondition=on, setVolumecondition=on",
+			name:               "when nodeVolumeStats=on, VolumeID=on, DeviceMountPath=on, VolumeCondition=on",
 			volumeStatsSet:     true,
-			setVolumeStat:      true,
-			setVolumecondition: true,
 			volumeConditionSet: true,
 			volumeData: VolumeStatsOptions{
 				VolumeSpec:      spec,
@@ -891,10 +855,8 @@ func TestVolumeHealthEnable(t *testing.T) {
 			success: true,
 		},
 		{
-			name:               "when nodeVolumeStats=on, volumeStatsSet=on, setVolumeStat=on, volumeCondition=off, setVolumecondition=off",
+			name:               "when nodeVolumeStats=on, VolumeID=on, DeviceMountPath=on, VolumeCondition=off",
 			volumeStatsSet:     true,
-			setVolumeStat:      true,
-			setVolumecondition: false,
 			volumeConditionSet: false,
 			volumeData: VolumeStatsOptions{
 				VolumeSpec:      spec,
@@ -902,30 +864,6 @@ func TestVolumeHealthEnable(t *testing.T) {
 				DeviceMountPath: "/foo/bar",
 			},
 			success: true,
-		},
-		{
-			name:               "when nodeVolumeStats=on, volumeStatsSet=off, setVolumeStat=off, volumeCondition=on, setVolumecondition=on",
-			volumeStatsSet:     false,
-			setVolumeStat:      false,
-			setVolumecondition: true,
-			volumeConditionSet: true,
-			volumeData: VolumeStatsOptions{
-				VolumeSpec:      spec,
-				VolumeID:        "volume1",
-				DeviceMountPath: "/foo/bar",
-			},
-			success: true,
-		},
-		{
-			name:               "when nodeVolumeStats=on, volumeStatsSet=off, setVolumeStat=off, volumeCondition=off, setVolumecondition=off",
-			setVolumeStat:      false,
-			volumeConditionSet: false,
-			volumeData: VolumeStatsOptions{
-				VolumeSpec:      spec,
-				VolumeID:        "volume1",
-				DeviceMountPath: "/foo/bar",
-			},
-			success: false,
 		},
 	}
 
@@ -934,30 +872,30 @@ func TestVolumeHealthEnable(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), csiTimeout)
 			defer cancel()
 			csiSource, _ := getCSISourceFromSpec(tc.volumeData.VolumeSpec)
-			csClient := setupClientWithVolumeStatsAndCondition(t, tc.volumeStatsSet, tc.volumeConditionSet, tc.setVolumeStat, tc.setVolumecondition)
+			csClient := setupClientWithVolumeStatsAndCondition(t, tc.volumeStatsSet, tc.volumeConditionSet)
 			metrics, err := csClient.NodeGetVolumeStats(ctx, csiSource.VolumeHandle, tc.volumeData.DeviceMountPath)
-			if err != nil && tc.success {
-				t.Errorf("For %s : expected %v got %v", tc.name, tc.success, err)
-			}
 			if tc.success {
-				if metrics == nil {
-					t.Errorf("csi.NodeGetVolumeStats returned nil metrics for volume %s", tc.volumeData.VolumeID)
+				assert.Nil(t, err)
+			}
+
+			if metrics == nil {
+				t.Errorf("csi.NodeGetVolumeStats returned nil metrics for volume %s", tc.volumeData.VolumeID)
+			} else {
+				if tc.volumeConditionSet {
+					assert.NotNil(t, metrics.Abnormal)
+					assert.NotNil(t, metrics.Message)
 				} else {
-					if tc.volumeConditionSet {
-						assert.NotNil(t, metrics.Abnormal)
-						assert.NotNil(t, metrics.Message)
-					} else {
-						assert.Nil(t, metrics.Abnormal)
-						assert.Nil(t, metrics.Message)
-					}
+					assert.Nil(t, metrics.Abnormal)
+					assert.Nil(t, metrics.Message)
 				}
 			}
+
 		})
 	}
 }
 
 func TestVolumeHealthDisable(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, false)
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, false)()
 	spec := volume.NewSpecFromPersistentVolume(makeTestPV("test-pv", 10, "metrics", "test-vol"), false)
 	tests := []struct {
 		name           string
@@ -981,10 +919,10 @@ func TestVolumeHealthDisable(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), csiTimeout)
 			defer cancel()
 			csiSource, _ := getCSISourceFromSpec(tc.volumeData.VolumeSpec)
-			csClient := setupClientWithVolumeStatsAndCondition(t, tc.volumeStatsSet, false, true, false)
+			csClient := setupClientWithVolumeStatsAndCondition(t, tc.volumeStatsSet, false)
 			metrics, err := csClient.NodeGetVolumeStats(ctx, csiSource.VolumeHandle, tc.volumeData.DeviceMountPath)
 			if tc.success {
-				assert.NoError(t, err)
+				assert.Nil(t, err)
 			}
 
 			if metrics == nil {
@@ -998,7 +936,7 @@ func TestVolumeHealthDisable(t *testing.T) {
 }
 
 func TestVolumeStats(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, true)
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSIVolumeHealth, true)()
 	spec := volume.NewSpecFromPersistentVolume(makeTestPV("test-pv", 10, "metrics", "test-vol"), false)
 	tests := []struct {
 		name               string

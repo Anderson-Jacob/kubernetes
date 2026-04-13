@@ -29,7 +29,7 @@ type FakeApiregistrationV1 struct {
 }
 
 func (c *FakeApiregistrationV1) APIServices() v1.APIServiceInterface {
-	return newFakeAPIServices(c)
+	return &FakeAPIServices{c}
 }
 
 // RESTClient returns a RESTClient that is used to communicate

@@ -25,9 +25,9 @@ import (
 )
 
 func main() {
-	ctx := genericapiserver.SetupSignalContext()
+	stopCh := genericapiserver.SetupSignalHandler()
 	options := server.NewWardleServerOptions(os.Stdout, os.Stderr)
-	cmd := server.NewCommandStartWardleServer(ctx, options, false)
+	cmd := server.NewCommandStartWardleServer(options, stopCh)
 	code := cli.Run(cmd)
 	os.Exit(code)
 }

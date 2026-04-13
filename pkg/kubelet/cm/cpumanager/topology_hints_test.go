@@ -26,24 +26,21 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/kubernetes/pkg/features"
+	pkgfeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/state"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/topology"
+	"k8s.io/kubernetes/pkg/kubelet/cm/cpuset"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
-	"k8s.io/kubernetes/test/utils/ktesting"
-	"k8s.io/utils/cpuset"
 )
 
 type testCase struct {
-	name                            string
-	pod                             v1.Pod
-	container                       v1.Container
-	assignments                     state.ContainerCPUAssignments
-	defaultCPUSet                   cpuset.CPUSet
-	expectedHints                   []topologymanager.TopologyHint
-	podLevelResourcesEnabled        bool
-	podLevelResourceManagersEnabled bool
+	name          string
+	pod           v1.Pod
+	container     v1.Container
+	assignments   state.ContainerCPUAssignments
+	defaultCPUSet cpuset.CPUSet
+	expectedHints []topologymanager.TopologyHint
 }
 
 func returnMachineInfo() cadvisorapi.MachineInfo {
@@ -52,32 +49,27 @@ func returnMachineInfo() cadvisorapi.MachineInfo {
 		Topology: []cadvisorapi.Node{
 			{Id: 0,
 				Cores: []cadvisorapi.Core{
-					{SocketID: 0, Id: 0, Threads: []int{0, 6}, UncoreCaches: []cadvisorapi.Cache{{Id: 1}}},
-					{SocketID: 0, Id: 1, Threads: []int{1, 7}, UncoreCaches: []cadvisorapi.Cache{{Id: 1}}},
-					{SocketID: 0, Id: 2, Threads: []int{2, 8}, UncoreCaches: []cadvisorapi.Cache{{Id: 1}}},
+					{SocketID: 0, Id: 0, Threads: []int{0, 6}},
+					{SocketID: 0, Id: 1, Threads: []int{1, 7}},
+					{SocketID: 0, Id: 2, Threads: []int{2, 8}},
 				},
 			},
 			{Id: 1,
 				Cores: []cadvisorapi.Core{
-					{SocketID: 1, Id: 0, Threads: []int{3, 9}, UncoreCaches: []cadvisorapi.Cache{{Id: 1}}},
-					{SocketID: 1, Id: 1, Threads: []int{4, 10}, UncoreCaches: []cadvisorapi.Cache{{Id: 1}}},
-					{SocketID: 1, Id: 2, Threads: []int{5, 11}, UncoreCaches: []cadvisorapi.Cache{{Id: 1}}},
+					{SocketID: 1, Id: 0, Threads: []int{3, 9}},
+					{SocketID: 1, Id: 1, Threads: []int{4, 10}},
+					{SocketID: 1, Id: 2, Threads: []int{5, 11}},
 				},
 			},
 		},
 	}
 }
 
-type containerOptions struct {
-	name          string
-	request       string
-	limit         string
-	restartPolicy v1.ContainerRestartPolicy
-}
-
 func TestPodGuaranteedCPUs(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
-	options := [][]*containerOptions{
+	CPUs := [][]struct {
+		request string
+		limit   string
+	}{
 		{
 			{request: "0", limit: "0"},
 		},
@@ -93,57 +85,24 @@ func TestPodGuaranteedCPUs(t *testing.T) {
 		},
 	}
 	// tc for not guaranteed Pod
-	testPod1 := makeMultiContainerPodWithOptions(options[0], options[0])
-	testPod2 := makeMultiContainerPodWithOptions(options[0], options[1])
-	testPod3 := makeMultiContainerPodWithOptions(options[1], options[0])
+	testPod1 := makeMultiContainerPod(CPUs[0], CPUs[0])
+	testPod2 := makeMultiContainerPod(CPUs[0], CPUs[1])
+	testPod3 := makeMultiContainerPod(CPUs[1], CPUs[0])
 	// tc for guaranteed Pod
-	testPod4 := makeMultiContainerPodWithOptions(options[1], options[1])
-	testPod5 := makeMultiContainerPodWithOptions(options[2], options[2])
+	testPod4 := makeMultiContainerPod(CPUs[1], CPUs[1])
+	testPod5 := makeMultiContainerPod(CPUs[2], CPUs[2])
 	// tc for comparing init containers and user containers
-	testPod6 := makeMultiContainerPodWithOptions(options[1], options[2])
-	testPod7 := makeMultiContainerPodWithOptions(options[2], options[1])
+	testPod6 := makeMultiContainerPod(CPUs[1], CPUs[2])
+	testPod7 := makeMultiContainerPod(CPUs[2], CPUs[1])
 	// tc for multi containers
-	testPod8 := makeMultiContainerPodWithOptions(options[3], options[3])
-	// tc for restartable init containers
-	testPod9 := makeMultiContainerPodWithOptions([]*containerOptions{
-		{request: "1", limit: "1", restartPolicy: v1.ContainerRestartPolicyAlways},
-	}, []*containerOptions{
-		{request: "1", limit: "1"},
-	})
-	testPod10 := makeMultiContainerPodWithOptions([]*containerOptions{
-		{request: "5", limit: "5"},
-		{request: "1", limit: "1", restartPolicy: v1.ContainerRestartPolicyAlways},
-		{request: "2", limit: "2", restartPolicy: v1.ContainerRestartPolicyAlways},
-		{request: "3", limit: "3", restartPolicy: v1.ContainerRestartPolicyAlways},
-	}, []*containerOptions{
-		{request: "1", limit: "1"},
-	})
-	testPod11 := makeMultiContainerPodWithOptions([]*containerOptions{
-		{request: "5", limit: "5"},
-		{request: "1", limit: "1", restartPolicy: v1.ContainerRestartPolicyAlways},
-		{request: "2", limit: "2", restartPolicy: v1.ContainerRestartPolicyAlways},
-		{request: "5", limit: "5"},
-		{request: "3", limit: "3", restartPolicy: v1.ContainerRestartPolicyAlways},
-	}, []*containerOptions{
-		{request: "1", limit: "1"},
-	})
-	testPod12 := makeMultiContainerPodWithOptions([]*containerOptions{
-		{request: "10", limit: "10", restartPolicy: v1.ContainerRestartPolicyAlways},
-		{request: "200", limit: "200"},
-	}, []*containerOptions{
-		{request: "100", limit: "100"},
-	})
-
-	testPodWithPLR := makePodWithPodLevelResources("fakePodWithPLR", "3", "3", "fakeContainer", "1", "1")
+	testPod8 := makeMultiContainerPod(CPUs[3], CPUs[3])
 
 	p := staticPolicy{}
 
 	tcases := []struct {
-		name                            string
-		pod                             *v1.Pod
-		expectedCPU                     int
-		podLevelResourcesEnabled        bool
-		podLevelResourceManagersEnabled bool
+		name        string
+		pod         *v1.Pod
+		expectedCPU int
 	}{
 		{
 			name:        "TestCase01: if requestedCPU == 0, Pod is not Guaranteed Qos",
@@ -185,64 +144,22 @@ func TestPodGuaranteedCPUs(t *testing.T) {
 			pod:         testPod8,
 			expectedCPU: 6,
 		},
-		{
-			name:        "TestCase09: restartable init container + regular container",
-			pod:         testPod9,
-			expectedCPU: 2,
-		},
-		{
-			name:        "TestCase09: multiple restartable init containers",
-			pod:         testPod10,
-			expectedCPU: 7,
-		},
-		{
-			name:        "TestCase11: multiple restartable and regular init containers",
-			pod:         testPod11,
-			expectedCPU: 8,
-		},
-		{
-			name:        "TestCase12: restartable init, regular init and regular container",
-			pod:         testPod12,
-			expectedCPU: 210,
-		},
-		{
-			name:                            "TestCase13: Pod with pod-level resources and PodLevelResourceManagers enabled",
-			pod:                             testPodWithPLR,
-			expectedCPU:                     3,
-			podLevelResourcesEnabled:        true,
-			podLevelResourceManagersEnabled: true,
-		},
 	}
 	for _, tc := range tcases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.podLevelResourcesEnabled {
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.podLevelResourcesEnabled)
-			}
-			if tc.podLevelResourceManagersEnabled {
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, tc.podLevelResourceManagersEnabled)
-			}
-			requestedCPU := p.podGuaranteedCPUs(logger, tc.pod)
+		requestedCPU := p.podGuaranteedCPUs(tc.pod)
 
-			if requestedCPU != tc.expectedCPU {
-				t.Errorf("Test case %q: Expected in result to be %v , got %v", tc.name, tc.expectedCPU, requestedCPU)
-			}
-		})
+		if requestedCPU != tc.expectedCPU {
+			t.Errorf("Expected in result to be %v , got %v", tc.expectedCPU, requestedCPU)
+		}
 	}
 }
 
 func TestGetTopologyHints(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	machineInfo := returnMachineInfo()
+	tcases := returnTestCases()
 
-	for _, tc := range returnTestCases() {
-		if tc.podLevelResourcesEnabled {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.podLevelResourcesEnabled)
-		}
-		if tc.podLevelResourceManagersEnabled {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, tc.podLevelResourceManagersEnabled)
-		}
-
-		topology, _ := topology.Discover(logger, &machineInfo)
+	for _, tc := range tcases {
+		topology, _ := topology.Discover(&machineInfo)
 
 		var activePods []*v1.Pod
 		for p := range tc.assignments {
@@ -274,6 +191,11 @@ func TestGetTopologyHints(t *testing.T) {
 		if len(tc.expectedHints) == 0 && len(hints) == 0 {
 			continue
 		}
+
+		if m.pendingAdmissionPod == nil {
+			t.Errorf("The pendingAdmissionPod should point to the current pod after the call to GetTopologyHints()")
+		}
+
 		sort.SliceStable(hints, func(i, j int) bool {
 			return hints[i].LessThan(hints[j])
 		})
@@ -281,24 +203,16 @@ func TestGetTopologyHints(t *testing.T) {
 			return tc.expectedHints[i].LessThan(tc.expectedHints[j])
 		})
 		if !reflect.DeepEqual(tc.expectedHints, hints) {
-			t.Errorf("Test case %q: Expected in result to be %v , got %v", tc.name, tc.expectedHints, hints)
+			t.Errorf("Expected in result to be %v , got %v", tc.expectedHints, hints)
 		}
 	}
 }
 
 func TestGetPodTopologyHints(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	machineInfo := returnMachineInfo()
 
 	for _, tc := range returnTestCases() {
-		if tc.podLevelResourcesEnabled {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, tc.podLevelResourcesEnabled)
-		}
-		if tc.podLevelResourceManagersEnabled {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, tc.podLevelResourceManagersEnabled)
-		}
-
-		topology, _ := topology.Discover(logger, &machineInfo)
+		topology, _ := topology.Discover(&machineInfo)
 
 		var activePods []*v1.Pod
 		for p := range tc.assignments {
@@ -330,6 +244,7 @@ func TestGetPodTopologyHints(t *testing.T) {
 		if len(tc.expectedHints) == 0 && len(podHints) == 0 {
 			continue
 		}
+
 		sort.SliceStable(podHints, func(i, j int) bool {
 			return podHints[i].LessThan(podHints[j])
 		})
@@ -337,7 +252,7 @@ func TestGetPodTopologyHints(t *testing.T) {
 			return tc.expectedHints[i].LessThan(tc.expectedHints[j])
 		})
 		if !reflect.DeepEqual(tc.expectedHints, podHints) {
-			t.Errorf("Test case %q: Expected in result to be %v , got %v", tc.name, tc.expectedHints, podHints)
+			t.Errorf("Expected in result to be %v , got %v", tc.expectedHints, podHints)
 		}
 	}
 }
@@ -375,7 +290,7 @@ func TestGetPodTopologyHintsWithPolicyOptions(t *testing.T) {
 			description:   "AlignBySocket:false, Preferred hints does not contains socket aligned hints",
 			pod:           *testPod1,
 			container:     *testContainer1,
-			defaultCPUSet: cpuset.New(2, 3, 11),
+			defaultCPUSet: cpuset.NewCPUSet(2, 3, 11),
 			topology:      topoDualSocketMultiNumaPerSocketHT,
 			policyOptions: map[string]string{AlignBySocketOption: "false"},
 			expectedHints: []topologymanager.TopologyHint{
@@ -418,7 +333,7 @@ func TestGetPodTopologyHintsWithPolicyOptions(t *testing.T) {
 			description:   "AlignBySocket:true Preferred hints contains socket aligned hints",
 			pod:           *testPod1,
 			container:     *testContainer1,
-			defaultCPUSet: cpuset.New(2, 3, 11),
+			defaultCPUSet: cpuset.NewCPUSet(2, 3, 11),
 			topology:      topoDualSocketMultiNumaPerSocketHT,
 			policyOptions: map[string]string{AlignBySocketOption: "true"},
 			expectedHints: []topologymanager.TopologyHint{
@@ -479,7 +394,7 @@ func TestGetPodTopologyHintsWithPolicyOptions(t *testing.T) {
 
 	for _, testCase := range testCases {
 		t.Run(testCase.description, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CPUManagerPolicyAlphaOptions, true)
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.CPUManagerPolicyAlphaOptions, true)()
 
 			var activePods []*v1.Pod
 			for p := range testCase.assignments {
@@ -522,143 +437,6 @@ func TestGetPodTopologyHintsWithPolicyOptions(t *testing.T) {
 	}
 }
 
-func TestTopologyHintsPodLevelResources(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
-	machineInfo := returnMachineInfo()
-	testPodGuaranteedOverridePLR := makePodWithPodLevelResources("guaranteedPod", "3", "3", "c1", "1", "2")
-	testContainerGuaranteedOverridePLR := &testPodGuaranteedOverridePLR.Spec.Containers[0]
-
-	testPodGuaranteedPLR := makePodWithPodLevelResources("guaranteedPod", "3", "3", "c1", "2", "2")
-	testContainerGuaranteedPLR := &testPodGuaranteedPLR.Spec.Containers[0]
-
-	testPodBurstablePLR := makePodWithPodLevelResources("burstablePod", "2", "4", "c1", "1", "2")
-	testContainerBurstablePLR := &testPodBurstablePLR.Spec.Containers[0]
-
-	firstSocketMask, _ := bitmask.NewBitMask(0)
-	crossSocketMask, _ := bitmask.NewBitMask(0, 1)
-
-	testCases := []struct {
-		name                        string
-		pod                         v1.Pod
-		container                   v1.Container
-		assignments                 state.ContainerCPUAssignments
-		defaultCPUSet               cpuset.CPUSet
-		expectedPodLevelHints       []topologymanager.TopologyHint
-		expectedContainerLevelHints []topologymanager.TopologyHint
-	}{
-		{
-			name:          "Guaranteed pod level resources overriding burstable container should only generate hints for pod scope",
-			pod:           *testPodGuaranteedOverridePLR,
-			container:     *testContainerGuaranteedOverridePLR,
-			defaultCPUSet: cpuset.New(0, 1, 2, 3),
-			expectedPodLevelHints: []topologymanager.TopologyHint{
-				{
-					NUMANodeAffinity: firstSocketMask,
-					Preferred:        true,
-				},
-				{
-					NUMANodeAffinity: crossSocketMask,
-					Preferred:        false,
-				},
-			},
-			expectedContainerLevelHints: nil,
-		},
-		{
-			name:          "Guaranteed pod level resources with guaranteed container should generate hints for both scopes",
-			pod:           *testPodGuaranteedPLR,
-			container:     *testContainerGuaranteedPLR,
-			defaultCPUSet: cpuset.New(0, 1, 2, 3),
-			expectedPodLevelHints: []topologymanager.TopologyHint{
-				{
-					NUMANodeAffinity: firstSocketMask,
-					Preferred:        true,
-				},
-				{
-					NUMANodeAffinity: crossSocketMask,
-					Preferred:        false,
-				},
-			},
-			expectedContainerLevelHints: []topologymanager.TopologyHint{
-				{
-					NUMANodeAffinity: firstSocketMask,
-					Preferred:        true,
-				},
-				{
-					NUMANodeAffinity: crossSocketMask,
-					Preferred:        false,
-				},
-			},
-		},
-		{
-			name:                        "Burstable pod level resources with burstable container should not generate hints for both scopes",
-			pod:                         *testPodBurstablePLR,
-			container:                   *testContainerBurstablePLR,
-			defaultCPUSet:               cpuset.New(0, 1, 2, 3),
-			expectedPodLevelHints:       nil,
-			expectedContainerLevelHints: nil,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResources, true)
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.PodLevelResourceManagers, true)
-
-			topology, _ := topology.Discover(logger, &machineInfo)
-
-			var activePods []*v1.Pod
-			for p := range tc.assignments {
-				pod := v1.Pod{}
-				pod.UID = types.UID(p)
-				for c := range tc.assignments[p] {
-					container := v1.Container{}
-					container.Name = c
-					pod.Spec.Containers = append(pod.Spec.Containers, container)
-				}
-				activePods = append(activePods, &pod)
-			}
-
-			m := manager{
-				policy: &staticPolicy{
-					topology: topology,
-				},
-				state: &mockState{
-					assignments:   tc.assignments,
-					defaultCPUSet: tc.defaultCPUSet,
-				},
-				topology:          topology,
-				activePods:        func() []*v1.Pod { return activePods },
-				podStatusProvider: mockPodStatusProvider{},
-				sourcesReady:      &sourcesReadyStub{},
-			}
-
-			// Test GetPodTopologyHints
-			podHints := m.GetPodTopologyHints(&tc.pod)[string(v1.ResourceCPU)]
-			sort.SliceStable(podHints, func(i, j int) bool {
-				return podHints[i].LessThan(podHints[j])
-			})
-			sort.SliceStable(tc.expectedPodLevelHints, func(i, j int) bool {
-				return tc.expectedPodLevelHints[i].LessThan(tc.expectedPodLevelHints[j])
-			})
-			if !reflect.DeepEqual(tc.expectedPodLevelHints, podHints) {
-				t.Errorf("Test case %q (GetPodTopologyHints): Expected in result to be %v , got %v", tc.name, tc.expectedPodLevelHints, podHints)
-			}
-
-			// Test GetTopologyHints
-			containerHints := m.GetTopologyHints(&tc.pod, &tc.container)[string(v1.ResourceCPU)]
-			sort.SliceStable(containerHints, func(i, j int) bool {
-				return containerHints[i].LessThan(containerHints[j])
-			})
-			sort.SliceStable(tc.expectedContainerLevelHints, func(i, j int) bool {
-				return tc.expectedContainerLevelHints[i].LessThan(tc.expectedContainerLevelHints[j])
-			})
-			if !reflect.DeepEqual(tc.expectedContainerLevelHints, containerHints) {
-				t.Errorf("Test case %q (GetTopologyHints): Expected in result to be %v , got %v", tc.name, tc.expectedContainerLevelHints, containerHints)
-			}
-		})
-	}
-}
-
 func returnTestCases() []testCase {
 	testPod1 := makePod("fakePod", "fakeContainer", "2", "2")
 	testContainer1 := &testPod1.Spec.Containers[0]
@@ -669,12 +447,6 @@ func returnTestCases() []testCase {
 	testPod4 := makePod("fakePod", "fakeContainer", "11", "11")
 	testContainer4 := &testPod4.Spec.Containers[0]
 
-	testPod5 := makePodWithPodLevelResources("fakePod", "3", "3", "fakeContainer", "2", "2")
-	testContainer5 := &testPod5.Spec.Containers[0]
-
-	testPodBurstablePLR := makePodWithPodLevelResources("burstablePod", "2", "4", "c1", "1", "2")
-	testContainerBurstablePLR := &testPodBurstablePLR.Spec.Containers[0]
-
 	firstSocketMask, _ := bitmask.NewBitMask(0)
 	secondSocketMask, _ := bitmask.NewBitMask(1)
 	crossSocketMask, _ := bitmask.NewBitMask(0, 1)
@@ -684,7 +456,7 @@ func returnTestCases() []testCase {
 			name:          "Request 2 CPUs, 4 available on NUMA 0, 6 available on NUMA 1",
 			pod:           *testPod1,
 			container:     *testContainer1,
-			defaultCPUSet: cpuset.New(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+			defaultCPUSet: cpuset.NewCPUSet(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: firstSocketMask,
@@ -704,7 +476,7 @@ func returnTestCases() []testCase {
 			name:          "Request 5 CPUs, 4 available on NUMA 0, 6 available on NUMA 1",
 			pod:           *testPod2,
 			container:     *testContainer2,
-			defaultCPUSet: cpuset.New(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+			defaultCPUSet: cpuset.NewCPUSet(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: secondSocketMask,
@@ -720,7 +492,7 @@ func returnTestCases() []testCase {
 			name:          "Request 7 CPUs, 4 available on NUMA 0, 6 available on NUMA 1",
 			pod:           *testPod3,
 			container:     *testContainer3,
-			defaultCPUSet: cpuset.New(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+			defaultCPUSet: cpuset.NewCPUSet(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: crossSocketMask,
@@ -732,14 +504,14 @@ func returnTestCases() []testCase {
 			name:          "Request 11 CPUs, 4 available on NUMA 0, 6 available on NUMA 1",
 			pod:           *testPod4,
 			container:     *testContainer4,
-			defaultCPUSet: cpuset.New(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
+			defaultCPUSet: cpuset.NewCPUSet(2, 3, 4, 5, 6, 7, 8, 9, 10, 11),
 			expectedHints: nil,
 		},
 		{
 			name:          "Request 2 CPUs, 1 available on NUMA 0, 1 available on NUMA 1",
 			pod:           *testPod1,
 			container:     *testContainer1,
-			defaultCPUSet: cpuset.New(0, 3),
+			defaultCPUSet: cpuset.NewCPUSet(0, 3),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: crossSocketMask,
@@ -751,7 +523,7 @@ func returnTestCases() []testCase {
 			name:          "Request more CPUs than available",
 			pod:           *testPod2,
 			container:     *testContainer2,
-			defaultCPUSet: cpuset.New(0, 1, 2, 3),
+			defaultCPUSet: cpuset.NewCPUSet(0, 1, 2, 3),
 			expectedHints: nil,
 		},
 		{
@@ -760,10 +532,10 @@ func returnTestCases() []testCase {
 			container: *testContainer1,
 			assignments: state.ContainerCPUAssignments{
 				string(testPod1.UID): map[string]cpuset.CPUSet{
-					testContainer1.Name: cpuset.New(0, 6),
+					testContainer1.Name: cpuset.NewCPUSet(0, 6),
 				},
 			},
-			defaultCPUSet: cpuset.New(),
+			defaultCPUSet: cpuset.NewCPUSet(),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: firstSocketMask,
@@ -781,10 +553,10 @@ func returnTestCases() []testCase {
 			container: *testContainer1,
 			assignments: state.ContainerCPUAssignments{
 				string(testPod1.UID): map[string]cpuset.CPUSet{
-					testContainer1.Name: cpuset.New(3, 9),
+					testContainer1.Name: cpuset.NewCPUSet(3, 9),
 				},
 			},
-			defaultCPUSet: cpuset.New(),
+			defaultCPUSet: cpuset.NewCPUSet(),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: secondSocketMask,
@@ -802,10 +574,10 @@ func returnTestCases() []testCase {
 			container: *testContainer4,
 			assignments: state.ContainerCPUAssignments{
 				string(testPod4.UID): map[string]cpuset.CPUSet{
-					testContainer4.Name: cpuset.New(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
+					testContainer4.Name: cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10),
 				},
 			},
-			defaultCPUSet: cpuset.New(),
+			defaultCPUSet: cpuset.NewCPUSet(),
 			expectedHints: []topologymanager.TopologyHint{
 				{
 					NUMANodeAffinity: crossSocketMask,
@@ -819,10 +591,10 @@ func returnTestCases() []testCase {
 			container: *testContainer1,
 			assignments: state.ContainerCPUAssignments{
 				string(testPod1.UID): map[string]cpuset.CPUSet{
-					testContainer1.Name: cpuset.New(0, 6, 3, 9),
+					testContainer1.Name: cpuset.NewCPUSet(0, 6, 3, 9),
 				},
 			},
-			defaultCPUSet: cpuset.New(),
+			defaultCPUSet: cpuset.NewCPUSet(),
 			expectedHints: []topologymanager.TopologyHint{},
 		},
 		{
@@ -831,47 +603,11 @@ func returnTestCases() []testCase {
 			container: *testContainer4,
 			assignments: state.ContainerCPUAssignments{
 				string(testPod4.UID): map[string]cpuset.CPUSet{
-					testContainer4.Name: cpuset.New(0, 6, 3, 9),
+					testContainer4.Name: cpuset.NewCPUSet(0, 6, 3, 9),
 				},
 			},
-			defaultCPUSet: cpuset.New(),
+			defaultCPUSet: cpuset.NewCPUSet(),
 			expectedHints: []topologymanager.TopologyHint{},
-		},
-		{
-			name:                            "Pod has pod level resources but PodLevelResourceManagersEnabled is disabled, no hint generation",
-			pod:                             *testPod5,
-			container:                       *testContainer5,
-			defaultCPUSet:                   cpuset.New(0, 1, 2, 3),
-			expectedHints:                   nil,
-			podLevelResourcesEnabled:        true,
-			podLevelResourceManagersEnabled: false,
-		},
-		{
-			name:          "Pod has pod level resources and PodLevelResourceManagersEnabled is enabled, hint generation",
-			pod:           *testPod5,
-			container:     *testContainer5,
-			defaultCPUSet: cpuset.New(0, 1, 2, 3),
-			expectedHints: []topologymanager.TopologyHint{
-				{
-					NUMANodeAffinity: firstSocketMask,
-					Preferred:        true,
-				},
-				{
-					NUMANodeAffinity: crossSocketMask,
-					Preferred:        false,
-				},
-			},
-			podLevelResourcesEnabled:        true,
-			podLevelResourceManagersEnabled: true,
-		},
-		{
-			name:                            "Burstable pod with pod level resources should not generate hints",
-			pod:                             *testPodBurstablePLR,
-			container:                       *testContainerBurstablePLR,
-			defaultCPUSet:                   cpuset.New(0, 1, 2, 3),
-			expectedHints:                   nil,
-			podLevelResourcesEnabled:        true,
-			podLevelResourceManagersEnabled: true,
 		},
 	}
 }

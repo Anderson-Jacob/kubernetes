@@ -17,20 +17,17 @@ limitations under the License.
 package topologymanager
 
 import (
-	"context"
 	"fmt"
-	"time"
 
 	cadvisorapi "github.com/google/cadvisor/info/v1"
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager/bitmask"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
-	"k8s.io/kubernetes/pkg/kubelet/metrics"
 )
 
 const (
-	// defaultMaxAllowableNUMANodes specifies the maximum number of NUMA Nodes that
+	// maxAllowableNUMANodes specifies the maximum number of NUMA Nodes that
 	// the TopologyManager supports on the underlying machine.
 	//
 	// At present, having more than this number of NUMA Nodes will result in a
@@ -38,18 +35,13 @@ const (
 	// generate hints for them. As such, if more NUMA Nodes than this are
 	// present on a machine and the TopologyManager is enabled, an error will
 	// be returned and the TopologyManager will not be loaded.
-	defaultMaxAllowableNUMANodes = 8
+	maxAllowableNUMANodes = 8
 	// ErrorTopologyAffinity represents the type for a TopologyAffinityError
 	ErrorTopologyAffinity = "TopologyAffinityError"
 )
 
 // TopologyAffinityError represents an resource alignment error
 type TopologyAffinityError struct{}
-
-// NewTopologyAffinityError returns a new TopologyAffinityError.
-func NewTopologyAffinityError() *TopologyAffinityError {
-	return &TopologyAffinityError{}
-}
 
 func (e TopologyAffinityError) Error() string {
 	return "Resources cannot be allocated with Topology locality"
@@ -59,34 +51,13 @@ func (e TopologyAffinityError) Type() string {
 	return ErrorTopologyAffinity
 }
 
-// PodLevelTopologyAffinityError represents a pod-level resource alignment error.
-type PodLevelTopologyAffinityError struct {
-	message string
-}
-
-// NewPodLevelTopologyAffinityError returns a new PodLevelTopologyAffinityError.
-func NewPodLevelTopologyAffinityError(message string) *PodLevelTopologyAffinityError {
-	return &PodLevelTopologyAffinityError{message: message}
-}
-
-func (e *PodLevelTopologyAffinityError) Error() string {
-	if e.message != "" {
-		return "Pod Scope " + e.message
-	}
-	return "Pod Scope Resources cannot be allocated with Topology locality"
-}
-
-func (e *PodLevelTopologyAffinityError) Type() string {
-	return ErrorTopologyAffinity
-}
-
 // Manager interface provides methods for Kubelet to manage pod topology hints
 type Manager interface {
 	// PodAdmitHandler is implemented by Manager
 	lifecycle.PodAdmitHandler
 	// AddHintProvider adds a hint provider to manager to indicate the hint provider
 	// wants to be consulted with when making topology hints
-	AddHintProvider(logger klog.Logger, h HintProvider)
+	AddHintProvider(HintProvider)
 	// AddContainer adds pod to Manager for tracking
 	AddContainer(pod *v1.Pod, container *v1.Container, containerID string)
 	// RemoveContainer removes pod from Manager tracking
@@ -115,8 +86,6 @@ type HintProvider interface {
 	// GetPodTopologyHints returns a map of resource names to a list of possible
 	// concrete resource allocations per Pod in terms of NUMA locality hints.
 	GetPodTopologyHints(pod *v1.Pod) map[string][]TopologyHint
-	// AllocatePod is called to trigger the allocation of resources to a pod.
-	AllocatePod(pod *v1.Pod) error
 	// Allocate triggers resource allocation to occur on the HintProvider after
 	// all hints have been gathered and the aggregated Hint is available via a
 	// call to Store.GetAffinity().
@@ -127,7 +96,6 @@ type HintProvider interface {
 type Store interface {
 	GetAffinity(podUID string, containerName string) TopologyHint
 	GetPolicy() Policy
-	Name() string
 }
 
 // TopologyHint is a struct containing the NUMANodeAffinity for a Container
@@ -162,44 +130,32 @@ func (th *TopologyHint) LessThan(other TopologyHint) bool {
 var _ Manager = &manager{}
 
 // NewManager creates a new TopologyManager based on provided policy and scope
-func NewManager(topology []cadvisorapi.Node, topologyPolicyName string, topologyScopeName string, topologyPolicyOptions map[string]string) (Manager, error) {
-	// Use klog.TODO() because we currently do not have a proper logger to pass in.
-	// Replace this with an appropriate logger when refactoring this function to accept a logger parameter.
-	logger := klog.TODO()
+func NewManager(topology []cadvisorapi.Node, topologyPolicyName string, topologyScopeName string) (Manager, error) {
+	klog.InfoS("Creating topology manager with policy per scope", "topologyPolicyName", topologyPolicyName, "topologyScopeName", topologyScopeName)
 
-	// When policy is none, the scope is not relevant, so we can short circuit here.
-	if topologyPolicyName == PolicyNone {
-		logger.Info("Creating topology manager with none policy")
-		return &manager{scope: NewNoneScope()}, nil
+	var numaNodes []int
+	for _, node := range topology {
+		numaNodes = append(numaNodes, node.Id)
 	}
 
-	opts, err := NewPolicyOptions(logger, topologyPolicyOptions)
-	if err != nil {
-		return nil, err
-	}
-
-	logger.Info("Creating topology manager with policy per scope", "topologyPolicyName", topologyPolicyName, "topologyScopeName", topologyScopeName, "topologyPolicyOptions", opts)
-
-	numaInfo, err := NewNUMAInfo(topology, opts)
-	if err != nil {
-		return nil, fmt.Errorf("cannot discover NUMA topology: %w", err)
-	}
-
-	if topologyPolicyName != PolicyNone && len(numaInfo.Nodes) > opts.MaxAllowableNUMANodes {
-		return nil, fmt.Errorf("unsupported on machines with more than %v NUMA Nodes", opts.MaxAllowableNUMANodes)
+	if topologyPolicyName != PolicyNone && len(numaNodes) > maxAllowableNUMANodes {
+		return nil, fmt.Errorf("unsupported on machines with more than %v NUMA Nodes", maxAllowableNUMANodes)
 	}
 
 	var policy Policy
 	switch topologyPolicyName {
 
+	case PolicyNone:
+		policy = NewNonePolicy()
+
 	case PolicyBestEffort:
-		policy = NewBestEffortPolicy(numaInfo, opts)
+		policy = NewBestEffortPolicy(numaNodes)
 
 	case PolicyRestricted:
-		policy = NewRestrictedPolicy(numaInfo, opts)
+		policy = NewRestrictedPolicy(numaNodes)
 
 	case PolicySingleNumaNode:
-		policy = NewSingleNumaNodePolicy(numaInfo, opts)
+		policy = NewSingleNumaNodePolicy(numaNodes)
 
 	default:
 		return nil, fmt.Errorf("unknown policy: \"%s\"", topologyPolicyName)
@@ -208,10 +164,10 @@ func NewManager(topology []cadvisorapi.Node, topologyPolicyName string, topology
 	var scope Scope
 	switch topologyScopeName {
 
-	case ContainerTopologyScope:
+	case containerTopologyScope:
 		scope = NewContainerScope(policy)
 
-	case PodTopologyScope:
+	case podTopologyScope:
 		scope = NewPodScope(policy)
 
 	default:
@@ -222,17 +178,7 @@ func NewManager(topology []cadvisorapi.Node, topologyPolicyName string, topology
 		scope: scope,
 	}
 
-	manager.initializeMetrics()
-
 	return manager, nil
-}
-
-func (m *manager) initializeMetrics() {
-	// ensure the values exist
-	metrics.ContainerAlignedComputeResources.WithLabelValues(metrics.AlignScopeContainer, metrics.AlignedNUMANode).Add(0)
-	metrics.ContainerAlignedComputeResources.WithLabelValues(metrics.AlignScopePod, metrics.AlignedNUMANode).Add(0)
-	metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(metrics.AlignScopeContainer, metrics.AlignedNUMANode).Add(0)
-	metrics.ContainerAlignedComputeResourcesFailure.WithLabelValues(metrics.AlignScopePod, metrics.AlignedNUMANode).Add(0)
 }
 
 func (m *manager) GetAffinity(podUID string, containerName string) TopologyHint {
@@ -243,11 +189,7 @@ func (m *manager) GetPolicy() Policy {
 	return m.scope.GetPolicy()
 }
 
-func (m *manager) Name() string {
-	return m.scope.Name()
-}
-
-func (m *manager) AddHintProvider(_ klog.Logger, h HintProvider) {
+func (m *manager) AddHintProvider(h HintProvider) {
 	m.scope.AddHintProvider(h)
 }
 
@@ -260,17 +202,8 @@ func (m *manager) RemoveContainer(containerID string) error {
 }
 
 func (m *manager) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
-	// TODO: create context here as changing interface https://github.com/kubernetes/kubernetes/blob/09aaf7226056a7964adcb176d789de5507313d00/pkg/kubelet/lifecycle/interfaces.go#L43
-	// requires changes in too many other components
-	ctx := context.TODO()
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("Topology manager admission check", "pod", klog.KObj(attrs.Pod))
-	metrics.TopologyManagerAdmissionRequestsTotal.Inc()
+	klog.InfoS("Topology Admit Handler")
+	pod := attrs.Pod
 
-	startTime := time.Now()
-	podAdmitResult := m.scope.Admit(ctx, attrs.Pod)
-	metrics.TopologyManagerAdmissionDuration.Observe(float64(time.Since(startTime).Milliseconds()))
-
-	logger.V(4).Info("Pod Admit Result", "Message", podAdmitResult.Message, "pod", klog.KObj(attrs.Pod))
-	return podAdmitResult
+	return m.scope.Admit(pod)
 }

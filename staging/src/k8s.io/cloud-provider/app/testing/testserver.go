@@ -19,9 +19,10 @@ package testing
 import (
 	"context"
 	"fmt"
+	"io/ioutil"
 	"net"
+	"os"
 	"strings"
-	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -30,29 +31,11 @@ import (
 	cloudprovider "k8s.io/cloud-provider"
 	"k8s.io/cloud-provider/app"
 	"k8s.io/cloud-provider/app/config"
-	"k8s.io/cloud-provider/names"
 	"k8s.io/cloud-provider/options"
 	cliflag "k8s.io/component-base/cli/flag"
-	"k8s.io/component-base/configz"
-	logsapi "k8s.io/component-base/logs/api/v1"
+
 	"k8s.io/klog/v2"
 )
-
-func init() {
-	// If instantiated more than once or together with other servers, the
-	// servers would try to modify the global logging state. This must get
-	// ignored during testing.
-	logsapi.ReapplyHandling = logsapi.ReapplyHandlingIgnoreUnchanged
-
-	// Because the test server gets started after other goroutines are
-	// running already, we also have to initialize logging here when
-	// those goroutines are not running yet. This works because the
-	// test server uses the default config.
-	config := logsapi.NewLoggingConfiguration()
-	if err := logsapi.ValidateAndApply(config, nil); err != nil {
-		panic(err)
-	}
-}
 
 // TearDownFunc is to be called to tear down a test server.
 type TearDownFunc func()
@@ -66,25 +49,21 @@ type TestServer struct {
 	TmpDir               string       // Temp Dir used, by the apiserver
 }
 
+// Logger allows t.Testing and b.Testing to be passed to StartTestServer and StartTestServerOrDie
+type Logger interface {
+	Errorf(format string, args ...interface{})
+	Fatalf(format string, args ...interface{})
+	Logf(format string, args ...interface{})
+}
+
 // StartTestServer starts a cloud-controller-manager. A rest client config and a tear-down func,
 // and location of the tmpdir are returned.
 //
 // Note: we return a tear-down func instead of a stop channel because the later will leak temporary
-// files that because Golang testing's call to os.Exit will not give a stop channel go routine
-// enough time to remove temporary files.
-func StartTestServer(t *testing.T, ctx context.Context, customFlags []string) (result TestServer, err error) {
-	return StartTestServerWithOptions(t, ctx, customFlags, app.DefaultInitFuncConstructors, names.CCMControllerAliases())
-}
-
-// StartTestServerWithOptions starts a cloud-controller-manager with extra controller loop initializer constructors
-// and controller loop aliaes. Within the returned TestServer, a rest client config, a tear-down func,
-// and location of the tmpdir are returned; or an error if one occurred.
-func StartTestServerWithOptions(t *testing.T,
-	ctx context.Context,
-	customFlags []string,
-	constructors map[string]app.ControllerInitFuncConstructor,
-	aliases map[string]string) (result TestServer, err error) {
-	logger := klog.FromContext(ctx)
+//
+//	files that because Golang testing's call to os.Exit will not give a stop channel go routine
+//	enough time to remove temporary files.
+func StartTestServer(t Logger, customFlags []string) (result TestServer, err error) {
 	stopCh := make(chan struct{})
 	var errCh chan error
 	configDoneCh := make(chan struct{})
@@ -100,7 +79,9 @@ func StartTestServerWithOptions(t *testing.T,
 				klog.Errorf("Failed to shutdown test server clearly: %v", err)
 			}
 		}
-		configz.Delete(app.ConfigzName)
+		if len(result.TmpDir) != 0 {
+			os.RemoveAll(result.TmpDir)
+		}
 	}
 	defer func() {
 		if result.TearDownFn == nil {
@@ -108,14 +89,15 @@ func StartTestServerWithOptions(t *testing.T,
 		}
 	}()
 
-	result.TmpDir = t.TempDir()
+	result.TmpDir, err = ioutil.TempDir("", "cloud-controller-manager")
+	if err != nil {
+		return result, fmt.Errorf("failed to create temp dir: %v", err)
+	}
 
-	// Do not run leader election.
 	s, err := options.NewCloudControllerManagerOptions()
 	if err != nil {
 		return TestServer{}, err
 	}
-	s.Generic.LeaderElection.LeaderElect = false
 
 	cloudInitializer := func(config *config.CompletedConfig) cloudprovider.Interface {
 		capturedConfig = *config
@@ -124,36 +106,28 @@ func StartTestServerWithOptions(t *testing.T,
 		cloudConfig := config.ComponentConfig.KubeCloudShared.CloudProvider
 		cloud, err := cloudprovider.InitCloudProvider(cloudConfig.Name, cloudConfig.CloudConfigFile)
 		if err != nil {
-			panic(fmt.Errorf("Cloud provider could not be initialized: %v", err))
+			t.Fatalf("Cloud provider could not be initialized: %v", err)
 		}
 		s.SecureServing.ServerCert.CertDirectory = result.TmpDir
 		if cloud == nil {
-			panic("Cloud provider is nil")
+			t.Fatalf("Cloud provider is nil")
 		}
 		return cloud
 	}
 	fss := cliflag.NamedFlagSets{}
-	command := app.NewCloudControllerManagerCommand(s, cloudInitializer, constructors, aliases, fss, stopCh)
+	command := app.NewCloudControllerManagerCommand(s, cloudInitializer, app.DefaultInitFuncConstructors, fss, stopCh)
 
 	commandArgs := []string{}
 	listeners := []net.Listener{}
 	disableSecure := false
-	webhookServing := false
 	for _, arg := range customFlags {
-		// This block collects all custom flags other than secure serving flags,
-		// which are added after creating a listener.
-		if strings.HasPrefix(arg, "--secure-port=") || strings.HasPrefix(arg, "--cert-dir=") {
+		if strings.HasPrefix(arg, "--secure-port=") {
 			if arg == "--secure-port=0" {
 				commandArgs = append(commandArgs, arg)
 				disableSecure = true
 			}
-		} else if strings.HasPrefix(arg, "--webhook-secure-port=") || strings.HasPrefix(arg, "--webhook-cert-dir=") {
-			if arg == "--webhook-secure-port=0" {
-				commandArgs = append(commandArgs, arg)
-				webhookServing = false
-			} else {
-				webhookServing = true
-			}
+		} else if strings.HasPrefix(arg, "--cert-dir=") {
+			// skip it
 		} else {
 			commandArgs = append(commandArgs, arg)
 		}
@@ -168,21 +142,8 @@ func StartTestServerWithOptions(t *testing.T,
 		commandArgs = append(commandArgs, fmt.Sprintf("--secure-port=%d", bindPort))
 		commandArgs = append(commandArgs, fmt.Sprintf("--cert-dir=%s", result.TmpDir))
 
-		logger.Info("cloud-controller-manager will listen securely", "port", bindPort)
+		t.Logf("cloud-controller-manager will listen securely on port %d...", bindPort)
 	}
-
-	if webhookServing {
-		listener, bindPort, err := createListenerOnFreePort()
-		if err != nil {
-			return result, fmt.Errorf("failed to create listener: %v", err)
-		}
-		listeners = append(listeners, listener)
-		commandArgs = append(commandArgs, fmt.Sprintf("--webhook-secure-port=%d", bindPort))
-		commandArgs = append(commandArgs, fmt.Sprintf("--webhook-cert-dir=%s", result.TmpDir))
-
-		logger.Info("cloud-controller-manager (webhook endpoint) will listen securely", "port", bindPort)
-	}
-
 	for _, listener := range listeners {
 		listener.Close()
 	}
@@ -204,7 +165,7 @@ func StartTestServerWithOptions(t *testing.T,
 		return result, err
 	}
 
-	logger.Info("Waiting for /healthz to be ok...")
+	t.Logf("Waiting for /healthz to be ok...")
 	client, err := kubernetes.NewForConfig(capturedConfig.LoopbackClientConfig)
 	if err != nil {
 		return result, fmt.Errorf("failed to create a client: %v", err)
@@ -237,13 +198,15 @@ func StartTestServerWithOptions(t *testing.T,
 	return result, nil
 }
 
-// StartTestServerOrDie calls StartTestServer panic if it does not succeed.
-func StartTestServerOrDie(t *testing.T, ctx context.Context, flags []string) *TestServer {
-	result, err := StartTestServer(t, ctx, flags)
-	if err != nil {
-		t.Fatalf("failed to launch server: %v", err)
+// StartTestServerOrDie calls StartTestServer t.Fatal if it does not succeed.
+func StartTestServerOrDie(t Logger, flags []string) *TestServer {
+	result, err := StartTestServer(t, flags)
+	if err == nil {
+		return &result
 	}
-	return &result
+
+	t.Fatalf("failed to launch server: %v", err)
+	return nil
 }
 
 func createListenerOnFreePort() (net.Listener, int, error) {

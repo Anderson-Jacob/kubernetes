@@ -29,7 +29,7 @@ type FakeThirdExampleV1 struct {
 }
 
 func (c *FakeThirdExampleV1) TestTypes(namespace string) v1.TestTypeInterface {
-	return newFakeTestTypes(c, namespace)
+	return &FakeTestTypes{c, namespace}
 }
 
 // RESTClient returns a RESTClient that is used to communicate

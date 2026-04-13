@@ -19,337 +19,279 @@ package runtime
 import (
 	"net"
 	"os"
+	"reflect"
 	"runtime"
-	"slices"
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"github.com/pkg/errors"
 
-	v1 "k8s.io/cri-api/pkg/apis/runtime/v1"
+	"k8s.io/utils/exec"
+	fakeexec "k8s.io/utils/exec/testing"
 
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
 
-var errTest = errors.New("test")
-var errNotImplemented = status.New(codes.Unimplemented, "not implemented").Err()
-
 func TestNewContainerRuntime(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		prepare     func(*FakeImpl)
-		shouldError bool
+	execLookPathOK := fakeexec.FakeExec{
+		LookPathFunc: func(cmd string) (string, error) { return "/usr/bin/crictl", nil },
+	}
+	execLookPathErr := fakeexec.FakeExec{
+		LookPathFunc: func(cmd string) (string, error) { return "", errors.Errorf("%s not found", cmd) },
+	}
+	cases := []struct {
+		name    string
+		execer  fakeexec.FakeExec
+		isError bool
 	}{
-		{
-			name:        "valid",
-			shouldError: false,
-		},
-		{
-			name: "invalid: new runtime service fails",
-			prepare: func(mock *FakeImpl) {
-				mock.NewRemoteRuntimeServiceReturns(nil, errTest)
-			},
-			shouldError: true,
-		},
-		{
-			name: "invalid: new image service fails",
-			prepare: func(mock *FakeImpl) {
-				mock.NewRemoteImageServiceReturns(nil, errTest)
-			},
-			shouldError: true,
-		},
-	} {
+		{"valid: crictl present", execLookPathOK, false},
+		{"invalid: no crictl", execLookPathErr, true},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
+			_, err := NewContainerRuntime(&tc.execer, "unix:///some/socket.sock")
+			if err != nil {
+				if !tc.isError {
+					t.Fatalf("unexpected NewContainerRuntime error. error: %v", err)
+				}
+				return // expected error occurs, impossible to test runtime further
 			}
-			containerRuntime.SetImpl(mock)
-
-			err := containerRuntime.Connect()
-
-			assert.Equal(t, tc.shouldError, err != nil)
+			if tc.isError && err == nil {
+				t.Fatal("unexpected NewContainerRuntime success")
+			}
 		})
 	}
 }
 
+func genFakeActions(fcmd *fakeexec.FakeCmd, num int) []fakeexec.FakeCommandAction {
+	var actions []fakeexec.FakeCommandAction
+	for i := 0; i < num; i++ {
+		actions = append(actions, func(cmd string, args ...string) exec.Cmd {
+			return fakeexec.InitFakeCmd(fcmd, cmd, args...)
+		})
+	}
+	return actions
+}
+
 func TestIsRunning(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		prepare     func(*FakeImpl)
-		shouldError bool
+	fcmd := fakeexec.FakeCmd{
+		CombinedOutputScript: []fakeexec.FakeAction{
+			func() ([]byte, []byte, error) { return nil, nil, nil },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return nil, nil, nil },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+		},
+	}
+
+	criExecer := fakeexec.FakeExec{
+		CommandScript: genFakeActions(&fcmd, len(fcmd.CombinedOutputScript)),
+		LookPathFunc:  func(cmd string) (string, error) { return "/usr/bin/crictl", nil },
+	}
+
+	cases := []struct {
+		name      string
+		criSocket string
+		execer    fakeexec.FakeExec
+		isError   bool
 	}{
-		{
-			name:        "valid",
-			shouldError: false,
-		},
-		{
-			name: "invalid: runtime status fails",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(nil, errTest)
-			},
-			shouldError: true,
-		},
-		{
-			name: "invalid: runtime condition status not 'true'",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(&v1.StatusResponse{Status: &v1.RuntimeStatus{
-					Conditions: []*v1.RuntimeCondition{
-						{
-							Type:   v1.RuntimeReady,
-							Status: false,
-						},
-					},
-				},
-				}, nil)
-			},
-			shouldError: true,
-		},
-		{
-			name: "valid: runtime condition type does not match",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(&v1.StatusResponse{Status: &v1.RuntimeStatus{
-					Conditions: []*v1.RuntimeCondition{
-						{
-							Type:   v1.NetworkReady,
-							Status: false,
-						},
-					},
-				},
-				}, nil)
-			},
-			shouldError: false,
-		},
-	} {
+		{"valid: CRI-O is running", "unix:///var/run/crio/crio.sock", criExecer, false},
+		{"invalid: CRI-O is not running", "unix:///var/run/crio/crio.sock", criExecer, true},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
+			runtime, err := NewContainerRuntime(&tc.execer, tc.criSocket)
+			if err != nil {
+				t.Fatalf("unexpected NewContainerRuntime error: %v", err)
 			}
-			containerRuntime.SetImpl(mock)
-
-			err := containerRuntime.IsRunning()
-
-			assert.Equal(t, tc.shouldError, err != nil)
+			isRunning := runtime.IsRunning()
+			if tc.isError && isRunning == nil {
+				t.Error("unexpected IsRunning() success")
+			}
+			if !tc.isError && isRunning != nil {
+				t.Error("unexpected IsRunning() error")
+			}
 		})
 	}
 }
 
 func TestListKubeContainers(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		expected    []string
-		prepare     func(*FakeImpl)
-		shouldError bool
-	}{
-		{
-			name: "valid",
-			prepare: func(mock *FakeImpl) {
-				mock.ListPodSandboxReturns([]*v1.PodSandbox{
-					{Id: "first"},
-					{Id: "second"},
-				}, nil)
-			},
-			expected:    []string{"first", "second"},
-			shouldError: false,
+	fcmd := fakeexec.FakeCmd{
+		CombinedOutputScript: []fakeexec.FakeAction{
+			func() ([]byte, []byte, error) { return []byte("k8s_p1\nk8s_p2"), nil, nil },
+			func() ([]byte, []byte, error) { return nil, nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("k8s_p1\nk8s_p2"), nil, nil },
 		},
-		{
-			name: "invalid: list pod sandbox fails",
-			prepare: func(mock *FakeImpl) {
-				mock.ListPodSandboxReturns(nil, errTest)
-			},
-			shouldError: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
-			}
-			containerRuntime.SetImpl(mock)
-
-			containers, err := containerRuntime.ListKubeContainers()
-
-			assert.Equal(t, tc.shouldError, err != nil)
-			assert.Equal(t, tc.expected, containers)
-		})
 	}
-}
+	execer := fakeexec.FakeExec{
+		CommandScript: genFakeActions(&fcmd, len(fcmd.CombinedOutputScript)),
+		LookPathFunc:  func(cmd string) (string, error) { return "/usr/bin/crictl", nil },
+	}
 
-func TestSandboxImage(t *testing.T) {
-	for _, tc := range []struct {
-		name, expected string
-		prepare        func(*FakeImpl)
-		shouldError    bool
+	cases := []struct {
+		name      string
+		criSocket string
+		isError   bool
 	}{
-		{
-			name: "valid",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(&v1.StatusResponse{Info: map[string]string{
-					"config": `{"sandboxImage": "pause"}`,
-				}}, nil)
-			},
-			expected:    "pause",
-			shouldError: false,
-		},
-		{
-			name: "invalid: runtime status fails",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(nil, errTest)
-			},
-			shouldError: true,
-		},
-		{
-			name: "invalid: no config JSON",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(&v1.StatusResponse{Info: map[string]string{
-					"config": "wrong",
-				}}, nil)
-			},
-			shouldError: true,
-		},
-		{
-			name: "invalid: no config",
-			prepare: func(mock *FakeImpl) {
-				mock.StatusReturns(&v1.StatusResponse{Info: map[string]string{}}, nil)
-			},
-			shouldError: true,
-		},
-	} {
+		{"valid: list containers using CRI socket url", "unix:///var/run/crio/crio.sock", false},
+		{"invalid: list containers using CRI socket url", "unix:///var/run/crio/crio.sock", true},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
+			runtime, err := NewContainerRuntime(&execer, tc.criSocket)
+			if err != nil {
+				t.Fatalf("unexpected NewContainerRuntime error: %v", err)
 			}
-			containerRuntime.SetImpl(mock)
 
-			image, err := containerRuntime.SandboxImage()
+			containers, err := runtime.ListKubeContainers()
+			if tc.isError {
+				if err == nil {
+					t.Errorf("unexpected ListKubeContainers success")
+				}
+				return
+			} else if err != nil {
+				t.Errorf("unexpected ListKubeContainers error: %v", err)
+			}
 
-			assert.Equal(t, tc.shouldError, err != nil)
-			assert.Equal(t, tc.expected, image)
+			if !reflect.DeepEqual(containers, []string{"k8s_p1", "k8s_p2"}) {
+				t.Errorf("unexpected ListKubeContainers output: %v", containers)
+			}
 		})
 	}
 }
 
 func TestRemoveContainers(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		containers  []string
-		prepare     func(*FakeImpl)
-		shouldError bool
+	fakeOK := func() ([]byte, []byte, error) { return nil, nil, nil }
+	fakeErr := func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} }
+	fcmd := fakeexec.FakeCmd{
+		CombinedOutputScript: []fakeexec.FakeAction{
+			fakeOK, fakeOK, fakeOK, fakeOK, fakeOK, fakeOK, // Test case 1
+			fakeOK, fakeOK, fakeOK, fakeErr, fakeOK, fakeErr, fakeOK, fakeErr, fakeOK, fakeErr, fakeOK, fakeErr, fakeOK, fakeOK, // Test case 2
+			fakeErr, fakeErr, fakeErr, fakeErr, fakeErr, fakeOK, fakeOK, fakeOK, fakeOK, // Test case 3
+		},
+	}
+	execer := fakeexec.FakeExec{
+		CommandScript: genFakeActions(&fcmd, len(fcmd.CombinedOutputScript)),
+		LookPathFunc:  func(cmd string) (string, error) { return "/usr/bin/crictl", nil },
+	}
+
+	cases := []struct {
+		name       string
+		criSocket  string
+		containers []string
+		isError    bool
 	}{
-		{
-			name: "valid",
-		},
-		{
-			name:        "valid: two containers",
-			containers:  []string{"1", "2"},
-			shouldError: false,
-		},
-		{
-			name:       "invalid: remove pod sandbox fails",
-			containers: []string{"1"},
-			prepare: func(mock *FakeImpl) {
-				mock.RemovePodSandboxReturns(errTest)
-			},
-			shouldError: true,
-		},
-		{
-			name:       "invalid: stop pod sandbox fails",
-			containers: []string{"1"},
-			prepare: func(mock *FakeImpl) {
-				mock.StopPodSandboxReturns(errTest)
-			},
-			shouldError: true,
-		},
-	} {
+		{"valid: remove containers using CRI", "unix:///var/run/crio/crio.sock", []string{"k8s_p1", "k8s_p2", "k8s_p3"}, false}, // Test case 1
+		{"invalid: CRI rmp failure", "unix:///var/run/crio/crio.sock", []string{"k8s_p1", "k8s_p2", "k8s_p3"}, true},            // Test case 2
+		{"invalid: CRI stopp failure", "unix:///var/run/crio/crio.sock", []string{"k8s_p1", "k8s_p2", "k8s_p3"}, true},          // Test case 3
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
+			runtime, err := NewContainerRuntime(&execer, tc.criSocket)
+			if err != nil {
+				t.Fatalf("unexpected NewContainerRuntime error: %v, criSocket: %s", err, tc.criSocket)
 			}
-			containerRuntime.SetImpl(mock)
 
-			err := containerRuntime.RemoveContainers(tc.containers)
-
-			assert.Equal(t, tc.shouldError, err != nil)
+			err = runtime.RemoveContainers(tc.containers)
+			if !tc.isError && err != nil {
+				t.Errorf("unexpected RemoveContainers errors: %v, criSocket: %s, containers: %v", err, tc.criSocket, tc.containers)
+			}
+			if tc.isError && err == nil {
+				t.Errorf("unexpected RemoveContainers success, criSocket: %s, containers: %v", tc.criSocket, tc.containers)
+			}
 		})
 	}
 }
 
 func TestPullImage(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		prepare     func(*FakeImpl)
-		shouldError bool
+	fcmd := fakeexec.FakeCmd{
+		CombinedOutputScript: []fakeexec.FakeAction{
+			func() ([]byte, []byte, error) { return nil, nil, nil },
+			// If the pull fails, it will be retried 5 times (see PullImageRetry in constants/constants.go)
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return nil, nil, nil },
+			// If the pull fails, it will be retried 5 times (see PullImageRetry in constants/constants.go)
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return []byte("error"), nil, &fakeexec.FakeExitError{Status: 1} },
+		},
+	}
+	execer := fakeexec.FakeExec{
+		CommandScript: genFakeActions(&fcmd, len(fcmd.CombinedOutputScript)),
+		LookPathFunc:  func(cmd string) (string, error) { return "/usr/bin/crictl", nil },
+	}
+
+	cases := []struct {
+		name      string
+		criSocket string
+		image     string
+		isError   bool
 	}{
-		{
-			name: "valid",
-		},
-		{
-			name: "invalid: pull image fails",
-			prepare: func(mock *FakeImpl) {
-				mock.PullImageReturns("", errTest)
-			},
-			shouldError: true,
-		},
-	} {
+		{"valid: pull image using CRI", "unix:///var/run/crio/crio.sock", "image1", false},
+		{"invalid: CRI pull error", "unix:///var/run/crio/crio.sock", "image2", true},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
+			runtime, err := NewContainerRuntime(&execer, tc.criSocket)
+			if err != nil {
+				t.Fatalf("unexpected NewContainerRuntime error: %v, criSocket: %s", err, tc.criSocket)
 			}
-			containerRuntime.SetImpl(mock)
 
-			err := containerRuntime.PullImage("")
-
-			assert.Equal(t, tc.shouldError, err != nil)
+			err = runtime.PullImage(tc.image)
+			if !tc.isError && err != nil {
+				t.Errorf("unexpected PullImage error: %v, criSocket: %s, image: %s", err, tc.criSocket, tc.image)
+			}
+			if tc.isError && err == nil {
+				t.Errorf("unexpected PullImage success, criSocket: %s, image: %s", tc.criSocket, tc.image)
+			}
 		})
 	}
 }
 
 func TestImageExists(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		expected bool
-		prepare  func(*FakeImpl)
+	fcmd := fakeexec.FakeCmd{
+		RunScript: []fakeexec.FakeAction{
+			func() ([]byte, []byte, error) { return nil, nil, nil },
+			func() ([]byte, []byte, error) { return nil, nil, &fakeexec.FakeExitError{Status: 1} },
+			func() ([]byte, []byte, error) { return nil, nil, nil },
+			func() ([]byte, []byte, error) { return nil, nil, &fakeexec.FakeExitError{Status: 1} },
+		},
+	}
+	execer := fakeexec.FakeExec{
+		CommandScript: genFakeActions(&fcmd, len(fcmd.RunScript)),
+		LookPathFunc:  func(cmd string) (string, error) { return "/usr/bin/crictl", nil },
+	}
+
+	cases := []struct {
+		name      string
+		criSocket string
+		image     string
+		result    bool
 	}{
-		{
-			name: "valid",
-			prepare: func(mock *FakeImpl) {
-				mock.ImageStatusReturns(&v1.ImageStatusResponse{
-					Image: &v1.Image{},
-				}, nil)
-			},
-			expected: true,
-		},
-		{
-			name: "invalid: image status fails",
-			prepare: func(mock *FakeImpl) {
-				mock.ImageStatusReturns(nil, errTest)
-			},
-			expected: false,
-		},
-	} {
+		{"valid: test if image exists using CRI", "unix:///var/run/crio/crio.sock", "image1", false},
+		{"invalid: CRI inspect failure", "unix:///var/run/crio/crio.sock", "image2", true},
+	}
+
+	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
+			runtime, err := NewContainerRuntime(&execer, tc.criSocket)
+			if err != nil {
+				t.Fatalf("unexpected NewContainerRuntime error: %v, criSocket: %s", err, tc.criSocket)
 			}
-			containerRuntime.SetImpl(mock)
 
-			exists := containerRuntime.ImageExists("")
-
-			assert.Equal(t, tc.expected, exists)
+			result, err := runtime.ImageExists(tc.image)
+			if !tc.result != result {
+				t.Errorf("unexpected ImageExists result: %t, criSocket: %s, image: %s, expected result: %t", err, tc.criSocket, tc.image, tc.result)
+			}
 		})
 	}
 }
@@ -451,7 +393,12 @@ func TestDetectCRISocketImpl(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			socket, err := detectCRISocketImpl(func(path string) bool {
-				return slices.Contains(test.existingSockets, path)
+				for _, existing := range test.existingSockets {
+					if path == existing {
+						return true
+					}
+				}
+				return false
 			}, test.existingSockets)
 
 			if (err != nil) != test.expectedError {
@@ -461,91 +408,6 @@ func TestDetectCRISocketImpl(t *testing.T) {
 				t.Fatalf("detectCRISocketImpl returned unexpected CRI socket\n\tExpected socket: %s\n\tReturned socket: %s",
 					test.expectedSocket, socket)
 			}
-		})
-	}
-}
-
-func TestPullImagesInParallel(t *testing.T) {
-	for _, tc := range []struct {
-		name         string
-		ifNotPresent bool
-		prepare      func(*FakeImpl)
-		shouldError  bool
-	}{
-		{
-			name: "valid",
-		},
-		{
-			name:         "valid: ifNotPresent is true",
-			ifNotPresent: true,
-		},
-		{
-			name: "invalid: pull fails",
-			prepare: func(mock *FakeImpl) {
-				mock.PullImageReturns("", errTest)
-			},
-			shouldError: true,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
-			}
-			containerRuntime.SetImpl(mock)
-
-			err := containerRuntime.PullImagesInParallel([]string{"first", "second"}, tc.ifNotPresent)
-
-			assert.Equal(t, tc.shouldError, err != nil)
-		})
-	}
-}
-
-func TestIsRuntimeConfigEnabled(t *testing.T) {
-	for _, tc := range []struct {
-		name        string
-		prepare     func(*FakeImpl)
-		shouldError bool
-		expected    bool
-	}{
-		{
-			name: "valid: RuntimeConfig gRPC method is implemented",
-			prepare: func(mock *FakeImpl) {
-				mock.RuntimeConfigReturns(&v1.RuntimeConfigResponse{}, nil)
-			},
-			shouldError: false,
-			expected:    true,
-		},
-		{
-			name: "invalid: RuntimeConfig gRPC method is not implemented",
-			prepare: func(mock *FakeImpl) {
-				mock.RuntimeConfigReturns(nil, errNotImplemented)
-			},
-			shouldError: false,
-			expected:    false,
-		},
-		{
-			name: "invalid: RuntimeConfig gRPC method returns an error",
-			prepare: func(mock *FakeImpl) {
-				mock.RuntimeConfigReturns(nil, errTest)
-			},
-			shouldError: true,
-			expected:    false,
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			containerRuntime := NewContainerRuntime("")
-			mock := &FakeImpl{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
-			}
-			containerRuntime.SetImpl(mock)
-
-			enabled, err := containerRuntime.IsRuntimeConfigImplemented()
-
-			assert.Equal(t, tc.shouldError, err != nil)
-			assert.Equal(t, tc.expected, enabled)
 		})
 	}
 }

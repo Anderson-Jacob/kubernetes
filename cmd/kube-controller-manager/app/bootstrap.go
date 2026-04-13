@@ -20,61 +20,33 @@ import (
 	"context"
 	"fmt"
 
-	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
+	"k8s.io/controller-manager/controller"
 	"k8s.io/kubernetes/pkg/controller/bootstrap"
 )
 
-func newBootstrapSignerControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:                names.BootstrapSignerController,
-		aliases:             []string{"bootstrapsigner"},
-		constructor:         newBootstrapSignerController,
-		isDisabledByDefault: true,
-	}
-}
-
-func newBootstrapSignerController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("bootstrap-signer")
-	if err != nil {
-		return nil, err
-	}
-
+func startBootstrapSignerController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	bsc, err := bootstrap.NewSigner(
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("bootstrap-signer"),
 		controllerContext.InformerFactory.Core().V1().Secrets(),
 		controllerContext.InformerFactory.Core().V1().ConfigMaps(),
 		bootstrap.DefaultSignerOptions(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("error creating BootstrapSigner controller: %w", err)
+		return nil, true, fmt.Errorf("error creating BootstrapSigner controller: %v", err)
 	}
-
-	return newControllerLoop(bsc.Run, controllerName), nil
+	go bsc.Run(ctx)
+	return nil, true, nil
 }
 
-func newTokenCleanerControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:                names.TokenCleanerController,
-		aliases:             []string{"tokencleaner"},
-		constructor:         newTokenCleanerController,
-		isDisabledByDefault: true,
-	}
-}
-
-func newTokenCleanerController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("token-cleaner")
-	if err != nil {
-		return nil, err
-	}
-
+func startTokenCleanerController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	tcc, err := bootstrap.NewTokenCleaner(
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("token-cleaner"),
 		controllerContext.InformerFactory.Core().V1().Secrets(),
 		bootstrap.DefaultTokenCleanerOptions(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("error creating TokenCleaner controller: %w", err)
+		return nil, true, fmt.Errorf("error creating TokenCleaner controller: %v", err)
 	}
-
-	return newControllerLoop(tcc.Run, controllerName), nil
+	go tcc.Run(ctx)
+	return nil, true, nil
 }

@@ -18,17 +18,18 @@ package networkpolicy
 
 import (
 	"context"
-	"k8s.io/apimachinery/pkg/api/operation"
-	"k8s.io/apiserver/pkg/registry/rest"
 	"reflect"
 
+	"sigs.k8s.io/structured-merge-diff/v4/fieldpath"
+
 	"k8s.io/apimachinery/pkg/runtime"
-	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/apiserver/pkg/storage/names"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 	"k8s.io/kubernetes/pkg/apis/networking"
 	"k8s.io/kubernetes/pkg/apis/networking/validation"
+	"k8s.io/kubernetes/pkg/features"
 )
 
 // networkPolicyStrategy implements verification logic for NetworkPolicies
@@ -45,16 +46,44 @@ func (networkPolicyStrategy) NamespaceScoped() bool {
 	return true
 }
 
+// GetResetFields returns the set of fields that get reset by the strategy
+// and should not be modified by the user.
+func (networkPolicyStrategy) GetResetFields() map[fieldpath.APIVersion]*fieldpath.Set {
+	fields := map[fieldpath.APIVersion]*fieldpath.Set{
+		"extensions/v1beta1": fieldpath.NewSet(
+			fieldpath.MakePathOrDie("status"),
+		),
+		"networking.k8s.io/v1": fieldpath.NewSet(
+			fieldpath.MakePathOrDie("status"),
+		),
+	}
+	return fields
+}
+
 // PrepareForCreate clears the status of a NetworkPolicy before creation.
 func (networkPolicyStrategy) PrepareForCreate(ctx context.Context, obj runtime.Object) {
 	networkPolicy := obj.(*networking.NetworkPolicy)
+
+	if utilfeature.DefaultFeatureGate.Enabled(features.NetworkPolicyStatus) {
+		// Create does not set a status when operation is not directed to status subresource
+		networkPolicy.Status = networking.NetworkPolicyStatus{}
+	}
+
 	networkPolicy.Generation = 1
+
 }
 
 // PrepareForUpdate clears fields that are not allowed to be set by end users on update.
 func (networkPolicyStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
 	newNetworkPolicy := obj.(*networking.NetworkPolicy)
 	oldNetworkPolicy := old.(*networking.NetworkPolicy)
+
+	// We copy the status if the FG is enabled, or if previously there was already data on the conditions field
+	// As soon as the FeatureGate is removed, the whole if statement should be removed as well
+	if utilfeature.DefaultFeatureGate.Enabled(features.NetworkPolicyStatus) || len(oldNetworkPolicy.Status.Conditions) > 0 {
+		// Update is not allowed to set status when the operation is not directed to status subresource
+		newNetworkPolicy.Status = oldNetworkPolicy.Status
+	}
 
 	// Any changes to the spec increment the generation number, any changes to the
 	// status should reflect the generation number of the corresponding object.
@@ -67,15 +96,12 @@ func (networkPolicyStrategy) PrepareForUpdate(ctx context.Context, obj, old runt
 // Validate validates a new NetworkPolicy.
 func (networkPolicyStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
 	networkPolicy := obj.(*networking.NetworkPolicy)
-	ops := validation.ValidationOptionsForNetworking(networkPolicy, nil)
-	allErrs := validation.ValidateNetworkPolicy(networkPolicy, ops)
-	return rest.ValidateDeclarativelyWithMigrationChecks(ctx, legacyscheme.Scheme, networkPolicy, nil, allErrs, operation.Create)
-
+	return validation.ValidateNetworkPolicy(networkPolicy)
 }
 
 // WarningsOnCreate returns warnings for the creation of the given object.
 func (networkPolicyStrategy) WarningsOnCreate(ctx context.Context, obj runtime.Object) []string {
-	return networkPolicyWarnings(obj.(*networking.NetworkPolicy))
+	return nil
 }
 
 // Canonicalize normalizes the object after validation.
@@ -88,14 +114,14 @@ func (networkPolicyStrategy) AllowCreateOnUpdate() bool {
 
 // ValidateUpdate is the default update validation for an end user.
 func (networkPolicyStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
-	opts := validation.ValidationOptionsForNetworking(obj.(*networking.NetworkPolicy), old.(*networking.NetworkPolicy))
-	allErrs := validation.ValidateNetworkPolicyUpdate(obj.(*networking.NetworkPolicy), old.(*networking.NetworkPolicy), opts)
-	return rest.ValidateDeclarativelyWithMigrationChecks(ctx, legacyscheme.Scheme, obj, old, allErrs, operation.Update)
+	validationErrorList := validation.ValidateNetworkPolicy(obj.(*networking.NetworkPolicy))
+	updateErrorList := validation.ValidateNetworkPolicyUpdate(obj.(*networking.NetworkPolicy), old.(*networking.NetworkPolicy))
+	return append(validationErrorList, updateErrorList...)
 }
 
 // WarningsOnUpdate returns warnings for the given update.
 func (networkPolicyStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
-	return networkPolicyWarnings(obj.(*networking.NetworkPolicy))
+	return nil
 }
 
 // AllowUnconditionalUpdate is the default update policy for NetworkPolicy objects.
@@ -103,33 +129,54 @@ func (networkPolicyStrategy) AllowUnconditionalUpdate() bool {
 	return true
 }
 
-func networkPolicyWarnings(networkPolicy *networking.NetworkPolicy) []string {
-	var warnings []string
-	for i := range networkPolicy.Spec.Ingress {
-		for j := range networkPolicy.Spec.Ingress[i].From {
-			ipBlock := networkPolicy.Spec.Ingress[i].From[j].IPBlock
-			if ipBlock == nil {
-				continue
-			}
-			fldPath := field.NewPath("spec").Child("ingress").Index(i).Child("from").Index(j).Child("ipBlock")
-			warnings = append(warnings, utilvalidation.GetWarningsForCIDR(fldPath.Child("cidr"), ipBlock.CIDR)...)
-			for k, except := range ipBlock.Except {
-				warnings = append(warnings, utilvalidation.GetWarningsForCIDR(fldPath.Child("except").Index(k), except)...)
-			}
+type networkPolicyStatusStrategy struct {
+	networkPolicyStrategy
+}
+
+// StatusStrategy implements logic used to validate and prepare for updates of the status subresource
+var StatusStrategy = networkPolicyStatusStrategy{Strategy}
+
+// GetResetFields returns the set of fields that get reset by the strategy
+// and should not be modified by the user.
+func (networkPolicyStatusStrategy) GetResetFields() map[fieldpath.APIVersion]*fieldpath.Set {
+	fields := map[fieldpath.APIVersion]*fieldpath.Set{
+		"extensions/v1beta1": fieldpath.NewSet(
+			fieldpath.MakePathOrDie("spec"),
+		),
+		"networking.k8s.io/v1": fieldpath.NewSet(
+			fieldpath.MakePathOrDie("spec"),
+		),
+	}
+	return fields
+}
+
+// PrepareForUpdate clears fields that are not allowed to be set by end users on update of status
+func (networkPolicyStatusStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.Object) {
+	newNetworkPolicy := obj.(*networking.NetworkPolicy)
+	oldNetworkPolicy := old.(*networking.NetworkPolicy)
+	// status changes are not allowed to update spec
+	newNetworkPolicy.Spec = oldNetworkPolicy.Spec
+
+	if !utilfeature.DefaultFeatureGate.Enabled(features.NetworkPolicyStatus) {
+		// As network policy status is composed only of an array of conditions, we can say that the status
+		// is in use if the condition array is bigger than 0.
+		// quoting @thockin: "we generally keep data in this case, but no updates except to clear it"
+		if len(newNetworkPolicy.Status.Conditions) == 0 {
+			newNetworkPolicy.Status = networking.NetworkPolicyStatus{}
+		} else {
+			// keep the old status in case of the update is not to clear it
+			newNetworkPolicy.Status = oldNetworkPolicy.Status
 		}
 	}
-	for i := range networkPolicy.Spec.Egress {
-		for j := range networkPolicy.Spec.Egress[i].To {
-			ipBlock := networkPolicy.Spec.Egress[i].To[j].IPBlock
-			if ipBlock == nil {
-				continue
-			}
-			fldPath := field.NewPath("spec").Child("egress").Index(i).Child("to").Index(j).Child("ipBlock")
-			warnings = append(warnings, utilvalidation.GetWarningsForCIDR(fldPath.Child("cidr"), ipBlock.CIDR)...)
-			for k, except := range ipBlock.Except {
-				warnings = append(warnings, utilvalidation.GetWarningsForCIDR(fldPath.Child("except").Index(k), except)...)
-			}
-		}
-	}
-	return warnings
+}
+
+// ValidateUpdate is the default update validation for an end user updating status
+func (networkPolicyStatusStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Object) field.ErrorList {
+	return validation.ValidateNetworkPolicyStatusUpdate(obj.(*networking.NetworkPolicy).Status,
+		old.(*networking.NetworkPolicy).Status, field.NewPath("status"))
+}
+
+// WarningsOnUpdate returns warnings for the given update.
+func (networkPolicyStatusStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
+	return nil
 }

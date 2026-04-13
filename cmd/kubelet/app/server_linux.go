@@ -17,33 +17,36 @@ limitations under the License.
 package app
 
 import (
-	"context"
-
 	"k8s.io/klog/v2"
 	"k8s.io/utils/inotify"
+
+	libcontainercgroups "github.com/opencontainers/runc/libcontainer/cgroups"
 )
 
-func watchForLockfileContention(ctx context.Context, path string, done chan struct{}) error {
-	logger := klog.FromContext(ctx)
+func watchForLockfileContention(path string, done chan struct{}) error {
 	watcher, err := inotify.NewWatcher()
 	if err != nil {
-		logger.Error(err, "Unable to create watcher for lockfile")
+		klog.ErrorS(err, "Unable to create watcher for lockfile")
 		return err
 	}
 	if err = watcher.AddWatch(path, inotify.InOpen|inotify.InDeleteSelf); err != nil {
-		logger.Error(err, "Unable to watch lockfile")
+		klog.ErrorS(err, "Unable to watch lockfile")
 		watcher.Close()
 		return err
 	}
 	go func() {
 		select {
 		case ev := <-watcher.Event:
-			logger.Info("Inotify event", "event", ev)
+			klog.InfoS("Inotify event", "event", ev)
 		case err = <-watcher.Error:
-			logger.Error(err, "inotify watcher error")
+			klog.ErrorS(err, "inotify watcher error")
 		}
 		close(done)
 		watcher.Close()
 	}()
 	return nil
+}
+
+func isCgroup2UnifiedMode() bool {
+	return libcontainercgroups.IsCgroup2UnifiedMode()
 }

@@ -17,29 +17,31 @@ limitations under the License.
 package podresources
 
 import (
-	"fmt"
+	"context"
+	"reflect"
 	"sort"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
-	"github.com/stretchr/testify/mock"
-
+	"github.com/golang/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	podresourcesapi "k8s.io/kubelet/pkg/apis/podresources/v1"
+	pkgfeatures "k8s.io/kubernetes/pkg/features"
 	podresourcetest "k8s.io/kubernetes/pkg/kubelet/apis/podresources/testing"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func TestListPodResourcesV1(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	podName := "pod-name"
 	podNamespace := "pod-namespace"
 	podUID := types.UID("pod-uid")
 	containerName := "container-name"
 	numaID := int64(1)
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
 
 	devs := []*podresourcesapi.ContainerDevices{
 		{
@@ -54,43 +56,13 @@ func TestListPodResourcesV1(t *testing.T) {
 	memory := []*podresourcesapi.ContainerMemory{
 		{
 			MemoryType: "memory",
-			Size:       1073741824,
+			Size_:      1073741824,
 			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
 		},
 		{
 			MemoryType: "hugepages-1Gi",
-			Size:       1073741824,
+			Size_:      1073741824,
 			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-	}
-
-	containers := []v1.Container{
-		{
-			Name: containerName,
-		},
-	}
-	pods := []*v1.Pod{
-		{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      podName,
-				Namespace: podNamespace,
-				UID:       podUID,
-			},
-			Spec: v1.PodSpec{
-				Containers: containers,
-			},
-		},
-	}
-
-	pluginCDIDevices := []*podresourcesapi.CDIDevice{{Name: "dra-dev0"}, {Name: "dra-dev1"}}
-	draDriverName := "dra.example.com"
-	poolName := "worker-1-pool"
-	deviceName := "gpu-1"
-	draDevs := []*podresourcesapi.DynamicResource{
-		{
-			ClaimName:      "claim-name",
-			ClaimNamespace: "default",
-			ClaimResources: []*podresourcesapi.ClaimResource{{CdiDevices: pluginCDIDevices, DriverName: draDriverName, PoolName: poolName, DeviceName: deviceName}},
 		},
 	}
 
@@ -100,7 +72,6 @@ func TestListPodResourcesV1(t *testing.T) {
 		devices          []*podresourcesapi.ContainerDevices
 		cpus             []int64
 		memory           []*podresourcesapi.ContainerMemory
-		dynamicResources []*podresourcesapi.DynamicResource
 		expectedResponse *podresourcesapi.ListPodResourcesResponse
 	}{
 		{
@@ -109,352 +80,10 @@ func TestListPodResourcesV1(t *testing.T) {
 			devices:          []*podresourcesapi.ContainerDevices{},
 			cpus:             []int64{},
 			memory:           []*podresourcesapi.ContainerMemory{},
-			dynamicResources: []*podresourcesapi.DynamicResource{},
 			expectedResponse: &podresourcesapi.ListPodResourcesResponse{},
 		},
 		{
-			desc:             "pod without devices",
-			pods:             pods,
-			devices:          []*podresourcesapi.ContainerDevices{},
-			cpus:             []int64{},
-			memory:           []*podresourcesapi.ContainerMemory{},
-			dynamicResources: []*podresourcesapi.DynamicResource{},
-			expectedResponse: &podresourcesapi.ListPodResourcesResponse{
-				PodResources: []*podresourcesapi.PodResources{
-					{
-						Name:      podName,
-						Namespace: podNamespace,
-						Containers: []*podresourcesapi.ContainerResources{
-							{
-								Name:             containerName,
-								Devices:          []*podresourcesapi.ContainerDevices{},
-								DynamicResources: []*podresourcesapi.DynamicResource{},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			desc:             "pod with devices",
-			pods:             pods,
-			devices:          devs,
-			cpus:             cpus,
-			memory:           memory,
-			dynamicResources: []*podresourcesapi.DynamicResource{},
-			expectedResponse: &podresourcesapi.ListPodResourcesResponse{
-				PodResources: []*podresourcesapi.PodResources{
-					{
-						Name:      podName,
-						Namespace: podNamespace,
-						Containers: []*podresourcesapi.ContainerResources{
-							{
-								Name:             containerName,
-								Devices:          devs,
-								CpuIds:           cpus,
-								Memory:           memory,
-								DynamicResources: []*podresourcesapi.DynamicResource{},
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			desc:             "pod with dynamic resources",
-			pods:             pods,
-			devices:          []*podresourcesapi.ContainerDevices{},
-			cpus:             cpus,
-			memory:           memory,
-			dynamicResources: draDevs,
-			expectedResponse: &podresourcesapi.ListPodResourcesResponse{
-				PodResources: []*podresourcesapi.PodResources{
-					{
-						Name:      podName,
-						Namespace: podNamespace,
-						Containers: []*podresourcesapi.ContainerResources{
-							{
-								Name:             containerName,
-								Devices:          []*podresourcesapi.ContainerDevices{},
-								CpuIds:           cpus,
-								Memory:           memory,
-								DynamicResources: draDevs,
-							},
-						},
-					},
-				},
-			},
-		},
-		{
-			desc:             "pod with dynamic resources and devices",
-			pods:             pods,
-			devices:          devs,
-			cpus:             cpus,
-			memory:           memory,
-			dynamicResources: draDevs,
-			expectedResponse: &podresourcesapi.ListPodResourcesResponse{
-				PodResources: []*podresourcesapi.PodResources{
-					{
-						Name:      podName,
-						Namespace: podNamespace,
-						Containers: []*podresourcesapi.ContainerResources{
-							{
-								Name:             containerName,
-								Devices:          devs,
-								CpuIds:           cpus,
-								Memory:           memory,
-								DynamicResources: draDevs,
-							},
-						},
-					},
-				},
-			},
-		},
-	} {
-		t.Run(tc.desc, func(t *testing.T) {
-			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(t)
-			mockPodsProvider := podresourcetest.NewMockPodsProvider(t)
-			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(t)
-			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(t)
-			mockDynamicResourcesProvider := podresourcetest.NewMockDynamicResourcesProvider(t)
-
-			mockPodsProvider.EXPECT().GetPods().Return(tc.pods).Maybe()
-			mockPodsProvider.EXPECT().GetActivePods().Return(tc.pods).Maybe()
-			mockDevicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(tc.devices).Maybe()
-			mockCPUsProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(tc.cpus).Maybe()
-			mockMemoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(tc.memory).Maybe()
-			mockDynamicResourcesProvider.EXPECT().GetDynamicResources(pods[0], &containers[0]).Return(tc.dynamicResources).Maybe()
-			mockDevicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-			mockCPUsProvider.EXPECT().GetAllocatableCPUs().Return([]int64{}).Maybe()
-			mockDevicesProvider.EXPECT().GetAllocatableDevices().Return([]*podresourcesapi.ContainerDevices{}).Maybe()
-			mockMemoryProvider.EXPECT().GetAllocatableMemory().Return([]*podresourcesapi.ContainerMemory{}).Maybe()
-
-			providers := PodResourcesProviders{
-				Pods:             mockPodsProvider,
-				Devices:          mockDevicesProvider,
-				Cpus:             mockCPUsProvider,
-				Memory:           mockMemoryProvider,
-				DynamicResources: mockDynamicResourcesProvider,
-			}
-			server := NewV1PodResourcesServer(tCtx, providers)
-			resp, err := server.List(tCtx, &podresourcesapi.ListPodResourcesRequest{})
-			if err != nil {
-				t.Errorf("want err = %v, got %q", nil, err)
-			}
-			if tc.expectedResponse.String() != resp.String() {
-				t.Fatalf("want: %+v; got: %+v", tc.expectedResponse, resp)
-			}
-		})
-	}
-}
-
-func makePod(idx int) *v1.Pod {
-	podNamespace := "pod-namespace"
-	podName := fmt.Sprintf("pod-name-%d", idx)
-	podUID := types.UID(fmt.Sprintf("pod-uid-%d", idx))
-	containerName := fmt.Sprintf("container-name-%d", idx)
-	containers := []v1.Container{
-		{
-			Name: containerName,
-		},
-	}
-	return &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: podNamespace,
-			UID:       podUID,
-		},
-		Spec: v1.PodSpec{
-			Containers: containers,
-		},
-	}
-}
-
-func collectNamespacedNamesFromPods(pods []*v1.Pod) []string {
-	ret := make([]string, 0, len(pods))
-	for _, pod := range pods {
-		ret = append(ret, pod.Namespace+"/"+pod.Name)
-	}
-	sort.Strings(ret)
-	return ret
-}
-
-func collectNamespacedNamesFromPodResources(prs []*podresourcesapi.PodResources) []string {
-	ret := make([]string, 0, len(prs))
-	for _, pr := range prs {
-		ret = append(ret, pr.Namespace+"/"+pr.Name)
-	}
-	sort.Strings(ret)
-	return ret
-}
-
-func TestListPodResourcesUsesOnlyActivePodsV1(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	numaID := int64(1)
-
-	// we abuse the fact that we don't care about the assignments,
-	// so we reuse the same for all pods which is actually wrong.
-	devs := []*podresourcesapi.ContainerDevices{
-		{
-			ResourceName: "resource",
-			DeviceIds:    []string{"dev0"},
-			Topology:     &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-	}
-
-	cpus := []int64{1, 9}
-
-	mems := []*podresourcesapi.ContainerMemory{
-		{
-			MemoryType: "memory",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-		{
-			MemoryType: "hugepages-1Gi",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-	}
-
-	for _, tc := range []struct {
-		desc       string
-		pods       []*v1.Pod
-		activePods []*v1.Pod
-	}{
-		{
-			desc:       "no pods",
-			pods:       []*v1.Pod{},
-			activePods: []*v1.Pod{},
-		},
-		{
-			desc: "no differences",
-			pods: []*v1.Pod{
-				makePod(1),
-				makePod(2),
-				makePod(3),
-				makePod(4),
-				makePod(5),
-			},
-			activePods: []*v1.Pod{
-				makePod(1),
-				makePod(2),
-				makePod(3),
-				makePod(4),
-				makePod(5),
-			},
-		},
-		{
-			desc: "some terminated pods",
-			pods: []*v1.Pod{
-				makePod(1),
-				makePod(2),
-				makePod(3),
-				makePod(4),
-				makePod(5),
-				makePod(6),
-				makePod(7),
-			},
-			activePods: []*v1.Pod{
-				makePod(1),
-				makePod(3),
-				makePod(4),
-				makePod(5),
-				makePod(6),
-			},
-		},
-	} {
-		t.Run(tc.desc, func(t *testing.T) {
-			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(t)
-			mockPodsProvider := podresourcetest.NewMockPodsProvider(t)
-			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(t)
-			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(t)
-			mockDynamicResourcesProvider := podresourcetest.NewMockDynamicResourcesProvider(t)
-
-			mockPodsProvider.EXPECT().GetPods().Return(tc.pods).Maybe()
-			mockPodsProvider.EXPECT().GetActivePods().Return(tc.activePods).Maybe()
-			mockDevicesProvider.EXPECT().GetDevices(mock.Anything, mock.Anything).Return(devs).Maybe()
-			mockCPUsProvider.EXPECT().GetCPUs(mock.Anything, mock.Anything).Return(cpus).Maybe()
-			mockMemoryProvider.EXPECT().GetMemory(mock.Anything, mock.Anything).Return(mems).Maybe()
-			mockDevicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-			mockCPUsProvider.EXPECT().GetAllocatableCPUs().Return([]int64{}).Maybe()
-			mockDevicesProvider.EXPECT().GetAllocatableDevices().Return([]*podresourcesapi.ContainerDevices{}).Maybe()
-			mockMemoryProvider.EXPECT().GetAllocatableMemory().Return([]*podresourcesapi.ContainerMemory{}).Maybe()
-			mockDynamicResourcesProvider.EXPECT().GetDynamicResources(mock.Anything, mock.Anything).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-			providers := PodResourcesProviders{
-				Pods:             mockPodsProvider,
-				Devices:          mockDevicesProvider,
-				Cpus:             mockCPUsProvider,
-				Memory:           mockMemoryProvider,
-				DynamicResources: mockDynamicResourcesProvider,
-			}
-			server := NewV1PodResourcesServer(tCtx, providers)
-			resp, err := server.List(tCtx, &podresourcesapi.ListPodResourcesRequest{})
-			if err != nil {
-				t.Errorf("want err = %v, got %q", nil, err)
-			}
-			expectedNames := collectNamespacedNamesFromPods(tc.activePods)
-			gotNames := collectNamespacedNamesFromPodResources(resp.GetPodResources())
-			if diff := cmp.Diff(expectedNames, gotNames, cmpopts.EquateEmpty()); diff != "" {
-				t.Fatal(diff)
-			}
-		})
-	}
-}
-
-func TestListPodResourcesWithInitContainersV1(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	podName := "pod-name"
-	podNamespace := "pod-namespace"
-	podUID := types.UID("pod-uid")
-	initContainerName := "init-container-name"
-	containerName := "container-name"
-	numaID := int64(1)
-	containerRestartPolicyAlways := v1.ContainerRestartPolicyAlways
-
-	devs := []*podresourcesapi.ContainerDevices{
-		{
-			ResourceName: "resource",
-			DeviceIds:    []string{"dev0", "dev1"},
-			Topology:     &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-	}
-
-	cpus := []int64{12, 23, 30}
-
-	memory := []*podresourcesapi.ContainerMemory{
-		{
-			MemoryType: "memory",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-		{
-			MemoryType: "hugepages-1Gi",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-	}
-
-	containers := []v1.Container{
-		{
-			Name: containerName,
-		},
-	}
-
-	for _, tc := range []struct {
-		desc     string
-		pods     []*v1.Pod
-		mockFunc func(
-			[]*v1.Pod,
-			*podresourcetest.MockDevicesProvider,
-			*podresourcetest.MockCPUsProvider,
-			*podresourcetest.MockMemoryProvider,
-			*podresourcetest.MockDynamicResourcesProvider)
-		expectedResponse *podresourcesapi.ListPodResourcesResponse
-	}{
-		{
-			desc: "pod having an init container",
+			desc: "pod without devices",
 			pods: []*v1.Pod{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -463,28 +92,17 @@ func TestListPodResourcesWithInitContainersV1(t *testing.T) {
 						UID:       podUID,
 					},
 					Spec: v1.PodSpec{
-						InitContainers: []v1.Container{
+						Containers: []v1.Container{
 							{
-								Name: initContainerName,
+								Name: containerName,
 							},
 						},
-						Containers: containers,
 					},
 				},
 			},
-			mockFunc: func(
-				pods []*v1.Pod,
-				devicesProvider *podresourcetest.MockDevicesProvider,
-				cpusProvider *podresourcetest.MockCPUsProvider,
-				memoryProvider *podresourcetest.MockMemoryProvider,
-				dynamicResourcesProvider *podresourcetest.MockDynamicResourcesProvider) {
-				devicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-				devicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(devs).Maybe()
-				cpusProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(cpus).Maybe()
-				memoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(memory).Maybe()
-				dynamicResourcesProvider.EXPECT().GetDynamicResources(pods[0], &pods[0].Spec.Containers[0]).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-			},
+			devices: []*podresourcesapi.ContainerDevices{},
+			cpus:    []int64{},
+			memory:  []*podresourcesapi.ContainerMemory{},
 			expectedResponse: &podresourcesapi.ListPodResourcesResponse{
 				PodResources: []*podresourcesapi.PodResources{
 					{
@@ -492,11 +110,8 @@ func TestListPodResourcesWithInitContainersV1(t *testing.T) {
 						Namespace: podNamespace,
 						Containers: []*podresourcesapi.ContainerResources{
 							{
-								Name:             containerName,
-								Devices:          devs,
-								CpuIds:           cpus,
-								Memory:           memory,
-								DynamicResources: []*podresourcesapi.DynamicResource{},
+								Name:    containerName,
+								Devices: []*podresourcesapi.ContainerDevices{},
 							},
 						},
 					},
@@ -504,7 +119,7 @@ func TestListPodResourcesWithInitContainersV1(t *testing.T) {
 			},
 		},
 		{
-			desc: "pod having a restartable init container",
+			desc: "pod with devices",
 			pods: []*v1.Pod{
 				{
 					ObjectMeta: metav1.ObjectMeta{
@@ -513,35 +128,17 @@ func TestListPodResourcesWithInitContainersV1(t *testing.T) {
 						UID:       podUID,
 					},
 					Spec: v1.PodSpec{
-						InitContainers: []v1.Container{
+						Containers: []v1.Container{
 							{
-								Name:          initContainerName,
-								RestartPolicy: &containerRestartPolicyAlways,
+								Name: containerName,
 							},
 						},
-						Containers: containers,
 					},
 				},
 			},
-			mockFunc: func(
-				pods []*v1.Pod,
-				devicesProvider *podresourcetest.MockDevicesProvider,
-				cpusProvider *podresourcetest.MockCPUsProvider,
-				memoryProvider *podresourcetest.MockMemoryProvider,
-				dynamicResourcesProvider *podresourcetest.MockDynamicResourcesProvider) {
-				devicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-
-				devicesProvider.EXPECT().GetDevices(string(podUID), initContainerName).Return(devs).Maybe()
-				cpusProvider.EXPECT().GetCPUs(string(podUID), initContainerName).Return(cpus).Maybe()
-				memoryProvider.EXPECT().GetMemory(string(podUID), initContainerName).Return(memory).Maybe()
-				dynamicResourcesProvider.EXPECT().GetDynamicResources(pods[0], &pods[0].Spec.InitContainers[0]).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-				devicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(devs).Maybe()
-				cpusProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(cpus).Maybe()
-				memoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(memory).Maybe()
-				dynamicResourcesProvider.EXPECT().GetDynamicResources(pods[0], &pods[0].Spec.Containers[0]).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-			},
+			devices: devs,
+			cpus:    cpus,
+			memory:  memory,
 			expectedResponse: &podresourcesapi.ListPodResourcesResponse{
 				PodResources: []*podresourcesapi.PodResources{
 					{
@@ -549,18 +146,10 @@ func TestListPodResourcesWithInitContainersV1(t *testing.T) {
 						Namespace: podNamespace,
 						Containers: []*podresourcesapi.ContainerResources{
 							{
-								Name:             initContainerName,
-								Devices:          devs,
-								CpuIds:           cpus,
-								Memory:           memory,
-								DynamicResources: []*podresourcesapi.DynamicResource{},
-							},
-							{
-								Name:             containerName,
-								Devices:          devs,
-								CpuIds:           cpus,
-								Memory:           memory,
-								DynamicResources: []*podresourcesapi.DynamicResource{},
+								Name:    containerName,
+								Devices: devs,
+								CpuIds:  cpus,
+								Memory:  memory,
 							},
 						},
 					},
@@ -569,37 +158,38 @@ func TestListPodResourcesWithInitContainersV1(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(t)
-			mockPodsProvider := podresourcetest.NewMockPodsProvider(t)
-			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(t)
-			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(t)
-			mockDynamicResourcesProvider := podresourcetest.NewMockDynamicResourcesProvider(t)
+			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(mockCtrl)
+			mockPodsProvider := podresourcetest.NewMockPodsProvider(mockCtrl)
+			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(mockCtrl)
+			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(mockCtrl)
 
-			mockPodsProvider.EXPECT().GetPods().Return(tc.pods).Maybe()
-			mockPodsProvider.EXPECT().GetActivePods().Return(tc.pods).Maybe()
-			tc.mockFunc(tc.pods, mockDevicesProvider, mockCPUsProvider, mockMemoryProvider, mockDynamicResourcesProvider)
+			mockPodsProvider.EXPECT().GetPods().Return(tc.pods).AnyTimes().AnyTimes()
+			mockDevicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(tc.devices).AnyTimes()
+			mockCPUsProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(tc.cpus).AnyTimes()
+			mockMemoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(tc.memory).AnyTimes()
+			mockDevicesProvider.EXPECT().UpdateAllocatedDevices().Return().AnyTimes()
+			mockCPUsProvider.EXPECT().GetAllocatableCPUs().Return([]int64{}).AnyTimes()
+			mockDevicesProvider.EXPECT().GetAllocatableDevices().Return([]*podresourcesapi.ContainerDevices{}).AnyTimes()
+			mockMemoryProvider.EXPECT().GetAllocatableMemory().Return([]*podresourcesapi.ContainerMemory{}).AnyTimes()
 
-			providers := PodResourcesProviders{
-				Pods:             mockPodsProvider,
-				Devices:          mockDevicesProvider,
-				Cpus:             mockCPUsProvider,
-				Memory:           mockMemoryProvider,
-				DynamicResources: mockDynamicResourcesProvider,
-			}
-			server := NewV1PodResourcesServer(tCtx, providers)
-			resp, err := server.List(tCtx, &podresourcesapi.ListPodResourcesRequest{})
+			server := NewV1PodResourcesServer(mockPodsProvider, mockDevicesProvider, mockCPUsProvider, mockMemoryProvider)
+			resp, err := server.List(context.TODO(), &podresourcesapi.ListPodResourcesRequest{})
 			if err != nil {
 				t.Errorf("want err = %v, got %q", nil, err)
 			}
-			if tc.expectedResponse.String() != resp.String() {
-				t.Fatalf("want: %+v; got: %+v", tc.expectedResponse, resp)
+			if !equalListResponse(tc.expectedResponse, resp) {
+				t.Errorf("want resp = %s, got %s", tc.expectedResponse.String(), resp.String())
 			}
 		})
 	}
 }
 
 func TestAllocatableResources(t *testing.T) {
-	tCtx := ktesting.Init(t)
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.KubeletPodResourcesGetAllocatable, true)()
+
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
 	allDevs := []*podresourcesapi.ContainerDevices{
 		{
 			ResourceName: "resource",
@@ -659,7 +249,7 @@ func TestAllocatableResources(t *testing.T) {
 	allMemory := []*podresourcesapi.ContainerMemory{
 		{
 			MemoryType: "memory",
-			Size:       5368709120,
+			Size_:      5368709120,
 			Topology: &podresourcesapi.TopologyInfo{
 				Nodes: []*podresourcesapi.NUMANode{
 					{
@@ -670,7 +260,7 @@ func TestAllocatableResources(t *testing.T) {
 		},
 		{
 			MemoryType: "hugepages-2Mi",
-			Size:       1073741824,
+			Size_:      1073741824,
 			Topology: &podresourcesapi.TopologyInfo{
 				Nodes: []*podresourcesapi.NUMANode{
 					{
@@ -681,7 +271,7 @@ func TestAllocatableResources(t *testing.T) {
 		},
 		{
 			MemoryType: "memory",
-			Size:       5368709120,
+			Size_:      5368709120,
 			Topology: &podresourcesapi.TopologyInfo{
 				Nodes: []*podresourcesapi.NUMANode{
 					{
@@ -692,7 +282,7 @@ func TestAllocatableResources(t *testing.T) {
 		},
 		{
 			MemoryType: "hugepages-2Mi",
-			Size:       1073741824,
+			Size_:      1073741824,
 			Topology: &podresourcesapi.TopologyInfo{
 				Nodes: []*podresourcesapi.NUMANode{
 					{
@@ -729,7 +319,6 @@ func TestAllocatableResources(t *testing.T) {
 			desc:       "no devices, no CPUs, all memory",
 			allCPUs:    []int64{},
 			allDevices: []*podresourcesapi.ContainerDevices{},
-			allMemory:  allMemory,
 			expectedAllocatableResourcesResponse: &podresourcesapi.AllocatableResourcesResponse{
 				Memory: allMemory,
 			},
@@ -857,400 +446,126 @@ func TestAllocatableResources(t *testing.T) {
 		},
 	} {
 		t.Run(tc.desc, func(t *testing.T) {
-			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(t)
-			mockPodsProvider := podresourcetest.NewMockPodsProvider(t)
-			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(t)
-			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(t)
+			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(mockCtrl)
+			mockPodsProvider := podresourcetest.NewMockPodsProvider(mockCtrl)
+			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(mockCtrl)
+			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(mockCtrl)
 
-			mockDevicesProvider.EXPECT().GetDevices("", "").Return([]*podresourcesapi.ContainerDevices{}).Maybe()
-			mockCPUsProvider.EXPECT().GetCPUs("", "").Return([]int64{}).Maybe()
-			mockMemoryProvider.EXPECT().GetMemory("", "").Return([]*podresourcesapi.ContainerMemory{}).Maybe()
-			mockDevicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-			mockDevicesProvider.EXPECT().GetAllocatableDevices().Return(tc.allDevices).Maybe()
-			mockCPUsProvider.EXPECT().GetAllocatableCPUs().Return(tc.allCPUs).Maybe()
-			mockMemoryProvider.EXPECT().GetAllocatableMemory().Return(tc.allMemory).Maybe()
+			mockDevicesProvider.EXPECT().GetDevices("", "").Return([]*podresourcesapi.ContainerDevices{}).AnyTimes()
+			mockCPUsProvider.EXPECT().GetCPUs("", "").Return([]int64{}).AnyTimes()
+			mockMemoryProvider.EXPECT().GetMemory("", "").Return([]*podresourcesapi.ContainerMemory{}).AnyTimes()
+			mockDevicesProvider.EXPECT().UpdateAllocatedDevices().Return().AnyTimes()
+			mockDevicesProvider.EXPECT().GetAllocatableDevices().Return(tc.allDevices).AnyTimes()
+			mockCPUsProvider.EXPECT().GetAllocatableCPUs().Return(tc.allCPUs).AnyTimes()
+			mockMemoryProvider.EXPECT().GetAllocatableMemory().Return(tc.allMemory).AnyTimes()
 
-			providers := PodResourcesProviders{
-				Pods:    mockPodsProvider,
-				Devices: mockDevicesProvider,
-				Cpus:    mockCPUsProvider,
-				Memory:  mockMemoryProvider,
-			}
-			server := NewV1PodResourcesServer(tCtx, providers)
+			server := NewV1PodResourcesServer(mockPodsProvider, mockDevicesProvider, mockCPUsProvider, mockMemoryProvider)
 
-			resp, err := server.GetAllocatableResources(tCtx, &podresourcesapi.AllocatableResourcesRequest{})
+			resp, err := server.GetAllocatableResources(context.TODO(), &podresourcesapi.AllocatableResourcesRequest{})
 			if err != nil {
 				t.Errorf("want err = %v, got %q", nil, err)
 			}
 
-			if tc.expectedAllocatableResourcesResponse.String() != resp.String() {
-				t.Fatalf("want: %+v; got: %+v", tc.expectedAllocatableResourcesResponse, resp)
+			if !equalAllocatableResourcesResponse(tc.expectedAllocatableResourcesResponse, resp) {
+				t.Errorf("want resp = %s, got %s", tc.expectedAllocatableResourcesResponse.String(), resp.String())
 			}
 		})
 	}
 }
 
-func TestGetPodResourcesV1(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	podName := "pod-name"
-	podNamespace := "pod-namespace"
-	podUID := types.UID("pod-uid")
-	containerName := "container-name"
-	numaID := int64(1)
-
-	devs := []*podresourcesapi.ContainerDevices{
-		{
-			ResourceName: "resource",
-			DeviceIds:    []string{"dev0", "dev1"},
-			Topology:     &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
+func equalListResponse(respA, respB *podresourcesapi.ListPodResourcesResponse) bool {
+	if len(respA.PodResources) != len(respB.PodResources) {
+		return false
 	}
+	for idx := 0; idx < len(respA.PodResources); idx++ {
+		podResA := respA.PodResources[idx]
+		podResB := respB.PodResources[idx]
+		if podResA.Name != podResB.Name {
+			return false
+		}
+		if podResA.Namespace != podResB.Namespace {
+			return false
+		}
+		if len(podResA.Containers) != len(podResB.Containers) {
+			return false
+		}
+		for jdx := 0; jdx < len(podResA.Containers); jdx++ {
+			cntA := podResA.Containers[jdx]
+			cntB := podResB.Containers[jdx]
 
-	cpus := []int64{12, 23, 30}
-
-	memory := []*podresourcesapi.ContainerMemory{
-		{
-			MemoryType: "memory",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-		{
-			MemoryType: "hugepages-1Gi",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-	}
-
-	containers := []v1.Container{
-		{
-			Name: containerName,
-		},
-	}
-
-	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: podNamespace,
-			UID:       podUID,
-		},
-		Spec: v1.PodSpec{
-			Containers: containers,
-		},
-	}
-
-	pluginCDIDevices := []*podresourcesapi.CDIDevice{{Name: "dra-dev0"}, {Name: "dra-dev1"}}
-	draDriverName := "dra.example.com"
-	poolName := "worker-1-pool"
-	deviceName := "gpu-1"
-	draDevs := []*podresourcesapi.DynamicResource{
-		{
-			ClaimName:      "claim-name",
-			ClaimNamespace: "default",
-			ClaimResources: []*podresourcesapi.ClaimResource{{CdiDevices: pluginCDIDevices, DriverName: draDriverName, PoolName: poolName, DeviceName: deviceName}},
-		},
-	}
-
-	for _, tc := range []struct {
-		desc             string
-		err              error
-		exist            bool
-		pod              *v1.Pod
-		devices          []*podresourcesapi.ContainerDevices
-		cpus             []int64
-		memory           []*podresourcesapi.ContainerMemory
-		dynamicResources []*podresourcesapi.DynamicResource
-		expectedResponse *podresourcesapi.GetPodResourcesResponse
-	}{
-		{
-			desc:             "pod not exist",
-			err:              fmt.Errorf("pod %s in namespace %s not found", podName, podNamespace),
-			exist:            false,
-			pod:              nil,
-			devices:          []*podresourcesapi.ContainerDevices{},
-			cpus:             []int64{},
-			memory:           []*podresourcesapi.ContainerMemory{},
-			dynamicResources: []*podresourcesapi.DynamicResource{},
-
-			expectedResponse: &podresourcesapi.GetPodResourcesResponse{},
-		},
-		{
-			desc:             "pod without devices",
-			err:              nil,
-			exist:            true,
-			pod:              pod,
-			devices:          []*podresourcesapi.ContainerDevices{},
-			cpus:             []int64{},
-			memory:           []*podresourcesapi.ContainerMemory{},
-			dynamicResources: []*podresourcesapi.DynamicResource{},
-			expectedResponse: &podresourcesapi.GetPodResourcesResponse{
-				PodResources: &podresourcesapi.PodResources{
-					Name:      podName,
-					Namespace: podNamespace,
-					Containers: []*podresourcesapi.ContainerResources{
-						{
-							Name:             containerName,
-							Devices:          []*podresourcesapi.ContainerDevices{},
-							DynamicResources: []*podresourcesapi.DynamicResource{},
-						},
-					},
-				},
-			},
-		},
-		{
-			desc:             "pod with devices",
-			err:              nil,
-			exist:            true,
-			pod:              pod,
-			devices:          devs,
-			cpus:             cpus,
-			memory:           memory,
-			dynamicResources: draDevs,
-			expectedResponse: &podresourcesapi.GetPodResourcesResponse{
-				PodResources: &podresourcesapi.PodResources{
-					Name:      podName,
-					Namespace: podNamespace,
-					Containers: []*podresourcesapi.ContainerResources{
-						{
-							Name:             containerName,
-							Devices:          devs,
-							CpuIds:           cpus,
-							Memory:           memory,
-							DynamicResources: draDevs,
-						},
-					},
-				},
-			},
-		},
-	} {
-		t.Run(tc.desc, func(t *testing.T) {
-			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(t)
-			mockPodsProvider := podresourcetest.NewMockPodsProvider(t)
-			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(t)
-			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(t)
-			mockDynamicResourcesProvider := podresourcetest.NewMockDynamicResourcesProvider(t)
-
-			mockPodsProvider.EXPECT().GetPodByName(podNamespace, podName).Return(tc.pod, tc.exist).Maybe()
-			mockDevicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(tc.devices).Maybe()
-			mockCPUsProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(tc.cpus).Maybe()
-			mockMemoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(tc.memory).Maybe()
-			mockDynamicResourcesProvider.EXPECT().GetDynamicResources(pod, &containers[0]).Return(tc.dynamicResources).Maybe()
-			mockDevicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-			mockCPUsProvider.EXPECT().GetAllocatableCPUs().Return([]int64{}).Maybe()
-			mockDevicesProvider.EXPECT().GetAllocatableDevices().Return([]*podresourcesapi.ContainerDevices{}).Maybe()
-			mockMemoryProvider.EXPECT().GetAllocatableMemory().Return([]*podresourcesapi.ContainerMemory{}).Maybe()
-
-			providers := PodResourcesProviders{
-				Pods:             mockPodsProvider,
-				Devices:          mockDevicesProvider,
-				Cpus:             mockCPUsProvider,
-				Memory:           mockMemoryProvider,
-				DynamicResources: mockDynamicResourcesProvider,
+			if cntA.Name != cntB.Name {
+				return false
 			}
-			server := NewV1PodResourcesServer(tCtx, providers)
-			podReq := &podresourcesapi.GetPodResourcesRequest{PodName: podName, PodNamespace: podNamespace}
-			resp, err := server.Get(tCtx, podReq)
-
-			if err != nil {
-				if err.Error() != tc.err.Error() {
-					t.Errorf("want exit = %v, got %v", tc.err, err)
-				}
-			} else {
-				if err != tc.err {
-					t.Errorf("want exit = %v, got %v", tc.err, err)
-				} else {
-					if tc.expectedResponse.String() != resp.String() {
-						t.Fatalf("want: %+v; got: %+v", tc.expectedResponse, resp)
-					}
-				}
+			if !equalInt64s(cntA.CpuIds, cntB.CpuIds) {
+				return false
 			}
-		})
-	}
 
+			if !equalContainerDevices(cntA.Devices, cntB.Devices) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
-func TestGetPodResourcesWithInitContainersV1(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	podName := "pod-name"
-	podNamespace := "pod-namespace"
-	podUID := types.UID("pod-uid")
-	initContainerName := "init-container-name"
-	containerName := "container-name"
-	numaID := int64(1)
-	containerRestartPolicyAlways := v1.ContainerRestartPolicyAlways
-
-	devs := []*podresourcesapi.ContainerDevices{
-		{
-			ResourceName: "resource",
-			DeviceIds:    []string{"dev0", "dev1"},
-			Topology:     &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
+func equalContainerDevices(devA, devB []*podresourcesapi.ContainerDevices) bool {
+	if len(devA) != len(devB) {
+		return false
 	}
 
-	cpus := []int64{12, 23, 30}
+	for idx := 0; idx < len(devA); idx++ {
+		cntDevA := devA[idx]
+		cntDevB := devB[idx]
 
-	memory := []*podresourcesapi.ContainerMemory{
-		{
-			MemoryType: "memory",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
-		{
-			MemoryType: "hugepages-1Gi",
-			Size:       1073741824,
-			Topology:   &podresourcesapi.TopologyInfo{Nodes: []*podresourcesapi.NUMANode{{ID: numaID}}},
-		},
+		if cntDevA.ResourceName != cntDevB.ResourceName {
+			return false
+		}
+		if !equalTopology(cntDevA.Topology, cntDevB.Topology) {
+			return false
+		}
+		if !equalStrings(cntDevA.DeviceIds, cntDevB.DeviceIds) {
+			return false
+		}
 	}
 
-	containers := []v1.Container{
-		{
-			Name: containerName,
-		},
+	return true
+}
+
+func equalInt64s(a, b []int64) bool {
+	if len(a) != len(b) {
+		return false
 	}
+	aCopy := append([]int64{}, a...)
+	sort.Slice(aCopy, func(i, j int) bool { return aCopy[i] < aCopy[j] })
+	bCopy := append([]int64{}, b...)
+	sort.Slice(bCopy, func(i, j int) bool { return bCopy[i] < bCopy[j] })
+	return reflect.DeepEqual(aCopy, bCopy)
+}
 
-	for _, tc := range []struct {
-		desc     string
-		pod      *v1.Pod
-		mockFunc func(
-			*v1.Pod,
-			*podresourcetest.MockDevicesProvider,
-			*podresourcetest.MockCPUsProvider,
-			*podresourcetest.MockMemoryProvider,
-			*podresourcetest.MockDynamicResourcesProvider)
-		expectedResponse *podresourcesapi.GetPodResourcesResponse
-	}{
-		{
-			desc: "pod having an init container",
-			pod: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      podName,
-					Namespace: podNamespace,
-					UID:       podUID,
-				},
-				Spec: v1.PodSpec{
-					InitContainers: []v1.Container{
-						{
-							Name: initContainerName,
-						},
-					},
-					Containers: containers,
-				},
-			},
-			mockFunc: func(
-				pod *v1.Pod,
-				devicesProvider *podresourcetest.MockDevicesProvider,
-				cpusProvider *podresourcetest.MockCPUsProvider,
-				memoryProvider *podresourcetest.MockMemoryProvider,
-				dynamicResourcesProvider *podresourcetest.MockDynamicResourcesProvider) {
-				devicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-				devicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(devs).Maybe()
-				cpusProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(cpus).Maybe()
-				memoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(memory).Maybe()
-				dynamicResourcesProvider.EXPECT().GetDynamicResources(pod, &pod.Spec.Containers[0]).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-			},
-			expectedResponse: &podresourcesapi.GetPodResourcesResponse{
-				PodResources: &podresourcesapi.PodResources{
-					Name:      podName,
-					Namespace: podNamespace,
-					Containers: []*podresourcesapi.ContainerResources{
-						{
-							Name:             containerName,
-							Devices:          devs,
-							CpuIds:           cpus,
-							Memory:           memory,
-							DynamicResources: []*podresourcesapi.DynamicResource{},
-						},
-					},
-				},
-			},
-		},
-		{
-			desc: "pod having a restartable init container",
-			pod: &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      podName,
-					Namespace: podNamespace,
-					UID:       podUID,
-				},
-				Spec: v1.PodSpec{
-					InitContainers: []v1.Container{
-						{
-							Name:          initContainerName,
-							RestartPolicy: &containerRestartPolicyAlways,
-						},
-					},
-					Containers: containers,
-				},
-			},
-			mockFunc: func(
-				pod *v1.Pod,
-				devicesProvider *podresourcetest.MockDevicesProvider,
-				cpusProvider *podresourcetest.MockCPUsProvider,
-				memoryProvider *podresourcetest.MockMemoryProvider,
-				dynamicResourcesProvider *podresourcetest.MockDynamicResourcesProvider) {
-				devicesProvider.EXPECT().UpdateAllocatedDevices().Return().Maybe()
-
-				devicesProvider.EXPECT().GetDevices(string(podUID), initContainerName).Return(devs).Maybe()
-				cpusProvider.EXPECT().GetCPUs(string(podUID), initContainerName).Return(cpus).Maybe()
-				memoryProvider.EXPECT().GetMemory(string(podUID), initContainerName).Return(memory).Maybe()
-				dynamicResourcesProvider.EXPECT().GetDynamicResources(pod, &pod.Spec.InitContainers[0]).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-				devicesProvider.EXPECT().GetDevices(string(podUID), containerName).Return(devs).Maybe()
-				cpusProvider.EXPECT().GetCPUs(string(podUID), containerName).Return(cpus).Maybe()
-				memoryProvider.EXPECT().GetMemory(string(podUID), containerName).Return(memory).Maybe()
-				dynamicResourcesProvider.EXPECT().GetDynamicResources(pod, &pod.Spec.Containers[0]).Return([]*podresourcesapi.DynamicResource{}).Maybe()
-
-			},
-			expectedResponse: &podresourcesapi.GetPodResourcesResponse{
-				PodResources: &podresourcesapi.PodResources{
-					Name:      podName,
-					Namespace: podNamespace,
-					Containers: []*podresourcesapi.ContainerResources{
-						{
-							Name:             initContainerName,
-							Devices:          devs,
-							CpuIds:           cpus,
-							Memory:           memory,
-							DynamicResources: []*podresourcesapi.DynamicResource{},
-						},
-						{
-							Name:             containerName,
-							Devices:          devs,
-							CpuIds:           cpus,
-							Memory:           memory,
-							DynamicResources: []*podresourcesapi.DynamicResource{},
-						},
-					},
-				},
-			},
-		},
-	} {
-		t.Run(tc.desc, func(t *testing.T) {
-			mockDevicesProvider := podresourcetest.NewMockDevicesProvider(t)
-			mockPodsProvider := podresourcetest.NewMockPodsProvider(t)
-			mockCPUsProvider := podresourcetest.NewMockCPUsProvider(t)
-			mockMemoryProvider := podresourcetest.NewMockMemoryProvider(t)
-			mockDynamicResourcesProvider := podresourcetest.NewMockDynamicResourcesProvider(t)
-
-			mockPodsProvider.EXPECT().GetPodByName(podNamespace, podName).Return(tc.pod, true).Maybe()
-			tc.mockFunc(tc.pod, mockDevicesProvider, mockCPUsProvider, mockMemoryProvider, mockDynamicResourcesProvider)
-
-			providers := PodResourcesProviders{
-				Pods:             mockPodsProvider,
-				Devices:          mockDevicesProvider,
-				Cpus:             mockCPUsProvider,
-				Memory:           mockMemoryProvider,
-				DynamicResources: mockDynamicResourcesProvider,
-			}
-			server := NewV1PodResourcesServer(tCtx, providers)
-			podReq := &podresourcesapi.GetPodResourcesRequest{PodName: podName, PodNamespace: podNamespace}
-			resp, err := server.Get(tCtx, podReq)
-			if err != nil {
-				t.Errorf("want err = %v, got %q", nil, err)
-			}
-			if tc.expectedResponse.String() != resp.String() {
-				t.Fatalf("want: %+v; got: %+v", tc.expectedResponse, resp)
-			}
-		})
+func equalStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
 	}
+	aCopy := append([]string{}, a...)
+	sort.Strings(aCopy)
+	bCopy := append([]string{}, b...)
+	sort.Strings(bCopy)
+	return reflect.DeepEqual(aCopy, bCopy)
+}
+
+func equalTopology(a, b *podresourcesapi.TopologyInfo) bool {
+	if a == nil && b != nil {
+		return false
+	}
+	if a != nil && b == nil {
+		return false
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func equalAllocatableResourcesResponse(respA, respB *podresourcesapi.AllocatableResourcesResponse) bool {
+	if !equalInt64s(respA.CpuIds, respB.CpuIds) {
+		return false
+	}
+	return equalContainerDevices(respA.Devices, respB.Devices)
 }

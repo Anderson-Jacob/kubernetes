@@ -24,18 +24,18 @@ set -o nounset
 set -o pipefail
 
 ### Hardcoded constants
-DEFAULT_CNI_VERSION='v1.9.1'
-# CNI HASH for amd64 sha512
-DEFAULT_CNI_HASH='3ea8a76852b7ddc62c087a34cccca2cb29822ca24214928cd172b28bf9d1486000ba3eb71a156445af31ff6a92c1dc3e01e702546c6ee016ef13fae06ccfb8fc'
-DEFAULT_NPD_VERSION='v1.34.0'
-DEFAULT_NPD_HASH_AMD64='3c55ff6ffadd77dbc3df3774d13164587103ca87c8b6914f5c71c87d8f498b78621e0c96538bb3c69f8f1b4194a6da553aa56b1b52001a7d9a67776ac24e80bd'
-DEFAULT_NPD_HASH_ARM64='ca1d34e64b80f6b2bdf86cfde95154122d6e14c707a748ea6fc414a55f391b1bb572a96b6b2c285996af0232917fa87e14e037125aa03a62247383af3e48c095'
-DEFAULT_CRICTL_VERSION='v1.35.0'
-DEFAULT_CRICTL_AMD64_SHA512='99c86c3d6fd63e6bdd6bac75ca16401517c59aa78ce30554e15bfca7bc775aef54066889aa9855c500772c1ff2a5efe35d543270966f27adbbb80fef2f037ba1'
-DEFAULT_CRICTL_ARM64_SHA512='710a1455a926333731d817bde38b010dddbd5a338ccf209ee33625015ca3ce6f671d9bad8f4c918e0ad0332391b226b3d6e6834049c11e88dc0edb32a956f1a2'
+DEFAULT_CNI_VERSION='v0.9.1'
+DEFAULT_CNI_HASH='b5a59660053a5f1a33b5dd5624d9ed61864482d9dc8e5b79c9b3afc3d6f62c9830e1c30f9ccba6ee76f5fb1ff0504e58984420cc0680b26cb643f1cb07afbd1c'
+DEFAULT_NPD_VERSION='v0.8.9'
+DEFAULT_NPD_HASH_AMD64='4919c47447c5f3871c1dc3171bbb817a38c8c8d07a6ce55a77d43cadc098e9ad608ceeab121eec00c13c0b6a2cc3488544d61ce84cdade1823f3fd5163a952de'
+DEFAULT_AUTH_PROVIDER_GCP_HASH_AMD64='88d9fa581002973170ca58427763f00355b24fbabd66f7fee725a0845ad88bee644e60eed2d95a5721e6ae0056a81a5990bf02148ea49817c174bcb2cc9c0626'
+DEFAULT_AUTH_PROVIDER_GCP_VERSION='v0.24.0'
+# TODO (SergeyKanzhelev): fill up for npd 0.8.9+
+DEFAULT_NPD_HASH_ARM64='8ccb42a862efdfc1f25ca9a22f3fd36f9fdff1ac618dd7d39e3b5991505dd610d432364420896ad71f42197a116f28a85dde58b129baa075ebb7312caa57f852'
+DEFAULT_CRICTL_VERSION='v1.25.0'
+DEFAULT_CRICTL_AMD64_SHA512='73a4293df9beeae2ffef1aa9850996506f5e9991ff5d818c312f4907c846847f44b9cd0adf976b9eac08359e95480e1dbafa3c3ec341c04ed5f1a7765e8be075'
+DEFAULT_CRICTL_ARM64_SHA512='76f9fb918360d7eff9c2ce5b0ca571917f0f0d91a05c567fe12b023f563eb4679a166b8ba522b2fd781e64778c72695c059a0b7cdf0959a9974d77918bf9ce34'
 DEFAULT_MOUNTER_TAR_SHA='7956fd42523de6b3107ddc3ce0e75233d2fcb78436ff07a1389b6eaac91fb2b1b72a08f7a219eaf96ba1ca4da8d45271002e0d60e0644e796c665f99bb356516'
-AUTH_PROVIDER_GCP_HASH_LINUX_AMD64="${AUTH_PROVIDER_GCP_HASH_LINUX_AMD64:-a3d00131ddd427db2f99a3c355bf416f9872dbdf445992ae56fc51c28ff5e50f0d225f3cd76eab2e89cb9a179f30af00d8a04fc209e43be70cf00525a7daeeae}"
-AUTH_PROVIDER_GCP_HASH_LINUX_ARM64="${AUTH_PROVIDER_GCP_HASH_LINUX_ARM64:-d0466ae554fef91165260b7ae3ef5c8bce3607015ec31461c3413de6a1257b7f305bd0ce30cddc112f6707420d5012600918f249e808d0c8ff262692a76ad30d}"
 ###
 
 # Standard curl flags.
@@ -225,36 +225,6 @@ function download-or-bust {
   done
 }
 
-# Robust download with retry and exponential backoff
-function download-robust {
-  local description="$1" dest_dir="$2" url="$3"
-  
-  local max_attempts=5 attempt=1 delay=5
-  local file="${url##*/}"
-  local temp_file="${dest_dir}/.${file}.tmp"
-  
-  while [[ ${attempt} -le ${max_attempts} ]]; do
-    rm -f "${temp_file}"
-    
-    if curl --fail --location --silent --show-error --connect-timeout 20 --max-time 900 \
-       --retry 3 --retry-delay 2 -o "${temp_file}" "${url}"; then
-      mv "${temp_file}" "${dest_dir}/${file}"
-      echo "== Downloaded ${description} from ${url}"
-      return 0
-    fi
-    rm -f "${temp_file}"
-    
-    if [[ ${attempt} -lt ${max_attempts} ]]; then
-      sleep "${delay}"
-      delay=$((delay * 2))
-    fi
-    ((attempt++))
-  done
-  
-  echo "ERROR: Failed to download ${description} after ${max_attempts} attempts from ${url}"
-  return 1
-}
-
 function is-preloaded {
   local -r key=$1
   local -r value=$2
@@ -284,7 +254,7 @@ function install-gci-mounter-tools {
   mkdir -p "${CONTAINERIZED_MOUNTER_HOME}"
   chmod a+x "${CONTAINERIZED_MOUNTER_HOME}"
   mkdir -p "${CONTAINERIZED_MOUNTER_HOME}/rootfs"
-  download-or-bust "${mounter_tar_sha}" "https://dl.k8s.io/gci-mounter/mounter.tar"
+  download-or-bust "${mounter_tar_sha}" "https://storage.googleapis.com/kubernetes-release/gci-mounter/mounter.tar"
   cp "${KUBE_HOME}/kubernetes/server/bin/mounter" "${CONTAINERIZED_MOUNTER_HOME}/mounter"
   chmod a+x "${CONTAINERIZED_MOUNTER_HOME}/mounter"
   mv "${KUBE_HOME}/mounter.tar" /tmp/mounter.tar
@@ -326,14 +296,9 @@ function install-node-problem-detector {
     return
   fi
 
-  if [[ -n "${NODE_PROBLEM_DETECTOR_RELEASE_PATH:-}" ]]; then
-    echo "Downloading ${npd_tar} from ${NODE_PROBLEM_DETECTOR_RELEASE_PATH}."
-    local -r download_path="${NODE_PROBLEM_DETECTOR_RELEASE_PATH}/node-problem-detector/${npd_tar}"
-  else
-    echo "Downloading ${npd_tar} from github."
-    local -r download_path="https://github.com/kubernetes/node-problem-detector/releases/download/${npd_version}/${npd_tar}"
-  fi
-  download-or-bust "${npd_hash}" "${download_path}"
+  echo "Downloading ${npd_tar}."
+  local -r npd_release_path="${NODE_PROBLEM_DETECTOR_RELEASE_PATH:-https://storage.googleapis.com/kubernetes-release}"
+  download-or-bust "${npd_hash}" "${npd_release_path}/node-problem-detector/${npd_tar}"
   local -r npd_dir="${KUBE_HOME}/node-problem-detector"
   mkdir -p "${npd_dir}"
   tar xzf "${KUBE_HOME}/${npd_tar}" -C "${npd_dir}" --overwrite
@@ -404,7 +369,7 @@ EOF
   fi
 
   echo "Downloading crictl"
-  local -r crictl_path="https://github.com/kubernetes-sigs/cri-tools/releases/download/${crictl_version}"
+  local -r crictl_path="https://storage.googleapis.com/k8s-artifacts-cri-tools/release/${crictl_version}"
   download-or-bust "${crictl_hash}" "${crictl_path}/${crictl}"
   tar xf "${crictl}"
   mv crictl "${KUBE_BIN}/crictl"
@@ -448,6 +413,8 @@ function install-kube-manifests {
   if [[ -e "${dst_dir}/kubernetes/gci-trusty/gke-internal-configure-helper.sh" ]]; then
     cp "${dst_dir}/kubernetes/gci-trusty/gke-internal-configure-helper.sh" "${KUBE_BIN}/"
   fi
+
+  cp "${dst_dir}/kubernetes/gci-trusty/health-monitor.sh" "${KUBE_BIN}/health-monitor.sh"
 
   rm -f "${KUBE_HOME}/${manifests_tar}"
   rm -f "${KUBE_HOME}/${manifests_tar}.sha512"
@@ -510,167 +477,102 @@ function load-docker-images {
   fi
 }
 
-# Create containerd systemd service (needed when skipping apt install)
-function ensure-containerd-systemd-service {
-  local -r svc="/etc/systemd/system/containerd.service"
-  [[ -f "${svc}" ]] && return 0
-  cat > "${svc}" <<'EOF'
-[Unit]
-Description=containerd container runtime
-Documentation=https://containerd.io
-After=network.target local-fs.target
-[Service]
-ExecStartPre=-/sbin/modprobe overlay
-ExecStart=/usr/bin/containerd
-Type=notify
-Delegate=yes
-KillMode=process
-Restart=always
-RestartSec=5
-LimitNPROC=infinity
-LimitCORE=infinity
-LimitNOFILE=infinity
-TasksMax=infinity
-OOMScoreAdjust=-999
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload && systemctl enable containerd
-}
-
-# Download and install containerd binary from GitHub
-function install-containerd-binary {
-  local -r version="$1" temp_dir="$(mktemp -d)"
-  local -r url="https://github.com/containerd/containerd/releases/download/${version}/containerd-${version#v}-${HOST_PLATFORM}-${HOST_ARCH}.tar.gz"
-  if download-robust "containerd ${version}" "${temp_dir}" "${url}"; then
-    tar --overwrite -xzf "${temp_dir}"/containerd-*.tar.gz -C /usr/
-    rm -rf "${temp_dir}"; return 0
-  fi
-  rm -rf "${temp_dir}"; return 1
-}
-
-# Download and install runc binary from GitHub
-function install-runc-binary {
-  local -r version="$1" temp_dir="$(mktemp -d)"
-  local -r url="https://github.com/opencontainers/runc/releases/download/${version}/runc.${HOST_ARCH}"
-  if download-robust "runc ${version}" "${temp_dir}" "${url}"; then
-    cp "${temp_dir}/runc.${HOST_ARCH}" /usr/sbin/runc && chmod 755 /usr/sbin/runc
-    rm -rf "${temp_dir}"; return 0
-  fi
-  rm -rf "${temp_dir}"; return 1
-}
-
-# Install containerd on Ubuntu. When both UBUNTU_INSTALL_CONTAINERD_VERSION and
-# UBUNTU_INSTALL_RUNC_VERSION are set, skips apt and downloads binaries directly.
+# If we are on ubuntu we can try to install containerd
 function install-containerd-ubuntu {
+  # bailout if we are not on ubuntu
   if [[ -z "$(command -v lsb_release)" || $(lsb_release -si) != "Ubuntu" ]]; then
-    echo "Unable to automatically install containerd in non-ubuntu image. Bailing out..."; exit 2
-  fi
-
-  local -r custom_containerd="${UBUNTU_INSTALL_CONTAINERD_VERSION:-}"
-  local -r custom_runc="${UBUNTU_INSTALL_RUNC_VERSION:-}"
-
-  # Both versions specified: skip apt, install binaries directly
-  if [[ -n "${custom_containerd}" && -n "${custom_runc}" ]]; then
-    echo "Installing containerd ${custom_containerd} and runc ${custom_runc} (skipping apt)"
-    ensure-containerd-systemd-service
-    install-containerd-binary "${custom_containerd}" || { echo "ERROR: containerd download failed"; exit 1; }
-    install-runc-binary "${custom_runc}" || { echo "ERROR: runc download failed"; exit 1; }
-    systemctl start containerd
-    return
-  fi
-
-  # Install from Docker apt repo, optionally override binaries
-  local -r release="$(lsb_release -cs)"
-  local -r keyring="/etc/apt/keyrings/docker.gpg"
-  mkdir -p "$(dirname "${keyring}")"
-  # shellcheck disable=SC2086
-  curl ${CURL_FLAGS} -fsSL "https://download.docker.com/${HOST_PLATFORM}/$(. /etc/os-release; echo "$ID")/gpg" \
-    | gpg --batch --dearmor -o "${keyring}"
-  chmod a+r "${keyring}"
-  echo "deb [arch=${HOST_ARCH} signed-by=${keyring}] https://download.docker.com/${HOST_PLATFORM}/$(. /etc/os-release; echo "$ID") ${release} stable" \
-    > /etc/apt/sources.list.d/docker.list
-
-  apt-get update && apt-get install -y --no-install-recommends containerd.io
-  rm -rf /var/lib/apt/lists/*
-
-  systemctl stop containerd
-  [[ -n "${custom_containerd}" ]] && install-containerd-binary "${custom_containerd}"
-  [[ -n "${custom_runc}" ]] && install-runc-binary "${custom_runc}"
-  systemctl start containerd
-}
-
-# If we are on cos we can try to install containerd
-function install-containerd-cos {
-  # bailout if we are not on COS
-  if [ -e /etc/os-release ] && ! grep -q "ID=cos" /etc/os-release; then
-    echo "Unable to automatically install containerd in non-cos image. Bailing out..."
+    echo "Unable to automatically install containerd in non-ubuntu image. Bailing out..."
     exit 2
   fi
 
+  # Install dependencies, some of these are already installed in the image but
+  # that's fine since they won't re-install and we can reuse the code below
+  # for another image someday.
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    apt-transport-https \
+    ca-certificates \
+    socat \
+    curl \
+    gnupg2 \
+    software-properties-common \
+    lsb-release
+
+  release=$(lsb_release -cs)
+
+  # Add the Docker apt-repository (as we install containerd from there)
+  # shellcheck disable=SC2086
+  curl ${CURL_FLAGS} \
+    --location \
+    "https://download.docker.com/${HOST_PLATFORM}/$(. /etc/os-release; echo "$ID")/gpg" \
+  | apt-key add -
+  add-apt-repository \
+    "deb [arch=${HOST_ARCH}] https://download.docker.com/${HOST_PLATFORM}/$(. /etc/os-release; echo "$ID") \
+    $release stable"
+
+  # Install containerd from Docker repo
+  apt-get update && \
+    apt-get install -y --no-install-recommends containerd
+  rm -rf /var/lib/apt/lists/*
+
   # Override to latest versions of containerd and runc
   systemctl stop containerd
-  mkdir -p /home/containerd/
-  mount --bind /home/containerd /home/containerd
-  mount -o remount,exec /home/containerd
-  if [[ -n "${COS_INSTALL_CONTAINERD_VERSION:-}" ]]; then
-    local temp_dir
-    temp_dir=$(mktemp -d)
-    
-    # Download containerd
-    if download-robust "containerd ${COS_INSTALL_CONTAINERD_VERSION}" "${temp_dir}" \
-       "https://github.com/containerd/containerd/releases/download/${COS_INSTALL_CONTAINERD_VERSION}/containerd-${COS_INSTALL_CONTAINERD_VERSION:1}-${HOST_PLATFORM}-${HOST_ARCH}.tar.gz"; then
-      tar --overwrite -xzv -C /home/containerd/ -f "${temp_dir}"/containerd-*.tar.gz
-      cp /usr/lib/systemd/system/containerd.service /etc/systemd/system/containerd.service
-      sed -i 's|ExecStart=.*|ExecStart=/home/containerd/bin/containerd|' /etc/systemd/system/containerd.service
+  if [[ -n "${UBUNTU_INSTALL_CONTAINERD_VERSION:-}" ]]; then
+    # TODO(https://github.com/containerd/containerd/issues/2901): Remove this check once containerd has arm64 release.
+    if [[ $(dpkg --print-architecture) != "amd64" ]]; then
+      echo "Unable to automatically install containerd in non-amd64 image. Bailing out..."
+      exit 2
     fi
-    rm -rf "${temp_dir}"
+    # containerd versions have slightly different url(s), so try both
+    # shellcheck disable=SC2086
+    ( curl ${CURL_FLAGS} \
+        --location \
+        "https://github.com/containerd/containerd/releases/download/${UBUNTU_INSTALL_CONTAINERD_VERSION}/containerd-${UBUNTU_INSTALL_CONTAINERD_VERSION:1}-${HOST_PLATFORM}-${HOST_ARCH}.tar.gz" \
+      || curl ${CURL_FLAGS} \
+        --location \
+        "https://github.com/containerd/containerd/releases/download/${UBUNTU_INSTALL_CONTAINERD_VERSION}/containerd-${UBUNTU_INSTALL_CONTAINERD_VERSION:1}.${HOST_PLATFORM}-${HOST_ARCH}.tar.gz" ) \
+    | tar --overwrite -xzv -C /usr/
   fi
-  if [[ -n "${COS_INSTALL_RUNC_VERSION:-}" ]]; then
-    local temp_dir
-    temp_dir=$(mktemp -d)
-    mkdir -p /home/containerd/bin
-    
-    # Download and install runc
-    if download-robust "runc ${COS_INSTALL_RUNC_VERSION}" "${temp_dir}" \
-       "https://github.com/opencontainers/runc/releases/download/${COS_INSTALL_RUNC_VERSION}/runc.${HOST_ARCH}"; then
-      cp "${temp_dir}/runc.${HOST_ARCH}" /home/containerd/bin/runc && chmod 755 /home/containerd/bin/runc
-      sed -i "/\[Service\]/a Environment=PATH=/home/containerd/bin:$PATH" /etc/systemd/system/containerd.service
+  if [[ -n "${UBUNTU_INSTALL_RUNC_VERSION:-}" ]]; then
+    # TODO: Remove this check once runc has arm64 release.
+    if [[ $(dpkg --print-architecture) != "amd64" ]]; then
+      echo "Unable to automatically install runc in non-amd64. Bailing out..."
+      exit 2
     fi
-    rm -rf "${temp_dir}"
+    # shellcheck disable=SC2086
+    curl ${CURL_FLAGS} \
+      --location \
+      "https://github.com/opencontainers/runc/releases/download/${UBUNTU_INSTALL_RUNC_VERSION}/runc.${HOST_ARCH}" --output /usr/sbin/runc \
+    && chmod 755 /usr/sbin/runc
   fi
-  systemctl daemon-reload
   sudo systemctl start containerd
 }
 
 function install-auth-provider-gcp {
-  local -r filename="auth-provider-gcp"
-  local -r auth_provider_storage_full_path="${AUTH_PROVIDER_GCP_STORAGE_PATH}/${AUTH_PROVIDER_GCP_VERSION}/auth-provider-gcp/${HOST_PLATFORM}/${HOST_ARCH}/${filename}"
-  echo "Downloading auth-provider-gcp ${auth_provider_storage_full_path}" .
+  local -r auth_provider_tar="auth-provider-gcp-${DEFAULT_AUTH_PROVIDER_GCP_VERSION}-${HOST_PLATFORM}_${HOST_ARCH}.tar.gz"
+  echo "Downloading auth-provider-gcp ${auth_provider_tar}" .
 
-  case "${HOST_ARCH}" in
-    amd64)
-      local -r auth_provider_gcp_hash="${AUTH_PROVIDER_GCP_HASH_LINUX_AMD64}"
-      ;;
-    arm64)
-      local -r auth_provider_gcp_hash="${AUTH_PROVIDER_GCP_HASH_LINUX_ARM64}"
-      ;;
-    *)
-      echo "Unrecognized version and platform/arch combination: ${HOST_PLATFORM}/${HOST_ARCH}"
-      exit 1
-  esac
+  local -r auth_provider_release_path="https://storage.googleapis.com/cloud-provider-gcp"
+  download-or-bust "${DEFAULT_AUTH_PROVIDER_GCP_HASH_AMD64}" "${auth_provider_release_path}/${auth_provider_tar}"
 
-  download-or-bust "${auth_provider_gcp_hash}" "${auth_provider_storage_full_path}"
+  # Keep in sync with --image-credential-provider-bin-dir in ../util.sh
+  local auth_provider_dir="${KUBE_HOME}/auth-provider-gcp"
+  mkdir -p "${auth_provider_dir}"
+  tar xzf "${KUBE_HOME}/${auth_provider_tar}" -C "${auth_provider_dir}" --overwrite
+  mv "${auth_provider_dir}/auth-provider-gcp" "${KUBE_BIN}"
+  chmod a+x "${KUBE_BIN}/auth-provider-gcp"
 
-  mv "${KUBE_HOME}/${filename}" "${AUTH_PROVIDER_GCP_LINUX_BIN_DIR}"
-  chmod a+x "${AUTH_PROVIDER_GCP_LINUX_BIN_DIR}/${filename}"
+  rm -f "${KUBE_HOME}/${auth_provider_tar}"
+  rmdir "${auth_provider_dir}"
 
-  cat > "${AUTH_PROVIDER_GCP_LINUX_CONF_FILE}" << EOF
+  # Keep in sync with --image-credential-provider-config in ../util.sh
+  local auth_config_file="${KUBE_HOME}/cri_auth_config.yaml"
+  cat >> "${auth_config_file}" << EOF
 kind: CredentialProviderConfig
-apiVersion: kubelet.config.k8s.io/v1
+apiVersion: kubelet.config.k8s.io/v1beta1
 providers:
   - name: auth-provider-gcp
-    apiVersion: credentialprovider.kubelet.k8s.io/v1
+    apiVersion: credentialprovider.kubelet.k8s.io/v1beta1
     matchImages:
     - "container.cloud.google.com"
     - "gcr.io"
@@ -685,11 +587,8 @@ EOF
 
 function ensure-containerd-runtime {
   # Install containerd/runc if requested
-  if [[ ( -n "${UBUNTU_INSTALL_CONTAINERD_VERSION:-}" || -n "${UBUNTU_INSTALL_RUNC_VERSION:-}" ) && "$(lsb_release -si)" == "Ubuntu" ]]; then
+  if [[ -n "${UBUNTU_INSTALL_CONTAINERD_VERSION:-}" || -n "${UBUNTU_INSTALL_RUNC_VERSION:-}" ]]; then
     log-wrap "InstallContainerdUbuntu" install-containerd-ubuntu
-  fi
-  if [[ -n "${COS_INSTALL_CONTAINERD_VERSION:-}" || -n "${COS_INSTALL_RUNC_VERSION:-}" ]]; then
-    log-wrap "InstallContainerdCOS" install-containerd-cos
   fi
 
   # Fall back to installing distro specific containerd, if not found
@@ -701,9 +600,6 @@ function ensure-containerd-runtime {
     case "${linuxrelease}" in
       Ubuntu)
         log-wrap "InstallContainerdUbuntu" install-containerd-ubuntu
-        ;;
-      cos)
-        log-wrap "InstallContainerdCOS" install-containerd-cos
         ;;
       *)
         echo "Installing containerd for linux release ${linuxrelease} not supported" >&2
@@ -821,8 +717,8 @@ function install-kube-binary-config {
   # are presented to kubelet:
   # --image-credential-provider-config=${path-to-config}
   # --image-credential-provider-bin-dir=${path-to-auth-provider-binary}
-  # Also, it is required that DisableKubeletCloudCredentialProviders
-  # feature gate is set to true for kubelet to use external credential provider.
+  # Also, it is required that DisableKubeletCloudCredentialProviders and KubeletCredentialProviders
+  # feature gates are set to true for kubelet to use external credential provider. 
   if [[ "${ENABLE_AUTH_PROVIDER_GCP:-}" == "true" ]]; then
     # Install out-of-tree auth-provider-gcp binary to enable kubelet to dynamically
     # retrieve credentials for a container image registry.

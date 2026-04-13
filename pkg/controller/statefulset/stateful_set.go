@@ -18,22 +18,17 @@ package statefulset
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"reflect"
-	"sync"
 	"time"
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	appsinformers "k8s.io/client-go/informers/apps/v1"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
@@ -47,20 +42,12 @@ import (
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/history"
-	"k8s.io/kubernetes/pkg/controller/statefulset/metrics"
-	consistencyutil "k8s.io/kubernetes/pkg/controller/util/consistency"
-	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/utils/clock"
-	"k8s.io/utils/ptr"
 
 	"k8s.io/klog/v2"
 )
 
 // controllerKind contains the schema.GroupVersionKind for this controller type.
 var controllerKind = apps.SchemeGroupVersion.WithKind("StatefulSet")
-
-// podKind contains the schema.GroupVersionKind for pods.
-var podKind = v1.SchemeGroupVersion.WithKind("Pod")
 
 // StatefulSetController controls statefulsets.
 type StatefulSetController struct {
@@ -71,8 +58,6 @@ type StatefulSetController struct {
 	control StatefulSetControlInterface
 	// podControl is used for patching pods.
 	podControl controller.PodControlInterface
-	// podIndexer allows looking up pods by ControllerRef UID
-	podIndexer cache.Indexer
 	// podLister is able to list/get pods from a shared informer's store
 	podLister corelisters.PodLister
 	// podListerSynced returns true if the pod shared informer has synced at least once
@@ -86,73 +71,21 @@ type StatefulSetController struct {
 	// revListerSynced returns true if the rev shared informer has synced at least once
 	revListerSynced cache.InformerSynced
 	// StatefulSets that need to be synced.
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 	// eventBroadcaster is the core of event processing pipeline.
 	eventBroadcaster record.EventBroadcaster
-	clock            clock.PassiveClock
-	// consistencyStore is used to track the state of the controller's operations.
-	consistencyStore consistencyutil.ConsistencyStore
 }
-
-var (
-	statefulSetGroupResource = schema.GroupResource{
-		Group:    "apps",
-		Resource: "statefulsets",
-	}
-	podGroupResource = schema.GroupResource{
-		Group:    "",
-		Resource: "pods",
-	}
-	persistentVolumeClaimGroupResource = schema.GroupResource{
-		Group:    "",
-		Resource: "persistentvolumeclaims",
-	}
-)
 
 // NewStatefulSetController creates a new statefulset controller.
 func NewStatefulSetController(
-	ctx context.Context,
 	podInformer coreinformers.PodInformer,
 	setInformer appsinformers.StatefulSetInformer,
 	pvcInformer coreinformers.PersistentVolumeClaimInformer,
 	revInformer appsinformers.ControllerRevisionInformer,
 	kubeClient clientset.Interface,
 ) *StatefulSetController {
-	logger := klog.FromContext(ctx)
-	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
+	eventBroadcaster := record.NewBroadcaster()
 	recorder := eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "statefulset-controller"})
-
-	// Register metrics
-	metrics.Register()
-	if err := history.AddControllerRevisionControllerIndexer(revInformer.Informer()); err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to add controller revision controller indexer: %w", err))
-	}
-
-	var consistencyStore consistencyutil.ConsistencyStore
-	var podWriteCallback func(pod *v1.Pod, rs *metav1.OwnerReference)
-	if utilfeature.DefaultFeatureGate.Enabled(features.StaleControllerConsistencyStatefulSet) {
-		consistencyStore = consistencyutil.NewConsistencyStore(map[schema.GroupResource]consistencyutil.LastSyncRVGetter{
-			podGroupResource:                   podInformer.Informer().GetStore(),
-			persistentVolumeClaimGroupResource: pvcInformer.Informer().GetStore(),
-			statefulSetGroupResource:           setInformer.Informer().GetStore(),
-		})
-		podWriteCallback = func(pod *v1.Pod, ss *metav1.OwnerReference) {
-			if ss == nil {
-				return
-			}
-			consistencyStore.WroteAt(
-				types.NamespacedName{
-					Namespace: pod.Namespace,
-					Name:      ss.Name,
-				},
-				ss.UID,
-				podGroupResource,
-				pod.ResourceVersion,
-			)
-		}
-	} else {
-		consistencyStore = consistencyutil.NewNoopConsistencyStore()
-	}
 	ssc := &StatefulSetController{
 		kubeClient: kubeClient,
 		control: NewDefaultStatefulSetControl(
@@ -160,58 +93,42 @@ func NewStatefulSetController(
 				kubeClient,
 				podInformer.Lister(),
 				pvcInformer.Lister(),
-				recorder,
-				consistencyStore),
-			NewRealStatefulSetStatusUpdater(kubeClient, setInformer.Lister(), consistencyStore),
-			history.NewHistory(kubeClient, revInformer.Lister(), revInformer.Informer().GetIndexer()),
+				recorder),
+			NewRealStatefulSetStatusUpdater(kubeClient, setInformer.Lister()),
+			history.NewHistory(kubeClient, revInformer.Lister()),
+			recorder,
 		),
 		pvcListerSynced: pvcInformer.Informer().HasSynced,
 		revListerSynced: revInformer.Informer().HasSynced,
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "statefulset"},
-		),
-		podControl: controller.RealPodControl{KubeClient: kubeClient, Recorder: recorder, OnWrite: podWriteCallback},
+		queue:           workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "statefulset"),
+		podControl:      controller.RealPodControl{KubeClient: kubeClient, Recorder: recorder},
 
 		eventBroadcaster: eventBroadcaster,
-		clock:            clock.RealClock{},
-		consistencyStore: consistencyStore,
 	}
 
 	podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		// lookup the statefulset and enqueue
-		AddFunc: func(obj interface{}) {
-			ssc.addPod(logger, obj)
-		},
+		AddFunc: ssc.addPod,
 		// lookup current and old statefulset if labels changed
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			ssc.updatePod(logger, oldObj, newObj)
-		},
+		UpdateFunc: ssc.updatePod,
 		// lookup statefulset accounting for deletion tombstones
-		DeleteFunc: func(obj interface{}) {
-			ssc.deletePod(logger, obj)
-		},
+		DeleteFunc: ssc.deletePod,
 	})
 	ssc.podLister = podInformer.Lister()
 	ssc.podListerSynced = podInformer.Informer().HasSynced
-	controller.AddPodControllerIndexer(podInformer.Informer())
-	ssc.podIndexer = podInformer.Informer().GetIndexer()
+
 	setInformer.Informer().AddEventHandler(
 		cache.ResourceEventHandlerFuncs{
-			AddFunc: func(obj interface{}) {
-				ssc.enqueueStatefulSet(logger, obj)
-			},
+			AddFunc: ssc.enqueueStatefulSet,
 			UpdateFunc: func(old, cur interface{}) {
 				oldPS := old.(*apps.StatefulSet)
 				curPS := cur.(*apps.StatefulSet)
 				if oldPS.Status.Replicas != curPS.Status.Replicas {
-					logger.V(4).Info("Observed updated replica count for StatefulSet", "statefulSet", klog.KObj(curPS), "oldReplicas", oldPS.Status.Replicas, "newReplicas", curPS.Status.Replicas)
+					klog.V(4).Infof("Observed updated replica count for StatefulSet: %v, %d->%d", curPS.Name, oldPS.Status.Replicas, curPS.Status.Replicas)
 				}
-				ssc.enqueueStatefulSet(logger, cur)
+				ssc.enqueueStatefulSet(cur)
 			},
-			DeleteFunc: func(obj interface{}) {
-				ssc.enqueueStatefulSet(logger, obj)
-			},
+			DeleteFunc: ssc.enqueueStatefulSet,
 		},
 	)
 	ssc.setLister = setInformer.Lister()
@@ -223,43 +140,37 @@ func NewStatefulSetController(
 
 // Run runs the statefulset controller.
 func (ssc *StatefulSetController) Run(ctx context.Context, workers int) {
-	defer utilruntime.HandleCrashWithContext(ctx)
+	defer utilruntime.HandleCrash()
 
 	// Start events processing pipeline.
-	ssc.eventBroadcaster.StartStructuredLogging(3)
+	ssc.eventBroadcaster.StartStructuredLogging(0)
 	ssc.eventBroadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: ssc.kubeClient.CoreV1().Events("")})
 	defer ssc.eventBroadcaster.Shutdown()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting stateful set controller")
+	defer ssc.queue.ShutDown()
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down statefulset controller")
-		ssc.queue.ShutDown()
-		wg.Wait()
-	}()
+	klog.Infof("Starting stateful set controller")
+	defer klog.Infof("Shutting down statefulset controller")
 
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, ssc.podListerSynced, ssc.setListerSynced, ssc.pvcListerSynced, ssc.revListerSynced) {
+	if !cache.WaitForNamedCacheSync("stateful set", ctx.Done(), ssc.podListerSynced, ssc.setListerSynced, ssc.pvcListerSynced, ssc.revListerSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, ssc.worker, time.Second)
-		})
+		go wait.UntilWithContext(ctx, ssc.worker, time.Second)
 	}
+
 	<-ctx.Done()
 }
 
 // addPod adds the statefulset for the pod to the sync queue
-func (ssc *StatefulSetController) addPod(logger klog.Logger, obj interface{}) {
+func (ssc *StatefulSetController) addPod(obj interface{}) {
 	pod := obj.(*v1.Pod)
 
 	if pod.DeletionTimestamp != nil {
 		// on a restart of the controller manager, it's possible a new pod shows up in a state that
 		// is already pending deletion. Prevent the pod from being a creation observation.
-		ssc.deletePod(logger, pod)
+		ssc.deletePod(pod)
 		return
 	}
 
@@ -269,25 +180,25 @@ func (ssc *StatefulSetController) addPod(logger klog.Logger, obj interface{}) {
 		if set == nil {
 			return
 		}
-		logger.V(4).Info("Pod created with labels", "pod", klog.KObj(pod), "labels", pod.Labels)
-		ssc.enqueueStatefulSet(logger, set)
+		klog.V(4).Infof("Pod %s created, labels: %+v", pod.Name, pod.Labels)
+		ssc.enqueueStatefulSet(set)
 		return
 	}
 
 	// Otherwise, it's an orphan. Get a list of all matching controllers and sync
 	// them to see if anyone wants to adopt it.
-	sets := ssc.getStatefulSetsForPod(logger, pod)
+	sets := ssc.getStatefulSetsForPod(pod)
 	if len(sets) == 0 {
 		return
 	}
-	logger.V(4).Info("Orphan Pod created with labels", "pod", klog.KObj(pod), "labels", pod.Labels)
+	klog.V(4).Infof("Orphan Pod %s created, labels: %+v", pod.Name, pod.Labels)
 	for _, set := range sets {
-		ssc.enqueueStatefulSet(logger, set)
+		ssc.enqueueStatefulSet(set)
 	}
 }
 
 // updatePod adds the statefulset for the current and old pods to the sync queue.
-func (ssc *StatefulSetController) updatePod(logger klog.Logger, old, cur interface{}) {
+func (ssc *StatefulSetController) updatePod(old, cur interface{}) {
 	curPod := cur.(*v1.Pod)
 	oldPod := old.(*v1.Pod)
 	if curPod.ResourceVersion == oldPod.ResourceVersion {
@@ -304,7 +215,7 @@ func (ssc *StatefulSetController) updatePod(logger klog.Logger, old, cur interfa
 	if controllerRefChanged && oldControllerRef != nil {
 		// The ControllerRef was changed. Sync the old controller, if any.
 		if set := ssc.resolveControllerRef(oldPod.Namespace, oldControllerRef); set != nil {
-			ssc.enqueueStatefulSet(logger, set)
+			ssc.enqueueStatefulSet(set)
 		}
 	}
 
@@ -314,20 +225,16 @@ func (ssc *StatefulSetController) updatePod(logger klog.Logger, old, cur interfa
 		if set == nil {
 			return
 		}
-		logger.V(4).Info("Pod objectMeta updated", "pod", klog.KObj(curPod), "oldObjectMeta", oldPod.ObjectMeta, "newObjectMeta", curPod.ObjectMeta)
-		if oldPod.Status.Phase != curPod.Status.Phase {
-			logger.V(4).Info("StatefulSet Pod phase changed", "pod", klog.KObj(curPod), "statefulSet", klog.KObj(set), "podPhase", curPod.Status.Phase)
-		}
-		ssc.enqueueStatefulSet(logger, set)
+		klog.V(4).Infof("Pod %s updated, objectMeta %+v -> %+v.", curPod.Name, oldPod.ObjectMeta, curPod.ObjectMeta)
+		ssc.enqueueStatefulSet(set)
 		// TODO: MinReadySeconds in the Pod will generate an Available condition to be added in
 		// the Pod status which in turn will trigger a requeue of the owning replica set thus
 		// having its status updated with the newly available replica.
 		if !podutil.IsPodReady(oldPod) && podutil.IsPodReady(curPod) && set.Spec.MinReadySeconds > 0 {
-			logger.V(2).Info("StatefulSet will be enqueued after minReadySeconds for availability check", "statefulSet", klog.KObj(set), "minReadySeconds", set.Spec.MinReadySeconds)
-			// If there are multiple pods with varying readiness times, we cannot correctly track it
-			// with the current queue. Further resyncs are attempted at the end of the syncStatefulSet
-			// function.
-			ssc.enqueueSSAfter(logger, set, time.Duration(set.Spec.MinReadySeconds)*time.Second)
+			klog.V(2).Infof("StatefulSet %s will be enqueued after %ds for availability check", set.Name, set.Spec.MinReadySeconds)
+			// Add a second to avoid milliseconds skew in AddAfter.
+			// See https://github.com/kubernetes/kubernetes/issues/39785#issuecomment-279959133 for more info.
+			ssc.enqueueSSAfter(set, (time.Duration(set.Spec.MinReadySeconds)*time.Second)+time.Second)
 		}
 		return
 	}
@@ -335,19 +242,19 @@ func (ssc *StatefulSetController) updatePod(logger klog.Logger, old, cur interfa
 	// Otherwise, it's an orphan. If anything changed, sync matching controllers
 	// to see if anyone wants to adopt it now.
 	if labelChanged || controllerRefChanged {
-		sets := ssc.getStatefulSetsForPod(logger, curPod)
+		sets := ssc.getStatefulSetsForPod(curPod)
 		if len(sets) == 0 {
 			return
 		}
-		logger.V(4).Info("Orphan Pod objectMeta updated", "pod", klog.KObj(curPod), "oldObjectMeta", oldPod.ObjectMeta, "newObjectMeta", curPod.ObjectMeta)
+		klog.V(4).Infof("Orphan Pod %s updated, objectMeta %+v -> %+v.", curPod.Name, oldPod.ObjectMeta, curPod.ObjectMeta)
 		for _, set := range sets {
-			ssc.enqueueStatefulSet(logger, set)
+			ssc.enqueueStatefulSet(set)
 		}
 	}
 }
 
 // deletePod enqueues the statefulset for the pod accounting for deletion tombstones.
-func (ssc *StatefulSetController) deletePod(logger klog.Logger, obj interface{}) {
+func (ssc *StatefulSetController) deletePod(obj interface{}) {
 	pod, ok := obj.(*v1.Pod)
 
 	// When a delete is dropped, the relist will notice a pod in the store not
@@ -356,12 +263,12 @@ func (ssc *StatefulSetController) deletePod(logger klog.Logger, obj interface{})
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleErrorWithLogger(logger, nil, "Couldn't get object from tombstone", "obj", obj)
+			utilruntime.HandleError(fmt.Errorf("couldn't get object from tombstone %+v", obj))
 			return
 		}
 		pod, ok = tombstone.Obj.(*v1.Pod)
 		if !ok {
-			utilruntime.HandleErrorWithLogger(logger, nil, "Tombstone contained object that is not a pod", "type", fmt.Sprintf("%T", obj))
+			utilruntime.HandleError(fmt.Errorf("tombstone contained object that is not a pod %+v", obj))
 			return
 		}
 	}
@@ -375,17 +282,20 @@ func (ssc *StatefulSetController) deletePod(logger klog.Logger, obj interface{})
 	if set == nil {
 		return
 	}
-	logger.V(4).Info("Pod deleted.", "pod", klog.KObj(pod), "caller", utilruntime.GetCaller())
-	ssc.enqueueStatefulSet(logger, set)
+	klog.V(4).Infof("Pod %s/%s deleted through %v.", pod.Namespace, pod.Name, utilruntime.GetCaller())
+	ssc.enqueueStatefulSet(set)
 }
 
 // getPodsForStatefulSet returns the Pods that a given StatefulSet should manage.
 // It also reconciles ControllerRef by adopting/orphaning.
 //
 // NOTE: Returned Pods are pointers to objects from the cache.
-// If you need to modify one, you need to copy it first.
+//
+//	If you need to modify one, you need to copy it first.
 func (ssc *StatefulSetController) getPodsForStatefulSet(ctx context.Context, set *apps.StatefulSet, selector labels.Selector) ([]*v1.Pod, error) {
-	podsForSts, err := controller.FilterPodsByOwner(ssc.podIndexer, &set.ObjectMeta, "StatefulSet", true)
+	// List all pods to include the pods that don't match the selector anymore but
+	// has a ControllerRef pointing to this StatefulSet.
+	pods, err := ssc.podLister.Pods(set.Namespace).List(labels.Everything())
 	if err != nil {
 		return nil, err
 	}
@@ -396,7 +306,7 @@ func (ssc *StatefulSetController) getPodsForStatefulSet(ctx context.Context, set
 	}
 
 	cm := controller.NewPodControllerRefManager(ssc.podControl, set, selector, controllerKind, ssc.canAdoptFunc(ctx, set))
-	return cm.ClaimPods(ctx, podsForSts, filter)
+	return cm.ClaimPods(ctx, pods, filter)
 }
 
 // If any adoptions are attempted, we should first recheck for deletion with
@@ -438,7 +348,7 @@ func (ssc *StatefulSetController) adoptOrphanRevisions(ctx context.Context, set 
 
 // getStatefulSetsForPod returns a list of StatefulSets that potentially match
 // a given pod.
-func (ssc *StatefulSetController) getStatefulSetsForPod(logger klog.Logger, pod *v1.Pod) []*apps.StatefulSet {
+func (ssc *StatefulSetController) getStatefulSetsForPod(pod *v1.Pod) []*apps.StatefulSet {
 	sets, err := ssc.setLister.GetPodStatefulSets(pod)
 	if err != nil {
 		return nil
@@ -451,7 +361,10 @@ func (ssc *StatefulSetController) getStatefulSetsForPod(logger klog.Logger, pod 
 		for _, s := range sets {
 			setNames = append(setNames, s.Name)
 		}
-		utilruntime.HandleErrorWithLogger(logger, nil, "More than one StatefulSet is selecting pods with same labels", "podLabels", pod.Labels, "sets", setNames)
+		utilruntime.HandleError(
+			fmt.Errorf(
+				"user error: more than one StatefulSet is selecting pods with labels: %+v. Sets: %v",
+				pod.Labels, setNames))
 	}
 	return sets
 }
@@ -478,20 +391,20 @@ func (ssc *StatefulSetController) resolveControllerRef(namespace string, control
 }
 
 // enqueueStatefulSet enqueues the given statefulset in the work queue.
-func (ssc *StatefulSetController) enqueueStatefulSet(logger klog.Logger, obj interface{}) {
+func (ssc *StatefulSetController) enqueueStatefulSet(obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "object", obj)
+		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %+v: %v", obj, err))
 		return
 	}
 	ssc.queue.Add(key)
 }
 
 // enqueueStatefulSet enqueues the given statefulset in the work queue after given time
-func (ssc *StatefulSetController) enqueueSSAfter(logger klog.Logger, ss *apps.StatefulSet, duration time.Duration) {
+func (ssc *StatefulSetController) enqueueSSAfter(ss *apps.StatefulSet, duration time.Duration) {
 	key, err := controller.KeyFunc(ss)
 	if err != nil {
-		utilruntime.HandleErrorWithLogger(logger, err, "Couldn't get key for StatefulSet object", "statefulSet", klog.KObj(ss))
+		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", ss, err))
 		return
 	}
 	ssc.queue.AddAfter(key, duration)
@@ -505,8 +418,8 @@ func (ssc *StatefulSetController) processNextWorkItem(ctx context.Context) bool 
 		return false
 	}
 	defer ssc.queue.Done(key)
-	if err := ssc.sync(ctx, key); err != nil {
-		utilruntime.HandleErrorWithContext(ctx, err, "Error syncing StatefulSet, requeuing", "key", key)
+	if err := ssc.sync(ctx, key.(string)); err != nil {
+		utilruntime.HandleError(fmt.Errorf("error syncing StatefulSet %v, requeuing: %v", key.(string), err))
 		ssc.queue.AddRateLimited(key)
 	} else {
 		ssc.queue.Forget(key)
@@ -522,46 +435,28 @@ func (ssc *StatefulSetController) worker(ctx context.Context) {
 
 // sync syncs the given statefulset.
 func (ssc *StatefulSetController) sync(ctx context.Context, key string) error {
-	startTime := ssc.clock.Now()
-	logger := klog.FromContext(ctx)
+	startTime := time.Now()
 	defer func() {
-		logger.V(4).Info("Finished syncing statefulset", "key", key, "time", time.Since(startTime))
+		klog.V(4).Infof("Finished syncing statefulset %q (%v)", key, time.Since(startTime))
 	}()
 
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
 		return err
 	}
-
-	ssNamespacedName := types.NamespacedName{
-		Namespace: namespace,
-		Name:      name,
-	}
-	if err := ssc.consistencyStore.EnsureReady(ssNamespacedName); err != nil {
-		var consistencyErr *consistencyutil.ConsistencyError
-		if errors.As(err, &consistencyErr) {
-			metrics.StatefulSetRequeueSkips.WithLabelValues(
-				consistencyErr.GroupResource.Group,
-				consistencyErr.GroupResource.Resource,
-			).Inc()
-		}
-		return err
-	}
-
 	set, err := ssc.setLister.StatefulSets(namespace).Get(name)
-	if apierrors.IsNotFound(err) {
-		ssc.consistencyStore.Clear(ssNamespacedName, "")
-		logger.Info("StatefulSet has been deleted", "key", key)
+	if errors.IsNotFound(err) {
+		klog.Infof("StatefulSet has been deleted %v", key)
 		return nil
 	}
 	if err != nil {
-		utilruntime.HandleErrorWithContext(ctx, err, "Unable to retrieve StatefulSet from store", "key", key)
+		utilruntime.HandleError(fmt.Errorf("unable to retrieve StatefulSet %v from store: %v", key, err))
 		return err
 	}
 
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
-		utilruntime.HandleErrorWithContext(ctx, err, "Error converting StatefulSet selector", "key", key)
+		utilruntime.HandleError(fmt.Errorf("error converting StatefulSet %v selector: %v", key, err))
 		// This is a non-transient error, so don't retry.
 		return nil
 	}
@@ -580,30 +475,18 @@ func (ssc *StatefulSetController) sync(ctx context.Context, key string) error {
 
 // syncStatefulSet syncs a tuple of (statefulset, []*v1.Pod).
 func (ssc *StatefulSetController) syncStatefulSet(ctx context.Context, set *apps.StatefulSet, pods []*v1.Pod) error {
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("Syncing StatefulSet with pods", "statefulSet", klog.KObj(set), "pods", len(pods))
+	klog.V(4).Infof("Syncing StatefulSet %v/%v with %d pods", set.Namespace, set.Name, len(pods))
 	var status *apps.StatefulSetStatus
-	var nextSyncDuration *time.Duration
 	var err error
-	// Use the same time for calculating status and nextSyncDuration.
-	now := ssc.clock.Now()
-	status, err = ssc.control.UpdateStatefulSet(ctx, set, pods, now)
+	status, err = ssc.control.UpdateStatefulSet(ctx, set, pods)
 	if err != nil {
 		return err
 	}
-	logger.V(4).Info("Successfully synced StatefulSet", "statefulSet", klog.KObj(set))
-	// Plan the next availability check as a last line of defense against queue preemption (we have one queue key for checking availability of all the pods)
-	// or early sync (see https://github.com/kubernetes/kubernetes/issues/39785#issuecomment-279959133 for more info).
-	if set.Spec.MinReadySeconds > 0 && status != nil && status.ReadyReplicas != status.AvailableReplicas {
-		// Safeguard fallback to the .spec.minReadySeconds to ensure that we always end up with .status.availableReplicas updated.
-		nextSyncDuration = ptr.To(time.Duration(set.Spec.MinReadySeconds) * time.Second)
-		// Use the same point in time (now) for calculating status and nextSyncDuration to get matching availability for the pods.
-		if nextCheck := controller.FindMinNextPodAvailabilityCheck(pods, set.Spec.MinReadySeconds, now, ssc.clock); nextCheck != nil {
-			nextSyncDuration = nextCheck
-		}
+	klog.V(4).Infof("Successfully synced StatefulSet %s/%s successful", set.Namespace, set.Name)
+	// One more sync to handle the clock skew. This is also helping in requeuing right after status update
+	if set.Spec.MinReadySeconds > 0 && status != nil && status.AvailableReplicas != *set.Spec.Replicas {
+		ssc.enqueueSSAfter(set, time.Duration(set.Spec.MinReadySeconds)*time.Second)
 	}
-	if nextSyncDuration != nil {
-		ssc.enqueueSSAfter(logger, set, *nextSyncDuration)
-	}
+
 	return nil
 }
