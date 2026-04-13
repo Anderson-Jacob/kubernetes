@@ -29,7 +29,6 @@ KUBE_ROOT=$(dirname "${BASH_SOURCE[0]}")/../..
 # source "${KUBE_ROOT}/hack/lib/test.sh"
 source "${KUBE_ROOT}/test/cmd/apply.sh"
 source "${KUBE_ROOT}/test/cmd/apps.sh"
-source "${KUBE_ROOT}/test/cmd/auth_whoami.sh"
 source "${KUBE_ROOT}/test/cmd/authentication.sh"
 source "${KUBE_ROOT}/test/cmd/authorization.sh"
 source "${KUBE_ROOT}/test/cmd/batch.sh"
@@ -46,9 +45,7 @@ source "${KUBE_ROOT}/test/cmd/events.sh"
 source "${KUBE_ROOT}/test/cmd/exec.sh"
 source "${KUBE_ROOT}/test/cmd/generic-resources.sh"
 source "${KUBE_ROOT}/test/cmd/get.sh"
-source "${KUBE_ROOT}/test/cmd/help.sh"
 source "${KUBE_ROOT}/test/cmd/kubeconfig.sh"
-source "${KUBE_ROOT}/test/cmd/kuberc.sh"
 source "${KUBE_ROOT}/test/cmd/node-management.sh"
 source "${KUBE_ROOT}/test/cmd/plugins.sh"
 source "${KUBE_ROOT}/test/cmd/proxy.sh"
@@ -57,7 +54,6 @@ source "${KUBE_ROOT}/test/cmd/request-timeout.sh"
 source "${KUBE_ROOT}/test/cmd/results.sh"
 source "${KUBE_ROOT}/test/cmd/run.sh"
 source "${KUBE_ROOT}/test/cmd/save-config.sh"
-source "${KUBE_ROOT}/test/cmd/scale.sh"
 source "${KUBE_ROOT}/test/cmd/storage.sh"
 source "${KUBE_ROOT}/test/cmd/template-output.sh"
 source "${KUBE_ROOT}/test/cmd/version.sh"
@@ -83,7 +79,7 @@ export IMAGE_STATEFULSET_R1="registry.k8s.io/nginx-slim:0.7"
 export IMAGE_STATEFULSET_R2="registry.k8s.io/nginx-slim:0.8"
 
 # Expose kubectl directly for readability
-PATH="${THIS_PLATFORM_BIN}":$PATH
+PATH="${KUBE_OUTPUT_HOSTBIN}":$PATH
 
 # Define variables for resource types to prevent typos.
 clusterroles="clusterroles"
@@ -101,7 +97,6 @@ replicasets="replicasets"
 replicationcontrollers="replicationcontrollers"
 roles="roles"
 secrets="secrets"
-selfsubjectreviews="selfsubjectreviews"
 serviceaccounts="serviceaccounts"
 services="services"
 statefulsets="statefulsets"
@@ -316,7 +311,7 @@ setup() {
 
   # Check kubectl
   kube::log::status "Running kubectl with no options"
-  "${THIS_PLATFORM_BIN}/kubectl"
+  "${KUBE_OUTPUT_HOSTBIN}/kubectl"
 
   # TODO: we need to note down the current default namespace and set back to this
   # namespace after the tests are done.
@@ -328,17 +323,6 @@ setup() {
   kubectl config view
 
   kube::log::status "Setup complete"
-}
-
-# Generate a random namespace name, based on the current time (to make
-# debugging slightly easier) and a random number. Don't use `date +%N`
-# because that doesn't work on OSX.
-create_and_use_new_namespace() {
-  local ns_name
-  ns_name="namespace-$(date +%s)-${RANDOM}"
-  kube::log::status "Creating namespace ${ns_name}"
-  kubectl create namespace "${ns_name}"
-  kubectl config set-context "${CONTEXT}" --namespace="${ns_name}"
 }
 
 # Runs all kubectl tests.
@@ -353,6 +337,17 @@ runTests() {
   fi
   kube::log::status "Checking kubectl version"
   kubectl version
+
+  # Generate a random namespace name, based on the current time (to make
+  # debugging slightly easier) and a random number. Don't use `date +%N`
+  # because that doesn't work on OSX.
+  create_and_use_new_namespace() {
+    local ns_name
+    ns_name="namespace-$(date +%s)-${RANDOM}"
+    kube::log::status "Creating namespace ${ns_name}"
+    kubectl create namespace "${ns_name}"
+    kubectl config set-context "${CONTEXT}" --namespace="${ns_name}"
+  }
 
   kube_flags=( '-s' "https://127.0.0.1:${SECURE_API_PORT}" '--insecure-skip-tls-verify' )
 
@@ -508,33 +503,7 @@ runTests() {
   # Assert short name     #
   #########################
 
-  if kube::test::if_supports_resource "${customresourcedefinitions}" && kube::test::if_supports_resource "${pods}" && kube::test::if_supports_resource "${configmaps}" ; then
-    record_command run_assert_short_name_tests
-  fi
-
-  #########################
-  # Assert singular name  #
-  #########################
-
-  if kube::test::if_supports_resource "${customresourcedefinitions}" && kube::test::if_supports_resource "${pods}" ; then
-    record_command run_assert_singular_name_tests
-  fi
-
-  #########################
-  # Ambiguous short name  #
-  #########################
-
-  if kube::test::if_supports_resource "${customresourcedefinitions}" ; then
-    record_command run_ambiguous_shortname_tests
-  fi
-
-  ################
-  # Explain crd  #
-  ################
-
-  if kube::test::if_supports_resource "${customresourcedefinitions}" ; then
-    record_command run_explain_crd_with_additional_properties_tests
-  fi
+  record_command run_assert_short_name_tests
 
   #########################
   # Assert categories     #
@@ -586,12 +555,6 @@ runTests() {
     record_command run_kubectl_get_tests
   fi
 
-  ################
-  # Kubectl help #
-  ################
-
-  record_command run_kubectl_help_tests
-
   ##################
   # Kubectl events #
   ##################
@@ -634,13 +597,6 @@ runTests() {
   ######################
   if kube::test::if_supports_resource "${configmaps}" ; then
     record_command run_kubectl_delete_allnamespaces_tests
-  fi
-
-  ######################
-  # Delete --interactive   #
-  ######################
-  if kube::test::if_supports_resource "${configmaps}" ; then
-    record_command run_kubectl_delete_interactive_tests
   fi
 
   ##################
@@ -843,10 +799,6 @@ runTests() {
   record_command run_exec_credentials_tests
   record_command run_exec_credentials_interactive_tests
 
-  if kube::test::if_supports_resource "${selfsubjectreviews}" ; then
-    record_command run_kubectl_auth_whoami_tests
-  fi
-
   ########################
   # authorization.k8s.io #
   ########################
@@ -925,8 +877,6 @@ runTests() {
 
     kubectl delete "${kube_flags[@]}" rolebindings,role,clusterroles,clusterrolebindings -n some-other-random -l test-cmd=auth
   fi
-
-
 
   #####################
   # Retrieve multiple #
@@ -1043,33 +993,11 @@ runTests() {
   # kubectl debug    #
   ####################
   if kube::test::if_supports_resource "${pods}" ; then
-    record_command run_kubectl_debug_tests
-    record_command run_kubectl_debug_legacy_tests
-    record_command run_kubectl_debug_baseline_tests
-    record_command run_kubectl_debug_restricted_tests
-    record_command run_kubectl_debug_netadmin_tests
-    record_command run_kubectl_debug_custom_profile_tests
-    record_command run_kubectl_debug_warning_tests
+    record_command run_kubectl_debug_pod_tests
   fi
   if kube::test::if_supports_resource "${nodes}" ; then
     record_command run_kubectl_debug_node_tests
-    record_command run_kubectl_debug_legacy_node_tests
-    record_command run_kubectl_debug_baseline_node_tests
-    record_command run_kubectl_debug_restricted_node_tests
-    record_command run_kubectl_debug_netadmin_node_tests
   fi
-
-  #######################
-  # kuberc              #
-  #######################
-
-  record_command run_kuberc_tests
-
-  ###########
-  # Scale #
-  ###########
-
-  record_command run_kubectl_scale_tests
 
   cleanup_tests
 }

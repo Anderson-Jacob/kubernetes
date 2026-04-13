@@ -18,19 +18,14 @@ limitations under the License.
 
 package v2
 
-// ExternalMetricStatusApplyConfiguration represents a declarative configuration of the ExternalMetricStatus type for use
+// ExternalMetricStatusApplyConfiguration represents an declarative configuration of the ExternalMetricStatus type for use
 // with apply.
-//
-// ExternalMetricStatus indicates the current value of a global metric
-// not associated with any Kubernetes object.
 type ExternalMetricStatusApplyConfiguration struct {
-	// metric identifies the target metric by name and selector
-	Metric *MetricIdentifierApplyConfiguration `json:"metric,omitempty"`
-	// current contains the current value for the given metric
+	Metric  *MetricIdentifierApplyConfiguration  `json:"metric,omitempty"`
 	Current *MetricValueStatusApplyConfiguration `json:"current,omitempty"`
 }
 
-// ExternalMetricStatusApplyConfiguration constructs a declarative configuration of the ExternalMetricStatus type for use with
+// ExternalMetricStatusApplyConfiguration constructs an declarative configuration of the ExternalMetricStatus type for use with
 // apply.
 func ExternalMetricStatus() *ExternalMetricStatusApplyConfiguration {
 	return &ExternalMetricStatusApplyConfiguration{}

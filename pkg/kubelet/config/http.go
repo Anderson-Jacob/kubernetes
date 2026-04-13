@@ -25,6 +25,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	api "k8s.io/kubernetes/pkg/apis/core"
+	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
 
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -35,14 +36,14 @@ type sourceURL struct {
 	url         string
 	header      http.Header
 	nodeName    types.NodeName
-	updates     chan<- sourceUpdate
+	updates     chan<- interface{}
 	data        []byte
 	failureLogs int
 	client      *http.Client
 }
 
 // NewSourceURL specifies the URL where to read the Pod configuration from, then watches it for changes.
-func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- sourceUpdate) {
+func NewSourceURL(url string, header http.Header, nodeName types.NodeName, period time.Duration, updates chan<- interface{}) {
 	config := &sourceURL{
 		url:      url,
 		header:   header,
@@ -53,35 +54,35 @@ func NewSourceURL(logger klog.Logger, url string, header http.Header, nodeName t
 		// read the manifest URL passed to kubelet.
 		client: &http.Client{Timeout: 10 * time.Second},
 	}
-	logger.V(1).Info("Watching URL", "URL", url)
-	go wait.Until(func() { config.run(logger) }, period, wait.NeverStop)
+	klog.V(1).InfoS("Watching URL", "URL", url)
+	go wait.Until(config.run, period, wait.NeverStop)
 }
 
-func (s *sourceURL) run(logger klog.Logger) {
-	if err := s.extractFromURL(logger); err != nil {
+func (s *sourceURL) run() {
+	if err := s.extractFromURL(); err != nil {
 		// Don't log this multiple times per minute. The first few entries should be
 		// enough to get the point across.
 		if s.failureLogs < 3 {
-			logger.Info("Failed to read pods from URL", "err", err)
+			klog.InfoS("Failed to read pods from URL", "err", err)
 		} else if s.failureLogs == 3 {
-			logger.Info("Failed to read pods from URL. Dropping verbosity of this message to V(4)", "err", err)
+			klog.InfoS("Failed to read pods from URL. Dropping verbosity of this message to V(4)", "err", err)
 		} else {
-			logger.V(4).Info("Failed to read pods from URL", "err", err)
+			klog.V(4).InfoS("Failed to read pods from URL", "err", err)
 		}
 		s.failureLogs++
 	} else {
 		if s.failureLogs > 0 {
-			logger.Info("Successfully read pods from URL")
+			klog.InfoS("Successfully read pods from URL")
 			s.failureLogs = 0
 		}
 	}
 }
 
-func (s *sourceURL) applyDefaults(logger klog.Logger, pod *api.Pod) error {
-	return applyDefaults(logger, pod, s.url, false, s.nodeName)
+func (s *sourceURL) applyDefaults(pod *api.Pod) error {
+	return applyDefaults(pod, s.url, false, s.nodeName)
 }
 
-func (s *sourceURL) extractFromURL(logger klog.Logger) error {
+func (s *sourceURL) extractFromURL() error {
 	req, err := http.NewRequest("GET", s.url, nil)
 	if err != nil {
 		return err
@@ -101,7 +102,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 	}
 	if len(data) == 0 {
 		// Emit an update with an empty PodList to allow HTTPSource to be marked as seen
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{}}
+		s.updates <- kubetypes.PodUpdate{Pods: []*v1.Pod{}, Op: kubetypes.SET, Source: kubetypes.HTTPSource}
 		return fmt.Errorf("zero-length data received from %v", s.url)
 	}
 	// Short circuit if the data has not changed since the last time it was read.
@@ -111,18 +112,18 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 	s.data = data
 
 	// First try as it is a single pod.
-	parsed, pod, singlePodErr := tryDecodeSinglePod(logger, data, s.applyDefaults)
+	parsed, pod, singlePodErr := tryDecodeSinglePod(data, s.applyDefaults)
 	if parsed {
 		if singlePodErr != nil {
 			// It parsed but could not be used.
 			return singlePodErr
 		}
-		s.updates <- sourceUpdate{Pods: []*v1.Pod{pod}}
+		s.updates <- kubetypes.PodUpdate{Pods: []*v1.Pod{pod}, Op: kubetypes.SET, Source: kubetypes.HTTPSource}
 		return nil
 	}
 
 	// That didn't work, so try a list of pods.
-	parsed, podList, multiPodErr := tryDecodePodList(logger, data, s.applyDefaults)
+	parsed, podList, multiPodErr := tryDecodePodList(data, s.applyDefaults)
 	if parsed {
 		if multiPodErr != nil {
 			// It parsed but could not be used.
@@ -132,7 +133,7 @@ func (s *sourceURL) extractFromURL(logger klog.Logger) error {
 		for i := range podList.Items {
 			pods = append(pods, &podList.Items[i])
 		}
-		s.updates <- sourceUpdate{Pods: pods}
+		s.updates <- kubetypes.PodUpdate{Pods: pods, Op: kubetypes.SET, Source: kubetypes.HTTPSource}
 		return nil
 	}
 

@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
 // Unmarshal's a Containers description json file. The json file contains
 // an array of ContainerHint structs, each with a container's id and networkInterface
 // This allows collecting stats about network interfaces configured outside docker
@@ -23,6 +21,7 @@ package common
 import (
 	"encoding/json"
 	"flag"
+	"io/ioutil"
 	"os"
 )
 
@@ -49,7 +48,7 @@ type networkInterface struct {
 }
 
 func GetContainerHintsFromFile(containerHintsFile string) (ContainerHints, error) {
-	dat, err := os.ReadFile(containerHintsFile)
+	dat, err := ioutil.ReadFile(containerHintsFile)
 	if os.IsNotExist(err) {
 		return ContainerHints{}, nil
 	}

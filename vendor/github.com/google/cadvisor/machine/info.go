@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
 package machine
 
 import (
+	"bytes"
 	"flag"
-	"os"
+	"io/ioutil"
 	"path/filepath"
 	"strings"
 	"time"
@@ -46,7 +45,7 @@ func getInfoFromFiles(filePaths string) string {
 		return ""
 	}
 	for _, file := range strings.Split(filePaths, ",") {
-		id, err := os.ReadFile(file)
+		id, err := ioutil.ReadFile(file)
 		if err == nil {
 			return strings.TrimSpace(string(id))
 		}
@@ -61,7 +60,7 @@ func Info(sysFs sysfs.SysFs, fsInfo fs.FsInfo, inHostNamespace bool) (*info.Mach
 		rootFs = "/rootfs"
 	}
 
-	cpuinfo, err := os.ReadFile(filepath.Join(rootFs, "/proc/cpuinfo"))
+	cpuinfo, err := ioutil.ReadFile(filepath.Join(rootFs, "/proc/cpuinfo"))
 	if err != nil {
 		return nil, err
 	}
@@ -76,11 +75,6 @@ func Info(sysFs sysfs.SysFs, fsInfo fs.FsInfo, inHostNamespace bool) (*info.Mach
 	}
 
 	memoryByType, err := GetMachineMemoryByType(memoryControllerPath)
-	if err != nil {
-		return nil, err
-	}
-
-	swapCapacity, err := GetMachineSwapCapacity()
 	if err != nil {
 		return nil, err
 	}
@@ -131,12 +125,9 @@ func Info(sysFs sysfs.SysFs, fsInfo fs.FsInfo, inHostNamespace bool) (*info.Mach
 		NumCores:         numCores,
 		NumPhysicalCores: GetPhysicalCores(cpuinfo),
 		NumSockets:       GetSockets(cpuinfo),
-		NumBooks:         GetBooks(cpuinfo),
-		NumDrawers:       GetDrawers(cpuinfo),
 		CpuFrequency:     clockSpeed,
 		MemoryCapacity:   memoryCapacity,
 		MemoryByType:     memoryByType,
-		SwapCapacity:     swapCapacity,
 		NVMInfo:          nvmInfo,
 		HugePages:        hugePagesInfo,
 		DiskMap:          diskMap,
@@ -172,8 +163,10 @@ func ContainerOsVersion() string {
 
 func KernelVersion() string {
 	uname := &unix.Utsname{}
+
 	if err := unix.Uname(uname); err != nil {
 		return "Unknown"
 	}
-	return unix.ByteSliceToString(uname.Release[:])
+
+	return string(uname.Release[:bytes.IndexByte(uname.Release[:], 0)])
 }

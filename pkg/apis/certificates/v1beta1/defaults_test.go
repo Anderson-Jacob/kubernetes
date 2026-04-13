@@ -28,7 +28,6 @@ import (
 	"testing"
 
 	capi "k8s.io/api/certificates/v1beta1"
-	"k8s.io/utils/ptr"
 )
 
 func TestIsKubeletServingCSR(t *testing.T) {
@@ -41,19 +40,27 @@ func TestIsKubeletServingCSR(t *testing.T) {
 		return csr
 	}
 	tests := map[string]struct {
-		req    *x509.CertificateRequest
-		usages []capi.KeyUsage
-		exp    bool
+		req                               *x509.CertificateRequest
+		usages                            []capi.KeyUsage
+		allowOmittingUsageKeyEncipherment bool
+		exp                               bool
 	}{
 		"defaults for kubelet-serving": {
 			req:    newCSR(kubeletServerPEMOptions),
 			usages: kubeletServerUsages,
 			exp:    true,
 		},
-		"defaults without key encipherment for kubelet-serving": {
-			req:    newCSR(kubeletServerPEMOptions),
-			usages: kubeletServerUsagesNoRSA,
-			exp:    true,
+		"defaults without key encipherment for kubelet-serving if allow omitting key encipherment": {
+			req:                               newCSR(kubeletServerPEMOptions),
+			usages:                            kubeletServerUsagesNoRSA,
+			allowOmittingUsageKeyEncipherment: true,
+			exp:                               true,
+		},
+		"defaults for kubelet-serving if allow omitting key encipherment": {
+			req:                               newCSR(kubeletServerPEMOptions),
+			usages:                            kubeletServerUsages,
+			allowOmittingUsageKeyEncipherment: true,
+			exp:                               true,
 		},
 		"does not default to kube-apiserver-client-kubelet if org is not 'system:nodes'": {
 			req:    newCSR(kubeletServerPEMOptions, pemOptions{org: "not-system:nodes"}),
@@ -75,6 +82,17 @@ func TestIsKubeletServingCSR(t *testing.T) {
 			usages: kubeletServerUsages[1:],
 			exp:    false,
 		},
+		"does not default to kubelet-serving if it is missing an expected usage if allow omitting key encipherment": {
+			req:                               newCSR(kubeletServerPEMOptions),
+			usages:                            kubeletServerUsagesNoRSA[1:],
+			allowOmittingUsageKeyEncipherment: true,
+			exp:                               false,
+		},
+		"does not default to kubelet-serving if it is missing an expected usage withou key encipherment": {
+			req:    newCSR(kubeletServerPEMOptions),
+			usages: kubeletServerUsagesNoRSA,
+			exp:    false,
+		},
 		"does not default to kubelet-serving if it does not specify any dnsNames or ipAddresses": {
 			req:    newCSR(kubeletServerPEMOptions, pemOptions{ipAddresses: []net.IP{}, dnsNames: []string{}}),
 			usages: kubeletServerUsages[1:],
@@ -86,14 +104,14 @@ func TestIsKubeletServingCSR(t *testing.T) {
 			exp:    false,
 		},
 		"does not default to kubelet-serving if it specifies an emailAddress SAN": {
-			req:    newCSR(kubeletServerPEMOptions, pemOptions{emailAddresses: []string{"something@example.com"}}),
+			req:    newCSR(kubeletServerPEMOptions, pemOptions{emailAddresses: []string{"something"}}),
 			usages: kubeletServerUsages,
 			exp:    false,
 		},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := IsKubeletServingCSR(test.req, test.usages)
+			got := IsKubeletServingCSR(test.req, test.usages, test.allowOmittingUsageKeyEncipherment)
 			if test.exp != got {
 				t.Errorf("unexpected IsKubeletClientCSR output: exp=%v, got=%v", test.exp, got)
 			}
@@ -111,9 +129,10 @@ func TestIsKubeletClientCSR(t *testing.T) {
 		return csr
 	}
 	tests := map[string]struct {
-		req    *x509.CertificateRequest
-		usages []capi.KeyUsage
-		exp    bool
+		req                               *x509.CertificateRequest
+		usages                            []capi.KeyUsage
+		allowOmittingUsageKeyEncipherment bool
+		exp                               bool
 	}{
 		"defaults for kube-apiserver-client-kubelet": {
 			req:    newCSR(kubeletClientPEMOptions),
@@ -131,7 +150,7 @@ func TestIsKubeletClientCSR(t *testing.T) {
 			exp:    false,
 		},
 		"does not default to kube-apiserver-client-kubelet if an emailAddress is set": {
-			req:    newCSR(kubeletClientPEMOptions, pemOptions{emailAddresses: []string{"something@example.com"}}),
+			req:    newCSR(kubeletClientPEMOptions, pemOptions{emailAddresses: []string{"something"}}),
 			usages: kubeletClientUsages,
 			exp:    false,
 		},
@@ -161,19 +180,27 @@ func TestIsKubeletClientCSR(t *testing.T) {
 			exp:    false,
 		},
 		"does not default to kube-apiserver-client-kubelet if it is missing an expected usage without key encipherment": {
-			req:    newCSR(kubeletClientPEMOptions),
-			usages: kubeletClientUsagesNoRSA[1:],
-			exp:    false,
+			req:                               newCSR(kubeletClientPEMOptions),
+			usages:                            kubeletClientUsagesNoRSA[1:],
+			allowOmittingUsageKeyEncipherment: true,
+			exp:                               false,
+		},
+		"default to kube-apiserver-client-kubelet with key encipherment": {
+			req:                               newCSR(kubeletClientPEMOptions),
+			usages:                            kubeletClientUsages,
+			allowOmittingUsageKeyEncipherment: true,
+			exp:                               true,
 		},
 		"default to kube-apiserver-client-kubelet without key encipherment": {
-			req:    newCSR(kubeletClientPEMOptions),
-			usages: kubeletClientUsagesNoRSA,
-			exp:    true,
+			req:                               newCSR(kubeletClientPEMOptions),
+			usages:                            kubeletClientUsagesNoRSA,
+			allowOmittingUsageKeyEncipherment: true,
+			exp:                               true,
 		},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := IsKubeletClientCSR(test.req, test.usages)
+			got := IsKubeletClientCSR(test.req, test.usages, test.allowOmittingUsageKeyEncipherment)
 			if test.exp != got {
 				t.Errorf("unexpected IsKubeletClientCSR output: exp=%v, got=%v", test.exp, got)
 			}
@@ -214,6 +241,7 @@ var (
 )
 
 func TestSetDefaults_CertificateSigningRequestSpec(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
 	tests := map[string]struct {
 		csr                capi.CertificateSigningRequestSpec
 		expectedSignerName string
@@ -230,14 +258,14 @@ func TestSetDefaults_CertificateSigningRequestSpec(t *testing.T) {
 			csr: capi.CertificateSigningRequestSpec{
 				Request:    csrWithOpts(kubeletServerPEMOptions),
 				Usages:     kubeletServerUsages,
-				SignerName: ptr.To("example.com/not-kubelet-serving"),
+				SignerName: strPtr("example.com/not-kubelet-serving"),
 			},
 			expectedSignerName: "example.com/not-kubelet-serving",
 		},
 		"defaults usages if not set": {
 			csr: capi.CertificateSigningRequestSpec{
 				Request:    csrWithOpts(kubeletServerPEMOptions),
-				SignerName: ptr.To("example.com/test"),
+				SignerName: strPtr("example.com/test"),
 			},
 			expectedSignerName: "example.com/test",
 			expectedUsages:     []capi.KeyUsage{capi.UsageDigitalSignature, capi.UsageKeyEncipherment},
@@ -326,7 +354,7 @@ func TestSetDefaults_CertificateSigningRequestSpec_KubeletServing(t *testing.T) 
 		},
 		"does not default to kubelet-serving if it specifies an emailAddress SAN": {
 			csr: capi.CertificateSigningRequestSpec{
-				Request:  csrWithOpts(kubeletServerPEMOptions, pemOptions{emailAddresses: []string{"something@example.com"}}),
+				Request:  csrWithOpts(kubeletServerPEMOptions, pemOptions{emailAddresses: []string{"something"}}),
 				Usages:   kubeletServerUsages,
 				Username: kubeletServerPEMOptions.cn,
 			},

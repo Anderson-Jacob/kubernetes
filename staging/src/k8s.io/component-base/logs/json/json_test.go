@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package json
+package logs
 
 import (
 	"bytes"
@@ -27,7 +27,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	"k8s.io/apimachinery/pkg/types"
 	logsapi "k8s.io/component-base/logs/api/v1"
 )
 
@@ -72,16 +71,6 @@ func TestZapLoggerInfo(t *testing.T) {
 			format:     "{\"ts\":%f,\"caller\":\"json/json_test.go:%d\",\"msg\":\"test for duplicate keys\",\"v\":0,\"akey\":\"avalue\",\"akey\":\"anothervalue\"}\n",
 			keysValues: []interface{}{"akey", "avalue", "akey", "anothervalue"},
 		},
-		{
-			msg:        "test for NamespacedName argument",
-			format:     "{\"ts\":%f,\"caller\":\"json/json_test.go:%d\",\"msg\":\"test for NamespacedName argument\",\"v\":0,\"obj\":{\"name\":\"kube-proxy\",\"namespace\":\"kube-system\"}}\n",
-			keysValues: []interface{}{"obj", types.NamespacedName{Name: "kube-proxy", Namespace: "kube-system"}},
-		},
-		{
-			msg:        "test for NamespacedName argument with no namespace",
-			format:     "{\"ts\":%f,\"caller\":\"json/json_test.go:%d\",\"msg\":\"test for NamespacedName argument with no namespace\",\"v\":0,\"obj\":{\"name\":\"kube-proxy\"}}\n",
-			keysValues: []interface{}{"obj", types.NamespacedName{Name: "kube-proxy"}},
-		},
 	}
 
 	for _, data := range testDataInfo {
@@ -98,7 +87,7 @@ func TestZapLoggerInfo(t *testing.T) {
 
 		logStrLines := strings.Split(logStr, "\n")
 		dataFormatLines := strings.Split(data.format, "\n")
-		if !assert.Len(t, logStrLines, len(dataFormatLines)) {
+		if !assert.Equal(t, len(logStrLines), len(dataFormatLines)) {
 			t.Errorf("Info has wrong format: no. of lines in log is incorrect \n expect:%d\n got:%d", len(dataFormatLines), len(logStrLines))
 		}
 

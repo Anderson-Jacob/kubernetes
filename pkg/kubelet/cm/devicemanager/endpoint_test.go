@@ -17,33 +17,29 @@ limitations under the License.
 package devicemanager
 
 import (
-	"context"
 	"fmt"
 	"os"
-	"path/filepath"
+	"path"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
-	"google.golang.org/protobuf/proto"
 
-	"k8s.io/klog/v2"
 	pluginapi "k8s.io/kubelet/pkg/apis/deviceplugin/v1beta1"
 	plugin "k8s.io/kubernetes/pkg/kubelet/cm/devicemanager/plugin/v1beta1"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 // monitorCallback is the function called when a device's health state changes,
 // or new devices are reported, or old devices are deleted.
 // Updated contains the most recent state of the Device.
-type monitorCallback func(logger klog.Logger, resourceName string, devices []*pluginapi.Device)
+type monitorCallback func(resourceName string, devices []pluginapi.Device)
 
 func newMockPluginManager() *mockPluginManager {
 	return &mockPluginManager{
 		func(string) error { return nil },
 		func(string, plugin.DevicePlugin) error { return nil },
-		func(klog.Logger, string) {},
+		func(string) {},
 		func(string, *pluginapi.ListAndWatchResponse) {},
 	}
 }
@@ -51,7 +47,7 @@ func newMockPluginManager() *mockPluginManager {
 type mockPluginManager struct {
 	cleanupPluginDirectory     func(string) error
 	pluginConnected            func(string, plugin.DevicePlugin) error
-	pluginDisconnected         func(klog.Logger, string)
+	pluginDisconnected         func(string)
 	pluginListAndWatchReceiver func(string, *pluginapi.ListAndWatchResponse)
 }
 
@@ -59,15 +55,15 @@ func (m *mockPluginManager) CleanupPluginDirectory(r string) error {
 	return m.cleanupPluginDirectory(r)
 }
 
-func (m *mockPluginManager) PluginConnected(_ context.Context, r string, p plugin.DevicePlugin) error {
+func (m *mockPluginManager) PluginConnected(r string, p plugin.DevicePlugin) error {
 	return m.pluginConnected(r, p)
 }
 
-func (m *mockPluginManager) PluginDisconnected(logger klog.Logger, r string) {
-	m.pluginDisconnected(logger, r)
+func (m *mockPluginManager) PluginDisconnected(r string) {
+	m.pluginDisconnected(r)
 }
 
-func (m *mockPluginManager) PluginListAndWatchReceiver(_ klog.Logger, r string, lr *pluginapi.ListAndWatchResponse) {
+func (m *mockPluginManager) PluginListAndWatchReceiver(r string, lr *pluginapi.ListAndWatchResponse) {
 	m.pluginListAndWatchReceiver(r, lr)
 }
 
@@ -76,23 +72,18 @@ func esocketName() string {
 }
 
 func TestNewEndpoint(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
-	socket := filepath.Join(os.TempDir(), esocketName())
+	socket := path.Join(os.TempDir(), esocketName())
 
 	devs := []*pluginapi.Device{
 		{ID: "ADeviceId", Health: pluginapi.Healthy},
 	}
 
-	p, e := esetup(tCtx, t, devs, socket, "mock", func(logger klog.Logger, n string, d []*pluginapi.Device) {})
-	defer func() {
-		err := ecleanup(logger, p, e)
-		require.NoError(t, err)
-	}()
+	p, e := esetup(t, devs, socket, "mock", func(n string, d []pluginapi.Device) {})
+	defer ecleanup(t, p, e)
 }
 
 func TestRun(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
-	socket := filepath.Join(os.TempDir(), esocketName())
+	socket := path.Join(os.TempDir(), esocketName())
 
 	devs := []*pluginapi.Device{
 		{ID: "ADeviceId", Health: pluginapi.Healthy},
@@ -108,7 +99,7 @@ func TestRun(t *testing.T) {
 
 	callbackCount := 0
 	callbackChan := make(chan int)
-	callback := func(_ klog.Logger, n string, devices []*pluginapi.Device) {
+	callback := func(n string, devices []pluginapi.Device) {
 		// Should be called twice:
 		// one for plugin registration, one for plugin update.
 		if callbackCount > 2 {
@@ -141,13 +132,10 @@ func TestRun(t *testing.T) {
 		callbackChan <- callbackCount
 	}
 
-	p, e := esetup(tCtx, t, devs, socket, "mock", callback)
-	defer func() {
-		err := ecleanup(logger, p, e)
-		require.NoError(t, err)
-	}()
+	p, e := esetup(t, devs, socket, "mock", callback)
+	defer ecleanup(t, p, e)
 
-	go e.client.Run(tCtx)
+	go e.client.Run()
 	// Wait for the first callback to be issued.
 	<-callbackChan
 
@@ -156,25 +144,21 @@ func TestRun(t *testing.T) {
 	// Wait for the second callback to be issued.
 	<-callbackChan
 
-	require.Equal(t, 2, callbackCount)
+	require.Equal(t, callbackCount, 2)
 }
 
 func TestAllocate(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
-	socket := filepath.Join(os.TempDir(), esocketName())
+	socket := path.Join(os.TempDir(), esocketName())
 	devs := []*pluginapi.Device{
 		{ID: "ADeviceId", Health: pluginapi.Healthy},
 	}
 	callbackCount := 0
 	callbackChan := make(chan int)
-	p, e := esetup(tCtx, t, devs, socket, "mock", func(_ klog.Logger, n string, d []*pluginapi.Device) {
+	p, e := esetup(t, devs, socket, "mock", func(n string, d []pluginapi.Device) {
 		callbackCount++
 		callbackChan <- callbackCount
 	})
-	defer func() {
-		err := ecleanup(logger, p, e)
-		require.NoError(t, err)
-	}()
+	defer ecleanup(t, p, e)
 
 	resp := new(pluginapi.AllocateResponse)
 	contResp := new(pluginapi.ContainerAllocateResponse)
@@ -198,11 +182,11 @@ func TestAllocate(t *testing.T) {
 
 	resp.ContainerResponses = append(resp.ContainerResponses, contResp)
 
-	p.SetAllocFunc(func(r *pluginapi.AllocateRequest, devs map[string]*pluginapi.Device) (*pluginapi.AllocateResponse, error) {
+	p.SetAllocFunc(func(r *pluginapi.AllocateRequest, devs map[string]pluginapi.Device) (*pluginapi.AllocateResponse, error) {
 		return resp, nil
 	})
 
-	go e.client.Run(tCtx)
+	go e.client.Run()
 	// Wait for the callback to be issued.
 	select {
 	case <-callbackChan:
@@ -211,24 +195,20 @@ func TestAllocate(t *testing.T) {
 		t.FailNow()
 	}
 
-	respOut, err := e.allocate(tCtx, []string{"ADeviceId"})
+	respOut, err := e.allocate([]string{"ADeviceId"})
 	require.NoError(t, err)
-	require.True(t, proto.Equal(resp, respOut))
+	require.Equal(t, resp, respOut)
 }
 
 func TestGetPreferredAllocation(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
-	socket := filepath.Join(os.TempDir(), esocketName())
+	socket := path.Join(os.TempDir(), esocketName())
 	callbackCount := 0
 	callbackChan := make(chan int)
-	p, e := esetup(tCtx, t, []*pluginapi.Device{}, socket, "mock", func(_ klog.Logger, n string, d []*pluginapi.Device) {
+	p, e := esetup(t, []*pluginapi.Device{}, socket, "mock", func(n string, d []pluginapi.Device) {
 		callbackCount++
 		callbackChan <- callbackCount
 	})
-	defer func() {
-		err := ecleanup(logger, p, e)
-		require.NoError(t, err)
-	}()
+	defer ecleanup(t, p, e)
 
 	resp := &pluginapi.PreferredAllocationResponse{
 		ContainerResponses: []*pluginapi.ContainerPreferredAllocationResponse{
@@ -236,11 +216,11 @@ func TestGetPreferredAllocation(t *testing.T) {
 		},
 	}
 
-	p.SetGetPreferredAllocFunc(func(r *pluginapi.PreferredAllocationRequest, devs map[string]*pluginapi.Device) (*pluginapi.PreferredAllocationResponse, error) {
+	p.SetGetPreferredAllocFunc(func(r *pluginapi.PreferredAllocationRequest, devs map[string]pluginapi.Device) (*pluginapi.PreferredAllocationResponse, error) {
 		return resp, nil
 	})
 
-	go e.client.Run(tCtx)
+	go e.client.Run()
 	// Wait for the callback to be issued.
 	select {
 	case <-callbackChan:
@@ -249,21 +229,20 @@ func TestGetPreferredAllocation(t *testing.T) {
 		t.FailNow()
 	}
 
-	respOut, err := e.getPreferredAllocation(tCtx, []string{}, []string{}, -1)
+	respOut, err := e.getPreferredAllocation([]string{}, []string{}, -1)
 	require.NoError(t, err)
-	require.True(t, proto.Equal(resp, respOut))
+	require.Equal(t, resp, respOut)
 }
 
-func esetup(ctx context.Context, t *testing.T, devs []*pluginapi.Device, socket, resourceName string, callback monitorCallback) (*plugin.Stub, *endpointImpl) {
-	logger := klog.FromContext(ctx)
+func esetup(t *testing.T, devs []*pluginapi.Device, socket, resourceName string, callback monitorCallback) (*plugin.Stub, *endpointImpl) {
 	m := newMockPluginManager()
 
 	m.pluginListAndWatchReceiver = func(r string, resp *pluginapi.ListAndWatchResponse) {
-		var newDevs []*pluginapi.Device
+		var newDevs []pluginapi.Device
 		for _, d := range resp.Devices {
-			newDevs = append(newDevs, d)
+			newDevs = append(newDevs, *d)
 		}
-		callback(klog.FromContext(ctx), resourceName, newDevs)
+		callback(resourceName, newDevs)
 	}
 
 	var dp plugin.DevicePlugin
@@ -275,12 +254,12 @@ func esetup(ctx context.Context, t *testing.T, devs []*pluginapi.Device, socket,
 		return nil
 	}
 
-	p := plugin.NewDevicePluginStub(logger, devs, socket, resourceName, false, false)
-	err := p.Start(ctx)
+	p := plugin.NewDevicePluginStub(devs, socket, resourceName, false, false)
+	err := p.Start()
 	require.NoError(t, err)
 
 	c := plugin.NewPluginClient(resourceName, socket, m)
-	err = c.Connect(ctx)
+	err = c.Connect()
 	require.NoError(t, err)
 
 	wg.Wait()
@@ -288,16 +267,14 @@ func esetup(ctx context.Context, t *testing.T, devs []*pluginapi.Device, socket,
 	e := newEndpointImpl(dp)
 	e.client = c
 
-	m.pluginDisconnected = func(logger klog.Logger, r string) {
+	m.pluginDisconnected = func(r string) {
 		e.setStopTime(time.Now())
 	}
 
 	return p, e
 }
 
-func ecleanup(logger klog.Logger, p *plugin.Stub, e *endpointImpl) error {
-	if err := p.Stop(logger); err != nil {
-		return err
-	}
-	return e.client.Disconnect(logger)
+func ecleanup(t *testing.T, p *plugin.Stub, e *endpointImpl) {
+	p.Stop()
+	e.client.Disconnect()
 }

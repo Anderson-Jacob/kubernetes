@@ -17,10 +17,9 @@ limitations under the License.
 package volumemanager
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -31,16 +30,15 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	k8stypes "k8s.io/apimachinery/pkg/types"
-	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/record"
 	csitrans "k8s.io/csi-translation-lib"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/pod"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager/populator"
@@ -62,6 +60,12 @@ const (
 	// desiredStateOfWorldPopulatorLoopSleepPeriod is the amount of time the
 	// DesiredStateOfWorldPopulator loop waits between successive executions
 	desiredStateOfWorldPopulatorLoopSleepPeriod = 100 * time.Millisecond
+
+	// desiredStateOfWorldPopulatorGetPodStatusRetryDuration is the amount of
+	// time the DesiredStateOfWorldPopulator loop waits between successive pod
+	// cleanup calls (to prevent calling containerruntime.GetPodStatus too
+	// frequently).
+	desiredStateOfWorldPopulatorGetPodStatusRetryDuration = 2 * time.Second
 
 	// podAttachAndMountTimeout is the maximum amount of time the
 	// WaitForAttachAndMount call will wait for all volumes in the specified pod
@@ -85,10 +89,6 @@ const (
 	// operation is waiting it only blocks other operations on the same device,
 	// other devices are not affected.
 	waitForAttachTimeout = 10 * time.Minute
-
-	// VolumeAttachmentLimitExceededReason is the reason for rejecting a pod
-	// when the node has reached its volume attachment limit.
-	VolumeAttachmentLimitExceededReason = "VolumeAttachmentLimitExceeded"
 )
 
 // VolumeManager runs a set of asynchronous loops that figure out which volumes
@@ -96,40 +96,36 @@ const (
 // this node and makes it so.
 type VolumeManager interface {
 	// Starts the volume manager and all the asynchronous loops that it controls
-	Run(ctx context.Context, sourcesReady config.SourcesReady)
+	Run(sourcesReady config.SourcesReady, stopCh <-chan struct{})
 
 	// WaitForAttachAndMount processes the volumes referenced in the specified
 	// pod and blocks until they are all attached and mounted (reflected in
 	// actual state of the world).
 	// An error is returned if all volumes are not attached and mounted within
 	// the duration defined in podAttachAndMountTimeout.
-	WaitForAttachAndMount(ctx context.Context, pod *v1.Pod) error
+	WaitForAttachAndMount(pod *v1.Pod) error
 
 	// WaitForUnmount processes the volumes referenced in the specified
 	// pod and blocks until they are all unmounted (reflected in the actual
 	// state of the world).
 	// An error is returned if all volumes are not unmounted within
 	// the duration defined in podAttachAndMountTimeout.
-	WaitForUnmount(ctx context.Context, pod *v1.Pod) error
-
-	// WaitForAllPodsUnmount is a version of WaitForUnmount that blocks and
-	// waits until all the volumes belonging to all the pods are unmounted.
-	// An error is returned if there's at least one Pod with volumes not unmounted
-	// within the duration defined in podAttachAndMountTimeout.
-	WaitForAllPodsUnmount(ctx context.Context, pods []*v1.Pod) error
+	WaitForUnmount(pod *v1.Pod) error
 
 	// GetMountedVolumesForPod returns a VolumeMap containing the volumes
-	// referenced by the specified pod that are desired and actually attached and
+	// referenced by the specified pod that are successfully attached and
 	// mounted. The key in the map is the OuterVolumeSpecName (i.e.
 	// pod.Spec.Volumes[x].Name). It returns an empty VolumeMap if pod has no
 	// volumes.
 	GetMountedVolumesForPod(podName types.UniquePodName) container.VolumeMap
 
-	// HasPossiblyMountedVolumesForPod returns whether the pod has
-	// any volumes that are either successfully attached
+	// GetPossiblyMountedVolumesForPod returns a VolumeMap containing the volumes
+	// referenced by the specified pod that are either successfully attached
 	// and mounted or are "uncertain", i.e. a volume plugin may be mounting
-	// them right now.
-	HasPossiblyMountedVolumesForPod(podName types.UniquePodName) bool
+	// them right now. The key in the map is the OuterVolumeSpecName (i.e.
+	// pod.Spec.Volumes[x].Name). It returns an empty VolumeMap if pod has no
+	// volumes.
+	GetPossiblyMountedVolumesForPod(podName types.UniquePodName) container.VolumeMap
 
 	// GetExtraSupplementalGroupsForPod returns a list of the extra
 	// supplemental groups for the Pod. These extra supplemental groups come
@@ -160,37 +156,34 @@ type VolumeManager interface {
 }
 
 // podStateProvider can determine if a pod is going to be terminated
-type PodStateProvider interface {
+type podStateProvider interface {
 	ShouldPodContainersBeTerminating(k8stypes.UID) bool
 	ShouldPodRuntimeBeRemoved(k8stypes.UID) bool
-}
-
-// PodManager is the subset of methods the manager needs to observe the actual state of the kubelet.
-// See pkg/k8s.io/kubernetes/pkg/kubelet/pod.Manager for method godoc.
-type PodManager interface {
-	GetPodByUID(k8stypes.UID) (*v1.Pod, bool)
-	GetPods() []*v1.Pod
 }
 
 // NewVolumeManager returns a new concrete instance implementing the
 // VolumeManager interface.
 //
 // kubeClient - kubeClient is the kube API client used by DesiredStateOfWorldPopulator
-// to communicate with the API server to fetch PV and PVC objects
+//
+//	to communicate with the API server to fetch PV and PVC objects
 //
 // volumePluginMgr - the volume plugin manager used to access volume plugins.
-// Must be pre-initialized.
+//
+//	Must be pre-initialized.
 func NewVolumeManager(
 	controllerAttachDetachEnabled bool,
 	nodeName k8stypes.NodeName,
-	podManager PodManager,
-	podStateProvider PodStateProvider,
+	podManager pod.Manager,
+	podStateProvider podStateProvider,
 	kubeClient clientset.Interface,
 	volumePluginMgr *volume.VolumePluginMgr,
+	kubeContainerRuntime container.Runtime,
 	mounter mount.Interface,
 	hostutil hostutil.HostUtils,
 	kubeletPodsDir string,
 	recorder record.EventRecorder,
+	keepTerminatedPodVolumes bool,
 	blockVolumePathHandler volumepathhandler.BlockVolumePathHandler) VolumeManager {
 
 	seLinuxTranslator := util.NewSELinuxLabelTranslator()
@@ -207,17 +200,20 @@ func NewVolumeManager(
 	}
 
 	intreeToCSITranslator := csitrans.New()
-	csiMigratedPluginManager := csimigration.NewPluginManager(intreeToCSITranslator)
+	csiMigratedPluginManager := csimigration.NewPluginManager(intreeToCSITranslator, utilfeature.DefaultFeatureGate)
 
 	vm.intreeToCSITranslator = intreeToCSITranslator
 	vm.csiMigratedPluginManager = csiMigratedPluginManager
 	vm.desiredStateOfWorldPopulator = populator.NewDesiredStateOfWorldPopulator(
 		kubeClient,
 		desiredStateOfWorldPopulatorLoopSleepPeriod,
+		desiredStateOfWorldPopulatorGetPodStatusRetryDuration,
 		podManager,
 		podStateProvider,
 		vm.desiredStateOfWorld,
 		vm.actualStateOfWorld,
+		kubeContainerRuntime,
+		keepTerminatedPodVolumes,
 		csiMigratedPluginManager,
 		intreeToCSITranslator,
 		volumePluginMgr)
@@ -283,43 +279,30 @@ type volumeManager struct {
 	intreeToCSITranslator csimigration.InTreeToCSITranslator
 }
 
-type VolumeAttachLimitExceededError struct {
-	UnmountedVolumes  []string
-	UnattachedVolumes []string
-	VolumesNotInDSW   []string
-	OriginalError     error
-}
-
-func (e *VolumeAttachLimitExceededError) Error() string {
-	return fmt.Sprintf("Node has reached its volume attachment limit, rejecting pod. unmounted volumes=%v, unattached volumes=%v, failed to process volumes=%v: %v",
-		e.UnmountedVolumes, e.UnattachedVolumes, e.VolumesNotInDSW, e.OriginalError)
-}
-
-func (vm *volumeManager) Run(ctx context.Context, sourcesReady config.SourcesReady) {
-	logger := klog.FromContext(ctx)
-	defer runtime.HandleCrashWithContext(ctx)
+func (vm *volumeManager) Run(sourcesReady config.SourcesReady, stopCh <-chan struct{}) {
+	defer runtime.HandleCrash()
 
 	if vm.kubeClient != nil {
 		// start informer for CSIDriver
-		go vm.volumePluginMgr.Run(ctx.Done())
+		go vm.volumePluginMgr.Run(stopCh)
 	}
 
-	go vm.desiredStateOfWorldPopulator.Run(ctx, sourcesReady)
-	logger.V(2).Info("The desired_state_of_world populator starts")
+	go vm.desiredStateOfWorldPopulator.Run(sourcesReady, stopCh)
+	klog.V(2).InfoS("The desired_state_of_world populator starts")
 
-	logger.Info("Starting Kubelet Volume Manager")
-	go vm.reconciler.Run(ctx, ctx.Done())
+	klog.InfoS("Starting Kubelet Volume Manager")
+	go vm.reconciler.Run(stopCh)
 
 	metrics.Register(vm.actualStateOfWorld, vm.desiredStateOfWorld, vm.volumePluginMgr)
 
-	<-ctx.Done()
-	logger.Info("Shutting down Kubelet Volume Manager")
+	<-stopCh
+	klog.InfoS("Shutting down Kubelet Volume Manager")
 }
 
 func (vm *volumeManager) GetMountedVolumesForPod(podName types.UniquePodName) container.VolumeMap {
 	podVolumes := make(container.VolumeMap)
-	for name, mountedVolume := range vm.getMountedVolumes(podName) {
-		podVolumes[name] = container.VolumeInfo{
+	for _, mountedVolume := range vm.actualStateOfWorld.GetMountedVolumesForPod(podName) {
+		podVolumes[mountedVolume.OuterVolumeSpecName] = container.VolumeInfo{
 			Mounter:             mountedVolume.Mounter,
 			BlockVolumeMapper:   mountedVolume.BlockVolumeMapper,
 			ReadOnly:            mountedVolume.VolumeSpec.ReadOnly,
@@ -329,23 +312,32 @@ func (vm *volumeManager) GetMountedVolumesForPod(podName types.UniquePodName) co
 	return podVolumes
 }
 
-func (vm *volumeManager) HasPossiblyMountedVolumesForPod(podName types.UniquePodName) bool {
-	return len(vm.actualStateOfWorld.GetPossiblyMountedVolumesForPod(podName)) > 0
+func (vm *volumeManager) GetPossiblyMountedVolumesForPod(podName types.UniquePodName) container.VolumeMap {
+	podVolumes := make(container.VolumeMap)
+	for _, mountedVolume := range vm.actualStateOfWorld.GetPossiblyMountedVolumesForPod(podName) {
+		podVolumes[mountedVolume.OuterVolumeSpecName] = container.VolumeInfo{
+			Mounter:             mountedVolume.Mounter,
+			BlockVolumeMapper:   mountedVolume.BlockVolumeMapper,
+			ReadOnly:            mountedVolume.VolumeSpec.ReadOnly,
+			InnerVolumeSpecName: mountedVolume.InnerVolumeSpecName,
+		}
+	}
+	return podVolumes
 }
 
 func (vm *volumeManager) GetExtraSupplementalGroupsForPod(pod *v1.Pod) []int64 {
 	podName := util.GetUniquePodName(pod)
-	supplementalGroups := sets.New[string]()
+	supplementalGroups := sets.NewString()
 
 	for _, mountedVolume := range vm.actualStateOfWorld.GetMountedVolumesForPod(podName) {
-		if mountedVolume.VolumeGIDValue != "" {
-			supplementalGroups.Insert(mountedVolume.VolumeGIDValue)
+		if mountedVolume.VolumeGidValue != "" {
+			supplementalGroups.Insert(mountedVolume.VolumeGidValue)
 		}
 	}
 
 	result := make([]int64, 0, supplementalGroups.Len())
-	for _, group := range supplementalGroups.UnsortedList() {
-		iGroup, extra := getExtraSupplementalGID(group, pod)
+	for _, group := range supplementalGroups.List() {
+		iGroup, extra := getExtraSupplementalGid(group, pod)
 		if !extra {
 			continue
 		}
@@ -363,21 +355,29 @@ func (vm *volumeManager) GetVolumesInUse() []v1.UniqueVolumeName {
 	desiredVolumes := vm.desiredStateOfWorld.GetVolumesToMount()
 	allAttachedVolumes := vm.actualStateOfWorld.GetAttachedVolumes()
 	volumesToReportInUse := make([]v1.UniqueVolumeName, 0, len(desiredVolumes)+len(allAttachedVolumes))
+	desiredVolumesMap := make(map[v1.UniqueVolumeName]bool, len(desiredVolumes)+len(allAttachedVolumes))
 
 	for _, volume := range desiredVolumes {
 		if volume.PluginIsAttachable {
-			volumesToReportInUse = append(volumesToReportInUse, volume.VolumeName)
+			if _, exists := desiredVolumesMap[volume.VolumeName]; !exists {
+				desiredVolumesMap[volume.VolumeName] = true
+				volumesToReportInUse = append(volumesToReportInUse, volume.VolumeName)
+			}
 		}
 	}
 
 	for _, volume := range allAttachedVolumes {
 		if volume.PluginIsAttachable {
-			volumesToReportInUse = append(volumesToReportInUse, volume.VolumeName)
+			if _, exists := desiredVolumesMap[volume.VolumeName]; !exists {
+				volumesToReportInUse = append(volumesToReportInUse, volume.VolumeName)
+			}
 		}
 	}
 
-	slices.Sort(volumesToReportInUse)
-	return slices.Compact(volumesToReportInUse)
+	sort.Slice(volumesToReportInUse, func(i, j int) bool {
+		return string(volumesToReportInUse[i]) < string(volumesToReportInUse[j])
+	})
+	return volumesToReportInUse
 }
 
 func (vm *volumeManager) ReconcilerStatesHasBeenSynced() bool {
@@ -394,8 +394,7 @@ func (vm *volumeManager) MarkVolumesAsReportedInUse(
 	vm.desiredStateOfWorld.MarkVolumesReportedInUse(volumesReportedAsInUse)
 }
 
-func (vm *volumeManager) WaitForAttachAndMount(ctx context.Context, pod *v1.Pod) error {
-	logger := klog.FromContext(ctx)
+func (vm *volumeManager) WaitForAttachAndMount(pod *v1.Pod) error {
 	if pod == nil {
 		return nil
 	}
@@ -406,7 +405,7 @@ func (vm *volumeManager) WaitForAttachAndMount(ctx context.Context, pod *v1.Pod)
 		return nil
 	}
 
-	logger.V(3).Info("Waiting for volumes to attach and mount for pod", "pod", klog.KObj(pod))
+	klog.V(3).InfoS("Waiting for volumes to attach and mount for pod", "pod", klog.KObj(pod))
 	uniquePodName := util.GetUniquePodName(pod)
 
 	// Some pods expect to have Setup called over and over again to update.
@@ -414,137 +413,76 @@ func (vm *volumeManager) WaitForAttachAndMount(ctx context.Context, pod *v1.Pod)
 	// like Downward API, depend on this to update the contents of the volume).
 	vm.desiredStateOfWorldPopulator.ReprocessPod(uniquePodName)
 
-	err := wait.PollUntilContextTimeout(
-		ctx,
+	err := wait.PollImmediate(
 		podAttachAndMountRetryInterval,
 		podAttachAndMountTimeout,
-		true,
 		vm.verifyVolumesMountedFunc(uniquePodName, expectedVolumes))
 
 	if err != nil {
 		unmountedVolumes :=
 			vm.getUnmountedVolumes(uniquePodName, expectedVolumes)
-		// Also get unattached volumes and volumes not in dsw for error message
-		unattachedVolumeMounts :=
-			vm.getUnattachedVolumes(uniquePodName)
-		volumesNotInDSW :=
-			vm.getVolumesNotInDSW(uniquePodName, expectedVolumes)
+		// Also get unattached volumes for error message
+		unattachedVolumes :=
+			vm.getUnattachedVolumes(expectedVolumes)
 
 		if len(unmountedVolumes) == 0 {
 			return nil
 		}
 
-		unattachedVolumes := []string{}
-		for _, volumeToMount := range unattachedVolumeMounts {
-			unattachedVolumes = append(unattachedVolumes, volumeToMount.OuterVolumeSpecNames...)
-		}
-		slices.Sort(unattachedVolumes)
-
-		if utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) {
-			for _, volumeToMount := range unattachedVolumeMounts {
-				attachablePlugin, findErr := vm.volumePluginMgr.FindAttachablePluginBySpec(volumeToMount.VolumeSpec)
-				if findErr != nil || attachablePlugin == nil {
-					// This volume type doesn't support the attachable interface, so we can skip our check.
-					continue
-				}
-				if attachablePlugin.VerifyExhaustedResource(volumeToMount.VolumeSpec) {
-					// Return error to the kubelet, which will then trigger the pod termination logic.
-					return &VolumeAttachLimitExceededError{
-						UnmountedVolumes:  unmountedVolumes,
-						UnattachedVolumes: unattachedVolumes,
-						VolumesNotInDSW:   volumesNotInDSW,
-						OriginalError:     err,
-					}
-				}
-			}
-		}
-
 		return fmt.Errorf(
-			"unmounted volumes=%v, unattached volumes=%v, failed to process volumes=%v: %w",
+			"unmounted volumes=%v, unattached volumes=%v: %s",
 			unmountedVolumes,
 			unattachedVolumes,
-			volumesNotInDSW,
 			err)
 	}
 
-	logger.V(3).Info("All volumes are attached and mounted for pod", "pod", klog.KObj(pod))
+	klog.V(3).InfoS("All volumes are attached and mounted for pod", "pod", klog.KObj(pod))
 	return nil
 }
 
-func (vm *volumeManager) WaitForUnmount(ctx context.Context, pod *v1.Pod) error {
-	logger := klog.FromContext(ctx)
+func (vm *volumeManager) WaitForUnmount(pod *v1.Pod) error {
 	if pod == nil {
 		return nil
 	}
 
-	logger.V(3).Info("Waiting for volumes to unmount for pod", "pod", klog.KObj(pod))
+	klog.V(3).InfoS("Waiting for volumes to unmount for pod", "pod", klog.KObj(pod))
 	uniquePodName := util.GetUniquePodName(pod)
 
 	vm.desiredStateOfWorldPopulator.ReprocessPod(uniquePodName)
 
-	err := wait.PollUntilContextTimeout(
-		ctx,
+	err := wait.PollImmediate(
 		podAttachAndMountRetryInterval,
 		podAttachAndMountTimeout,
-		true,
 		vm.verifyVolumesUnmountedFunc(uniquePodName))
 
 	if err != nil {
-		var mountedVolumes []v1.UniqueVolumeName
+		var mountedVolumes []string
 		for _, v := range vm.actualStateOfWorld.GetMountedVolumesForPod(uniquePodName) {
-			mountedVolumes = append(mountedVolumes, v.VolumeName)
+			mountedVolumes = append(mountedVolumes, v.OuterVolumeSpecName)
 		}
+		sort.Strings(mountedVolumes)
+
 		if len(mountedVolumes) == 0 {
 			return nil
 		}
 
-		slices.Sort(mountedVolumes)
 		return fmt.Errorf(
-			"mounted volumes=%v: %w",
+			"mounted volumes=%v: %s",
 			mountedVolumes,
 			err)
 	}
 
-	logger.V(3).Info("All volumes are unmounted for pod", "pod", klog.KObj(pod))
+	klog.V(3).InfoS("All volumes are unmounted for pod", "pod", klog.KObj(pod))
 	return nil
-}
-
-func (vm *volumeManager) WaitForAllPodsUnmount(ctx context.Context, pods []*v1.Pod) error {
-	if len(pods) == 0 {
-		return nil
-	}
-
-	funcs := make([]func() error, 0, len(pods))
-	for _, pod := range pods {
-		funcs = append(funcs, func() error {
-			return vm.WaitForUnmount(ctx, pod)
-		})
-	}
-
-	return utilerrors.AggregateGoroutines(funcs...)
-}
-
-func (vm *volumeManager) getVolumesNotInDSW(uniquePodName types.UniquePodName, expectedVolumes []string) []string {
-	volumesNotInDSW := sets.New(expectedVolumes...)
-
-	for _, volumeToMount := range vm.desiredStateOfWorld.GetVolumesToMount() {
-		if volumeToMount.PodName == uniquePodName {
-			volumesNotInDSW.Delete(volumeToMount.OuterVolumeSpecNames...)
-		}
-	}
-
-	return sets.List(volumesNotInDSW)
 }
 
 // getUnattachedVolumes returns a list of the volumes that are expected to be attached but
 // are not currently attached to the node
-func (vm *volumeManager) getUnattachedVolumes(uniquePodName types.UniquePodName) []cache.VolumeToMount {
-	unattachedVolumes := []cache.VolumeToMount{}
-	for _, volumeToMount := range vm.desiredStateOfWorld.GetVolumesToMount() {
-		if volumeToMount.PodName == uniquePodName &&
-			volumeToMount.PluginIsAttachable &&
-			!vm.actualStateOfWorld.VolumeExists(volumeToMount.VolumeName) {
-			unattachedVolumes = append(unattachedVolumes, volumeToMount)
+func (vm *volumeManager) getUnattachedVolumes(expectedVolumes []string) []string {
+	unattachedVolumes := []string{}
+	for _, volume := range expectedVolumes {
+		if !vm.actualStateOfWorld.VolumeExists(v1.UniqueVolumeName(volume)) {
+			unattachedVolumes = append(unattachedVolumes, volume)
 		}
 	}
 	return unattachedVolumes
@@ -552,8 +490,8 @@ func (vm *volumeManager) getUnattachedVolumes(uniquePodName types.UniquePodName)
 
 // verifyVolumesMountedFunc returns a method that returns true when all expected
 // volumes are mounted.
-func (vm *volumeManager) verifyVolumesMountedFunc(podName types.UniquePodName, expectedVolumes []string) wait.ConditionWithContextFunc {
-	return func(_ context.Context) (done bool, err error) {
+func (vm *volumeManager) verifyVolumesMountedFunc(podName types.UniquePodName, expectedVolumes []string) wait.ConditionFunc {
+	return func() (done bool, err error) {
 		if errs := vm.desiredStateOfWorld.PopPodErrors(podName); len(errs) > 0 {
 			return true, errors.New(strings.Join(errs, "; "))
 		}
@@ -563,81 +501,62 @@ func (vm *volumeManager) verifyVolumesMountedFunc(podName types.UniquePodName, e
 
 // verifyVolumesUnmountedFunc returns a method that is true when there are no mounted volumes for this
 // pod.
-func (vm *volumeManager) verifyVolumesUnmountedFunc(podName types.UniquePodName) wait.ConditionWithContextFunc {
-	return func(_ context.Context) (done bool, err error) {
+func (vm *volumeManager) verifyVolumesUnmountedFunc(podName types.UniquePodName) wait.ConditionFunc {
+	return func() (done bool, err error) {
 		if errs := vm.desiredStateOfWorld.PopPodErrors(podName); len(errs) > 0 {
 			return true, errors.New(strings.Join(errs, "; "))
 		}
-		return !vm.actualStateOfWorld.PodHasMountedVolumes(podName), nil
+		return len(vm.actualStateOfWorld.GetMountedVolumesForPod(podName)) == 0, nil
 	}
 }
 
-// getMountedVolumes returns volumes that are desired and actually mounted,
-// indexed by the outer volume spec name.
-func (vm *volumeManager) getMountedVolumes(podName types.UniquePodName) map[string]*cache.MountedVolume {
-	volumes := vm.actualStateOfWorld.GetMountedVolumesForPod(podName)
-	volumesByName := make(map[v1.UniqueVolumeName]*cache.MountedVolume, len(volumes))
-	for i, mountedVolume := range volumes {
-		volumesByName[mountedVolume.VolumeName] = &volumes[i]
-	}
-
-	volumeNames := vm.desiredStateOfWorld.GetVolumeNamesForPod(podName)
-	volumesByOuterName := make(map[string]*cache.MountedVolume, len(volumeNames))
-	for outerName, volumeName := range volumeNames {
-		mountedVolume, ok := volumesByName[volumeName]
-		if ok {
-			volumesByOuterName[outerName] = mountedVolume
-		}
-	}
-
-	return volumesByOuterName
-}
-
-// getUnmountedVolumes returns a list of unmounted volumes.
-// This includes the volumes in expectedVolumes, but not in one of DSW/ASW.
+// getUnmountedVolumes fetches the current list of mounted volumes from
+// the actual state of the world, and uses it to process the list of
+// expectedVolumes. It returns a list of unmounted volumes.
 // The list also includes volume that may be mounted in uncertain state.
 func (vm *volumeManager) getUnmountedVolumes(podName types.UniquePodName, expectedVolumes []string) []string {
+	mountedVolumes := sets.NewString()
+	for _, mountedVolume := range vm.actualStateOfWorld.GetMountedVolumesForPod(podName) {
+		mountedVolumes.Insert(mountedVolume.OuterVolumeSpecName)
+	}
+	return filterUnmountedVolumes(mountedVolumes, expectedVolumes)
+}
+
+// filterUnmountedVolumes adds each element of expectedVolumes that is not in
+// mountedVolumes to a list of unmountedVolumes and returns it.
+func filterUnmountedVolumes(mountedVolumes sets.String, expectedVolumes []string) []string {
 	unmountedVolumes := []string{}
-	volumeNames := vm.desiredStateOfWorld.GetVolumeNamesForPod(podName)
-	for _, outerName := range expectedVolumes {
-		volumeName, ok := volumeNames[outerName]
-		if !ok {
-			unmountedVolumes = append(unmountedVolumes, outerName)
-			continue
-		}
-		_, ok = vm.actualStateOfWorld.GetMountedVolumeForPod(podName, volumeName)
-		if !ok {
-			unmountedVolumes = append(unmountedVolumes, outerName)
+	for _, expectedVolume := range expectedVolumes {
+		if !mountedVolumes.Has(expectedVolume) {
+			unmountedVolumes = append(unmountedVolumes, expectedVolume)
 		}
 	}
-	slices.Sort(unmountedVolumes)
-
 	return unmountedVolumes
 }
 
 // getExpectedVolumes returns a list of volumes that must be mounted in order to
 // consider the volume setup step for this pod satisfied.
 func getExpectedVolumes(pod *v1.Pod) []string {
-	mounts, devices, _ := util.GetPodVolumeNames(pod, false /* collectSELinuxOptions */)
+	mounts, devices, _ := util.GetPodVolumeNames(pod)
 	return mounts.Union(devices).UnsortedList()
 }
 
-// getExtraSupplementalGID returns the value of an extra supplemental GID as
+// getExtraSupplementalGid returns the value of an extra supplemental GID as
 // defined by an annotation on a volume and a boolean indicating whether the
 // volume defined a GID that the pod doesn't already request.
-func getExtraSupplementalGID(volumeGIDValue string, pod *v1.Pod) (int64, bool) {
-	if volumeGIDValue == "" {
+func getExtraSupplementalGid(volumeGidValue string, pod *v1.Pod) (int64, bool) {
+	if volumeGidValue == "" {
 		return 0, false
 	}
 
-	gid, err := strconv.ParseInt(volumeGIDValue, 10, 64)
+	gid, err := strconv.ParseInt(volumeGidValue, 10, 64)
 	if err != nil {
 		return 0, false
 	}
 
 	if pod.Spec.SecurityContext != nil {
-		for _, existingGID := range pod.Spec.SecurityContext.SupplementalGroups {
-			if gid == int64(existingGID) {
+		for _, existingGid := range pod.Spec.SecurityContext.SupplementalGroups {
+			if gid == int64(existingGid) {
 				return 0, false
 			}
 		}

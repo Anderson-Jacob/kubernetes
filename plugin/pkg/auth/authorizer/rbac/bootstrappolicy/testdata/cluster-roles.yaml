@@ -9,6 +9,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: admin
@@ -18,6 +19,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: cluster-admin
@@ -41,6 +43,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
       rbac.authorization.k8s.io/aggregate-to-admin: "true"
@@ -51,6 +54,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
       rbac.authorization.k8s.io/aggregate-to-admin: "true"
@@ -81,6 +85,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
       rbac.authorization.k8s.io/aggregate-to-edit: "true"
@@ -129,6 +134,7 @@ items:
     - ""
     resources:
     - configmaps
+    - events
     - persistentvolumeclaims
     - replicationcontrollers
     - replicationcontrollers/scale
@@ -148,17 +154,6 @@ items:
     - serviceaccounts/token
     verbs:
     - create
-  - apiGroups:
-    - ""
-    - events.k8s.io
-    resources:
-    - events
-    verbs:
-    - create
-    - delete
-    - deletecollection
-    - patch
-    - update
   - apiGroups:
     - apps
     resources:
@@ -249,22 +244,12 @@ items:
     - patch
     - update
     - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims
-    - resourceclaimtemplates
-    verbs:
-    - create
-    - delete
-    - deletecollection
-    - patch
-    - update
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: ClusterRole
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
       rbac.authorization.k8s.io/aggregate-to-view: "true"
@@ -291,6 +276,7 @@ items:
     - ""
     resources:
     - bindings
+    - events
     - limitranges
     - namespaces/status
     - pods/log
@@ -306,15 +292,6 @@ items:
     - ""
     resources:
     - namespaces
-    verbs:
-    - get
-    - list
-    - watch
-  - apiGroups:
-    - ""
-    - events.k8s.io
-    resources:
-    - events
     verbs:
     - get
     - list
@@ -404,21 +381,12 @@ items:
     - get
     - list
     - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims
-    - resourceclaims/status
-    - resourceclaimtemplates
-    verbs:
-    - get
-    - list
-    - watch
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: ClusterRole
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:auth-delegator
@@ -440,6 +408,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:basic-user
@@ -451,17 +420,12 @@ items:
     - selfsubjectrulesreviews
     verbs:
     - create
-  - apiGroups:
-    - authentication.k8s.io
-    resources:
-    - selfsubjectreviews
-    verbs:
-    - create
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: ClusterRole
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:certificates.k8s.io:certificatesigningrequests:nodeclient
@@ -477,6 +441,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:certificates.k8s.io:certificatesigningrequests:selfnodeclient
@@ -492,6 +457,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:certificates.k8s.io:kube-apiserver-client-approver
@@ -509,6 +475,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:certificates.k8s.io:kube-apiserver-client-kubelet-approver
@@ -526,6 +493,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:certificates.k8s.io:kubelet-serving-approver
@@ -543,6 +511,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:certificates.k8s.io:legacy-unknown-approver
@@ -560,6 +529,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:discovery
@@ -583,6 +553,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:heapster
@@ -611,6 +582,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:kube-aggregator
@@ -629,6 +601,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:kube-controller-manager
@@ -654,6 +627,21 @@ items:
     - kube-controller-manager
     resources:
     - leases
+    verbs:
+    - get
+    - update
+  - apiGroups:
+    - ""
+    resources:
+    - endpoints
+    verbs:
+    - create
+  - apiGroups:
+    - ""
+    resourceNames:
+    - kube-controller-manager
+    resources:
+    - endpoints
     verbs:
     - get
     - update
@@ -716,6 +704,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:kube-dns
@@ -733,6 +722,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:kube-scheduler
@@ -760,22 +750,22 @@ items:
     - leases
     verbs:
     - get
-    - list
     - update
-    - watch
   - apiGroups:
-    - coordination.k8s.io
+    - ""
     resources:
-    - leasecandidates
+    - endpoints
     verbs:
     - create
-    - delete
-    - deletecollection
+  - apiGroups:
+    - ""
+    resourceNames:
+    - kube-scheduler
+    resources:
+    - endpoints
+    verbs:
     - get
-    - list
-    - patch
     - update
-    - watch
   - apiGroups:
     - ""
     resources:
@@ -871,14 +861,6 @@ items:
     - list
     - watch
   - apiGroups:
-    - storage.k8s.io
-    resources:
-    - volumeattachments
-    verbs:
-    - get
-    - list
-    - watch
-  - apiGroups:
     - ""
     resources:
     - namespaces
@@ -902,67 +884,12 @@ items:
     - get
     - list
     - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - deviceclasses
-    verbs:
-    - get
-    - list
-    - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims
-    verbs:
-    - get
-    - list
-    - patch
-    - update
-    - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims/status
-    verbs:
-    - get
-    - list
-    - patch
-    - update
-    - watch
-  - apiGroups:
-    - ""
-    resources:
-    - pods/finalizers
-    verbs:
-    - update
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceslices
-    verbs:
-    - get
-    - list
-    - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims
-    verbs:
-    - create
-    - delete
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims/binding
-    verbs:
-    - patch
-    - update
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: ClusterRole
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:kubelet-api-admin
@@ -987,15 +914,8 @@ items:
     - nodes/log
     - nodes/metrics
     - nodes/proxy
+    - nodes/spec
     - nodes/stats
-    verbs:
-    - '*'
-  - apiGroups:
-    - ""
-    resources:
-    - nodes/configz
-    - nodes/healthz
-    - nodes/pods
     verbs:
     - '*'
 - apiVersion: rbac.authorization.k8s.io/v1
@@ -1003,12 +923,12 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:monitoring
   rules:
   - nonResourceURLs:
-    - /flagz
     - /healthz
     - /healthz/*
     - /livez
@@ -1017,13 +937,6 @@ items:
     - /metrics/slis
     - /readyz
     - /readyz/*
-    - /statusz
-    verbs:
-    - get
-  - apiGroups:
-    - ""
-    resources:
-    - nodes/metrics
     verbs:
     - get
 - apiVersion: rbac.authorization.k8s.io/v1
@@ -1031,6 +944,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:node
@@ -1081,7 +995,6 @@ items:
     - update
   - apiGroups:
     - ""
-    - events.k8s.io
     resources:
     - events
     verbs:
@@ -1203,29 +1116,12 @@ items:
     - get
     - list
     - watch
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceclaims
-    verbs:
-    - get
-  - apiGroups:
-    - resource.k8s.io
-    resources:
-    - resourceslices
-    verbs:
-    - deletecollection
-  - apiGroups:
-    - ""
-    resources:
-    - serviceaccounts
-    verbs:
-    - get
 - apiVersion: rbac.authorization.k8s.io/v1
   kind: ClusterRole
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:node-bootstrapper
@@ -1244,6 +1140,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:node-problem-detector
@@ -1274,6 +1171,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:node-proxier
@@ -1304,13 +1202,6 @@ items:
     - patch
     - update
   - apiGroups:
-    - networking.k8s.io
-    resources:
-    - servicecidrs
-    verbs:
-    - list
-    - watch
-  - apiGroups:
     - discovery.k8s.io
     resources:
     - endpointslices
@@ -1322,6 +1213,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:persistent-volume-provisioner
@@ -1373,6 +1265,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:public-info-viewer
@@ -1390,15 +1283,14 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:service-account-issuer-discovery
   rules:
   - nonResourceURLs:
     - /.well-known/openid-configuration
-    - /.well-known/openid-configuration/
     - /openid/v1/jwks
-    - /openid/v1/jwks/
     verbs:
     - get
 - apiVersion: rbac.authorization.k8s.io/v1
@@ -1406,6 +1298,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
     name: system:volume-scheduler
@@ -1447,6 +1340,7 @@ items:
   metadata:
     annotations:
       rbac.authorization.kubernetes.io/autoupdate: "true"
+    creationTimestamp: null
     labels:
       kubernetes.io/bootstrapping: rbac-defaults
       rbac.authorization.k8s.io/aggregate-to-edit: "true"

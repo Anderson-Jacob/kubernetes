@@ -25,43 +25,30 @@ import (
 	"testing"
 	"time"
 
+	gomock "github.com/golang/mock/gomock"
 	cadvisorfs "github.com/google/cadvisor/fs"
-	cadvisorapiv1 "github.com/google/cadvisor/info/v1"
 	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	critest "k8s.io/cri-api/pkg/apis/testing"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
-	kubelettypes "k8s.io/kubelet/pkg/types"
-	"k8s.io/kubernetes/pkg/features"
 	cadvisortest "k8s.io/kubernetes/pkg/kubelet/cadvisor/testing"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
-	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	kubecontainertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/kuberuntime"
+	"k8s.io/kubernetes/pkg/kubelet/leaky"
 	kubepodtest "k8s.io/kubernetes/pkg/kubelet/pod/testing"
 	serverstats "k8s.io/kubernetes/pkg/kubelet/server/stats"
 	"k8s.io/kubernetes/pkg/volume"
-	"k8s.io/kubernetes/test/utils/ktesting"
-	"k8s.io/utils/ptr"
 )
 
 const (
 	offsetInodeUsage = iota
 	offsetUsage
-)
-
-const (
-	// This offset offsetCRI is to distinguish it from Cadvisor stats
-	offsetCRI = 1000
 )
 
 const (
@@ -96,11 +83,7 @@ const (
 	cName9 = "container9-name"
 )
 
-const testPodLogDirectory = "/var/log/kube/pods/" // Use non-default path to ensure stats are collected properly
-
 func TestCRIListPodStats(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeletPSI, true)
-	tCtx := ktesting.Init(t)
 	var (
 		imageFsMountpoint = "/test/mount/point"
 		unknownMountpoint = "/unknown/mount/point"
@@ -156,8 +139,12 @@ func TestCRIListPodStats(t *testing.T) {
 		podLogStats1 = makeFakeLogStats(6000)
 	)
 
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
 	var (
-		mockCadvisor       = cadvisortest.NewMockInterface(t)
+		mockCadvisor       = cadvisortest.NewMockInterface(mockCtrl)
+		mockRuntimeCache   = new(kubecontainertest.MockRuntimeCache)
 		mockPodManager     = new(kubepodtest.MockManager)
 		resourceAnalyzer   = new(fakeResourceAnalyzer)
 		fakeRuntimeService = critest.NewFakeRuntimeService()
@@ -168,14 +155,14 @@ func TestCRIListPodStats(t *testing.T) {
 		"/":                           getTestContainerInfo(seedRoot, "", "", ""),
 		"/kubelet":                    getTestContainerInfo(seedKubelet, "", "", ""),
 		"/system":                     getTestContainerInfo(seedMisc, "", "", ""),
-		sandbox0.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
+		sandbox0.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, leaky.PodInfraContainerName),
 		sandbox0Cgroup:                getTestContainerInfo(seedSandbox0, "", "", ""),
 		container0.ContainerStatus.Id: getTestContainerInfo(seedContainer0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, cName0),
 		container1.ContainerStatus.Id: getTestContainerInfo(seedContainer1, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, cName1),
-		sandbox1.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox1, pName1, sandbox1.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
+		sandbox1.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox1, pName1, sandbox1.PodSandboxStatus.Metadata.Namespace, leaky.PodInfraContainerName),
 		sandbox1Cgroup:                getTestContainerInfo(seedSandbox1, "", "", ""),
 		container2.ContainerStatus.Id: getTestContainerInfo(seedContainer2, pName1, sandbox1.PodSandboxStatus.Metadata.Namespace, cName2),
-		sandbox2.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox2, pName2, sandbox2.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
+		sandbox2.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox2, pName2, sandbox2.PodSandboxStatus.Metadata.Namespace, leaky.PodInfraContainerName),
 		sandbox2Cgroup:                getTestContainerInfo(seedSandbox2, "", "", ""),
 		container4.ContainerStatus.Id: getTestContainerInfo(seedContainer3, pName2, sandbox2.PodSandboxStatus.Metadata.Namespace, cName3),
 		sandbox3Cgroup:                getTestContainerInfo(seedSandbox3, "", "", ""),
@@ -210,24 +197,27 @@ func TestCRIListPodStats(t *testing.T) {
 	}
 
 	fakeStats := map[string]*volume.Metrics{
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid"), cName0):               containerLogStats0,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid"), cName1):               containerLogStats1,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid"), cName2):               containerLogStats2,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox2-ns", "sandbox2-name", types.UID("sandbox2-uid"), cName3):               containerLogStats4,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox3-ns", "sandbox3-name", types.UID("sandbox3-uid"), cName5):               containerLogStats5,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox3-ns", "sandbox3-name", types.UID("sandbox3-uid"), cName8):               containerLogStats8,
-		filepath.Join(kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid")), podLogName0): podLogStats0,
-		filepath.Join(kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid")), podLogName1): podLogStats1,
+		kuberuntime.BuildContainerLogsDirectory("sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid"), cName0):               containerLogStats0,
+		kuberuntime.BuildContainerLogsDirectory("sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid"), cName1):               containerLogStats1,
+		kuberuntime.BuildContainerLogsDirectory("sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid"), cName2):               containerLogStats2,
+		kuberuntime.BuildContainerLogsDirectory("sandbox2-ns", "sandbox2-name", types.UID("sandbox2-uid"), cName3):               containerLogStats4,
+		kuberuntime.BuildContainerLogsDirectory("sandbox3-ns", "sandbox3-name", types.UID("sandbox3-uid"), cName5):               containerLogStats5,
+		kuberuntime.BuildContainerLogsDirectory("sandbox3-ns", "sandbox3-name", types.UID("sandbox3-uid"), cName8):               containerLogStats8,
+		filepath.Join(kuberuntime.BuildPodLogsDirectory("sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid")), podLogName0): podLogStats0,
+		filepath.Join(kuberuntime.BuildPodLogsDirectory("sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid")), podLogName1): podLogStats1,
 	}
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
 
 	fakeOS := &kubecontainertest.FakeOS{}
 	fakeOS.ReadDirFn = func(path string) ([]os.DirEntry, error) {
 		var dirEntries []os.DirEntry
-		mockDE := kubecontainertest.NewMockDirEntry(t)
+		mockDE := kubecontainertest.NewMockDirEntry(ctrl)
 		switch path {
-		case kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid")):
+		case kuberuntime.BuildPodLogsDirectory("sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid")):
 			mockDE.EXPECT().Name().Return(podLogName0)
-		case kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid")):
+		case kuberuntime.BuildPodLogsDirectory("sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid")):
 			mockDE.EXPECT().Name().Return(podLogName1)
 		default:
 			return nil, nil
@@ -241,17 +231,17 @@ func TestCRIListPodStats(t *testing.T) {
 		mockCadvisor,
 		resourceAnalyzer,
 		mockPodManager,
+		mockRuntimeCache,
 		fakeRuntimeService,
 		fakeImageService,
 		NewFakeHostStatsProviderWithData(fakeStats, fakeOS),
 		false,
-		fakeContainerStatsProvider{},
 	)
 
-	stats, err := provider.ListPodStats(tCtx)
+	stats, err := provider.ListPodStats()
 	assert := assert.New(t)
 	assert.NoError(err)
-	assert.Len(stats, 4)
+	assert.Equal(4, len(stats))
 
 	podStatsMap := make(map[statsapi.PodReference]statsapi.PodStats)
 	for _, s := range stats {
@@ -260,7 +250,7 @@ func TestCRIListPodStats(t *testing.T) {
 
 	p0 := podStatsMap[statsapi.PodReference{Name: "sandbox0-name", UID: "sandbox0-uid", Namespace: "sandbox0-ns"}]
 	assert.Equal(sandbox0.CreatedAt, p0.StartTime.UnixNano())
-	assert.Len(p0.Containers, 2)
+	assert.Equal(2, len(p0.Containers))
 
 	checkEphemeralStorageStats(assert, p0, ephemeralVolumes, []*runtimeapi.ContainerStats{containerStats0, containerStats1},
 		[]*volume.Metrics{containerLogStats0, containerLogStats1}, podLogStats0)
@@ -273,7 +263,6 @@ func TestCRIListPodStats(t *testing.T) {
 	c0 := containerStatsMap[cName0]
 	assert.Equal(container0.CreatedAt, c0.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c0, infos[container0.ContainerStatus.Id].Stats[0])
-	checkCRIIOStats(assert, c0, infos[container0.ContainerStatus.Id].Stats[0])
 	assert.Nil(c0.Accelerators)
 	checkCRIRootfsStats(assert, c0, containerStats0, &imageFsInfo)
 	checkCRILogsStats(assert, c0, &rootFsInfo, containerLogStats0)
@@ -281,20 +270,15 @@ func TestCRIListPodStats(t *testing.T) {
 	c1 := containerStatsMap[cName1]
 	assert.Equal(container1.CreatedAt, c1.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c1, infos[container1.ContainerStatus.Id].Stats[0])
-	checkCRIIOStats(assert, c1, infos[container1.ContainerStatus.Id].Stats[0])
 	assert.Nil(c0.Accelerators)
 	checkCRIRootfsStats(assert, c1, containerStats1, nil)
 	checkCRILogsStats(assert, c1, &rootFsInfo, containerLogStats1)
 	checkCRINetworkStats(assert, p0.Network, infos[sandbox0.PodSandboxStatus.Id].Stats[0].Network)
 	checkCRIPodCPUAndMemoryStats(assert, p0, infos[sandbox0Cgroup].Stats[0])
-	checkCRIPodSwapStats(assert, p0, infos[sandbox0Cgroup].Stats[0])
-	checkCRIPodIOStats(assert, p0, infos[sandbox0Cgroup].Stats[0])
-
-	checkContainersSwapStats(t, p0, infos[container0.Id], infos[container1.Id])
 
 	p1 := podStatsMap[statsapi.PodReference{Name: "sandbox1-name", UID: "sandbox1-uid", Namespace: "sandbox1-ns"}]
 	assert.Equal(sandbox1.CreatedAt, p1.StartTime.UnixNano())
-	assert.Len(p1.Containers, 1)
+	assert.Equal(1, len(p1.Containers))
 
 	checkEphemeralStorageStats(assert, p1, ephemeralVolumes, []*runtimeapi.ContainerStats{containerStats2},
 		[]*volume.Metrics{containerLogStats2}, podLogStats1)
@@ -302,20 +286,15 @@ func TestCRIListPodStats(t *testing.T) {
 	assert.Equal(cName2, c2.Name)
 	assert.Equal(container2.CreatedAt, c2.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c2, infos[container2.ContainerStatus.Id].Stats[0])
-	checkCRIIOStats(assert, c2, infos[container2.ContainerStatus.Id].Stats[0])
 	assert.Nil(c0.Accelerators)
 	checkCRIRootfsStats(assert, c2, containerStats2, &imageFsInfo)
 	checkCRILogsStats(assert, c2, &rootFsInfo, containerLogStats2)
 	checkCRINetworkStats(assert, p1.Network, infos[sandbox1.PodSandboxStatus.Id].Stats[0].Network)
 	checkCRIPodCPUAndMemoryStats(assert, p1, infos[sandbox1Cgroup].Stats[0])
-	checkCRIPodSwapStats(assert, p1, infos[sandbox1Cgroup].Stats[0])
-	checkCRIPodIOStats(assert, p1, infos[sandbox1Cgroup].Stats[0])
-
-	checkContainersSwapStats(t, p1, infos[container2.Id])
 
 	p2 := podStatsMap[statsapi.PodReference{Name: "sandbox2-name", UID: "sandbox2-uid", Namespace: "sandbox2-ns"}]
 	assert.Equal(sandbox2.CreatedAt, p2.StartTime.UnixNano())
-	assert.Len(p2.Containers, 1)
+	assert.Equal(1, len(p2.Containers))
 
 	checkEphemeralStorageStats(assert, p2, ephemeralVolumes, []*runtimeapi.ContainerStats{containerStats4},
 		[]*volume.Metrics{containerLogStats4}, nil)
@@ -324,21 +303,16 @@ func TestCRIListPodStats(t *testing.T) {
 	assert.Equal(cName3, c3.Name)
 	assert.Equal(container4.CreatedAt, c3.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c3, infos[container4.ContainerStatus.Id].Stats[0])
-	checkCRIIOStats(assert, c3, infos[container4.ContainerStatus.Id].Stats[0])
 	assert.Nil(c0.Accelerators)
 	checkCRIRootfsStats(assert, c3, containerStats4, &imageFsInfo)
 
 	checkCRILogsStats(assert, c3, &rootFsInfo, containerLogStats4)
 	checkCRINetworkStats(assert, p2.Network, infos[sandbox2.PodSandboxStatus.Id].Stats[0].Network)
 	checkCRIPodCPUAndMemoryStats(assert, p2, infos[sandbox2Cgroup].Stats[0])
-	checkCRIPodSwapStats(assert, p2, infos[sandbox2Cgroup].Stats[0])
-	checkCRIPodIOStats(assert, p2, infos[sandbox2Cgroup].Stats[0])
-
-	checkContainersSwapStats(t, p2, infos[container4.Id])
 
 	p3 := podStatsMap[statsapi.PodReference{Name: "sandbox3-name", UID: "sandbox3-uid", Namespace: "sandbox3-ns"}]
 	assert.Equal(sandbox3.CreatedAt, p3.StartTime.UnixNano())
-	assert.Len(p3.Containers, 1)
+	assert.Equal(1, len(p3.Containers))
 
 	c8 := p3.Containers[0]
 	assert.Equal(cName8, c8.Name)
@@ -346,213 +320,9 @@ func TestCRIListPodStats(t *testing.T) {
 	assert.NotNil(c8.CPU.Time)
 	assert.NotNil(c8.Memory.Time)
 	checkCRIPodCPUAndMemoryStats(assert, p3, infos[sandbox3Cgroup].Stats[0])
-	checkCRIPodSwapStats(assert, p3, infos[sandbox3Cgroup].Stats[0])
-	checkCRIPodIOStats(assert, p3, infos[sandbox3Cgroup].Stats[0])
 }
 
-func TestListPodStatsStrictlyFromCRI(t *testing.T) {
-	logger, tCtx := ktesting.NewTestContext(t)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeletPSI, true)
-	if runtime.GOOS == "windows" {
-		// TODO: remove skip once the failing test has been fixed.
-		t.Skip("Skip failing test on Windows.")
-	}
-	var (
-		imageFsMountpoint = "/test/mount/point"
-		unknownMountpoint = "/unknown/mount/point"
-		imageFsInfo       = getTestFsInfo(2000)
-		rootFsInfo        = getTestFsInfo(1000)
-
-		// A pod that CRI returns stats and cadvisor returns stats
-		// The pod stats from CRI stats
-		sandbox0           = makeFakePodSandbox("sandbox0-name", "sandbox0-uid", "sandbox0-ns", false)
-		sandbox0Cgroup     = "/" + cm.GetPodCgroupNameSuffix(types.UID(sandbox0.PodSandboxStatus.Metadata.Uid))
-		container0         = makeFakeContainer(sandbox0, cName0, 0, false)
-		containerStats0    = makeFakeContainerStatsStrictlyFromCRI(seedContainer0, container0, imageFsMountpoint)
-		containerLogStats0 = makeFakeLogStats(1000)
-		container1         = makeFakeContainer(sandbox0, cName1, 0, false)
-		containerStats1    = makeFakeContainerStatsStrictlyFromCRI(seedContainer1, container1, unknownMountpoint)
-		containerLogStats1 = makeFakeLogStats(2000)
-		sandboxPodStats0   = makeFakePodSandboxStatsStrictlyFromCRI(seedSandbox0, sandbox0, containerStats0, containerStats1)
-
-		// A pod that CRI returns stats and cadvisor returns no stats
-		// The pod stats from CRI stats
-		sandbox1           = makeFakePodSandbox("sandbox1-name", "sandbox1-uid", "sandbox1-ns", false)
-		sandbox1Cgroup     = "/" + cm.GetPodCgroupNameSuffix(types.UID(sandbox1.PodSandboxStatus.Metadata.Uid))
-		container2         = makeFakeContainer(sandbox1, cName2, 0, false)
-		containerStats2    = makeFakeContainerStatsStrictlyFromCRI(seedContainer2, container2, imageFsMountpoint)
-		containerLogStats2 = makeFakeLogStats(3000)
-		sandboxPodStats1   = makeFakePodSandboxStatsStrictlyFromCRI(seedSandbox1, sandbox1, containerStats2)
-
-		podLogName0  = "pod-log-0"
-		podLogName1  = "pod-log-1"
-		podLogStats0 = makeFakeLogStats(5000)
-		podLogStats1 = makeFakeLogStats(6000)
-	)
-	var (
-		mockCadvisor       = cadvisortest.NewMockInterface(t)
-		mockPodManager     = new(kubepodtest.MockManager)
-		resourceAnalyzer   = new(fakeResourceAnalyzer)
-		fakeRuntimeService = critest.NewFakeRuntimeService()
-		fakeImageService   = critest.NewFakeImageService()
-	)
-	infos := map[string]cadvisorapiv2.ContainerInfo{
-		"/":                           getTestContainerInfo(seedRoot, "", "", ""),
-		"/kubelet":                    getTestContainerInfo(seedKubelet, "", "", ""),
-		"/system":                     getTestContainerInfo(seedMisc, "", "", ""),
-		sandbox0.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
-		sandbox0Cgroup:                getTestContainerInfo(seedSandbox0, "", "", ""),
-		container0.ContainerStatus.Id: getTestContainerInfo(seedContainer0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, cName0),
-		container1.ContainerStatus.Id: getTestContainerInfo(seedContainer1, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, cName1),
-	}
-
-	exceptedContainerStatsMap := map[string]statsapi.ContainerStats{
-		cName0: getCRIContainerStatsStrictlyFromCRI(seedContainer0, cName0),
-		cName1: getCRIContainerStatsStrictlyFromCRI(seedContainer1, cName1),
-		cName2: getCRIContainerStatsStrictlyFromCRI(seedContainer2, cName2),
-	}
-
-	prf0 := statsapi.PodReference{Name: "sandbox0-name", UID: "sandbox0-uid", Namespace: "sandbox0-ns"}
-	prf1 := statsapi.PodReference{Name: "sandbox1-name", UID: "sandbox1-uid", Namespace: "sandbox1-ns"}
-
-	exceptedPodStatsMap := map[statsapi.PodReference]statsapi.PodStats{
-		prf0: getPodSandboxStatsStrictlyFromCRI(seedSandbox0, sandbox0),
-		prf1: getPodSandboxStatsStrictlyFromCRI(seedSandbox1, sandbox1),
-	}
-
-	options := cadvisorapiv2.RequestOptions{
-		IdType:    cadvisorapiv2.TypeName,
-		Count:     2,
-		Recursive: true,
-	}
-	mockCadvisor.EXPECT().ContainerInfoV2("/", options).Return(infos, nil)
-	mockCadvisor.EXPECT().RootFsInfo().Return(rootFsInfo, nil)
-	mockCadvisor.EXPECT().GetDirFsInfo(imageFsMountpoint).Return(imageFsInfo, nil)
-	mockCadvisor.EXPECT().GetDirFsInfo(unknownMountpoint).Return(cadvisorapiv2.FsInfo{}, cadvisorfs.ErrNoSuchDevice)
-	fakeRuntimeService.SetFakeSandboxes([]*critest.FakePodSandbox{
-		sandbox0, sandbox1,
-	})
-	fakeRuntimeService.SetFakeContainers([]*critest.FakeContainer{
-		container0, container1, container2,
-	})
-	fakeRuntimeService.SetFakeContainerStats([]*runtimeapi.ContainerStats{
-		containerStats0, containerStats1, containerStats2,
-	})
-
-	fakeRuntimeService.SetFakePodSandboxStats([]*runtimeapi.PodSandboxStats{
-		sandboxPodStats0, sandboxPodStats1,
-	})
-
-	ephemeralVolumes := makeFakeVolumeStats([]string{"ephVolume1, ephVolumes2"})
-	persistentVolumes := makeFakeVolumeStats([]string{"persisVolume1, persisVolumes2"})
-	resourceAnalyzer.podVolumeStats = serverstats.PodVolumeStats{
-		EphemeralVolumes:  ephemeralVolumes,
-		PersistentVolumes: persistentVolumes,
-	}
-	fakeStats := map[string]*volume.Metrics{
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid"), cName0):               containerLogStats0,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid"), cName1):               containerLogStats1,
-		kuberuntime.BuildContainerLogsDirectory(testPodLogDirectory, "sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid"), cName2):               containerLogStats2,
-		filepath.Join(kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid")), podLogName0): podLogStats0,
-		filepath.Join(kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid")), podLogName1): podLogStats1,
-	}
-	fakeOS := &kubecontainertest.FakeOS{}
-	fakeOS.ReadDirFn = func(path string) ([]os.DirEntry, error) {
-		var dirEntries []os.DirEntry
-		mockDE := kubecontainertest.NewMockDirEntry(t)
-		switch path {
-		case kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox0-ns", "sandbox0-name", types.UID("sandbox0-uid")):
-			mockDE.EXPECT().Name().Return(podLogName0)
-		case kuberuntime.BuildPodLogsDirectory(testPodLogDirectory, "sandbox1-ns", "sandbox1-name", types.UID("sandbox1-uid")):
-			mockDE.EXPECT().Name().Return(podLogName1)
-		default:
-			return nil, nil
-		}
-		mockDE.EXPECT().IsDir().Return(false)
-		dirEntries = append(dirEntries, mockDE)
-		return dirEntries, nil
-	}
-	provider := NewCRIStatsProvider(
-		mockCadvisor,
-		resourceAnalyzer,
-		mockPodManager,
-		fakeRuntimeService,
-		fakeImageService,
-		NewFakeHostStatsProviderWithData(fakeStats, fakeOS),
-		true,
-		fakeContainerStatsProvider{},
-	)
-
-	cadvisorInfos, err := getCadvisorContainerInfo(logger, mockCadvisor)
-	if err != nil {
-		t.Errorf("failed to get container info from cadvisor: %v", err)
-	}
-	stats, err := provider.ListPodStats(tCtx)
-	assert := assert.New(t)
-	assert.NoError(err)
-	assert.Len(stats, 2)
-	podStatsMap := make(map[statsapi.PodReference]statsapi.PodStats)
-	for _, s := range stats {
-		podStatsMap[s.PodRef] = s
-	}
-	p0 := podStatsMap[prf0]
-	assert.Equal(sandbox0.CreatedAt, p0.StartTime.UnixNano())
-	assert.Len(p0.Containers, 2)
-
-	checkEphemeralStorageStats(assert, p0, ephemeralVolumes, []*runtimeapi.ContainerStats{containerStats0, containerStats1},
-		[]*volume.Metrics{containerLogStats0, containerLogStats1}, podLogStats0)
-
-	containerStatsMap := make(map[string]statsapi.ContainerStats)
-	for _, s := range p0.Containers {
-		containerStatsMap[s.Name] = s
-	}
-
-	c0 := containerStatsMap[cName0]
-	assert.Equal(container0.CreatedAt, c0.StartTime.UnixNano())
-	checkCRICPUAndMemoryStatsForStrictlyFromCRI(assert, c0, exceptedContainerStatsMap[cName0])
-	checkCRIIOStatsForStrictlyFromCRI(assert, c0, exceptedContainerStatsMap[cName0])
-	assert.Nil(c0.Accelerators)
-	checkCRIRootfsStats(assert, c0, containerStats0, &imageFsInfo)
-	checkCRILogsStats(assert, c0, &rootFsInfo, containerLogStats0)
-
-	c1 := containerStatsMap[cName1]
-	assert.Equal(container1.CreatedAt, c1.StartTime.UnixNano())
-	checkCRICPUAndMemoryStatsForStrictlyFromCRI(assert, c1, exceptedContainerStatsMap[cName1])
-	checkCRIIOStatsForStrictlyFromCRI(assert, c1, exceptedContainerStatsMap[cName1])
-	assert.Nil(c0.Accelerators)
-	checkCRIRootfsStats(assert, c1, containerStats1, nil)
-	checkCRILogsStats(assert, c1, &rootFsInfo, containerLogStats1)
-	checkCRIPodCPUAndMemoryStatsStrictlyFromCRI(assert, p0, exceptedPodStatsMap[prf0])
-	checkCRIPodIOStatsStrictlyFromCRI(assert, p0, exceptedPodStatsMap[prf0])
-	assert.NotNil(cadvisorInfos[sandbox0Cgroup].Stats[0].Cpu)
-	assert.NotNil(cadvisorInfos[sandbox0Cgroup].Stats[0].Memory)
-
-	p1 := podStatsMap[prf1]
-	assert.Equal(sandbox1.CreatedAt, p1.StartTime.UnixNano())
-	assert.Len(p1.Containers, 1)
-
-	checkEphemeralStorageStats(assert, p1, ephemeralVolumes, []*runtimeapi.ContainerStats{containerStats2},
-		[]*volume.Metrics{containerLogStats2}, podLogStats1)
-	c2 := p1.Containers[0]
-	assert.Equal(cName2, c2.Name)
-	assert.Equal(container2.CreatedAt, c2.StartTime.UnixNano())
-	checkCRICPUAndMemoryStatsForStrictlyFromCRI(assert, c2, exceptedContainerStatsMap[cName2])
-	checkCRIIOStatsForStrictlyFromCRI(assert, c2, exceptedContainerStatsMap[cName2])
-	assert.Nil(c0.Accelerators)
-	checkCRIRootfsStats(assert, c2, containerStats2, &imageFsInfo)
-	checkCRILogsStats(assert, c2, &rootFsInfo, containerLogStats2)
-	checkCRIPodCPUAndMemoryStatsStrictlyFromCRI(assert, p1, exceptedPodStatsMap[prf1])
-	checkCRIPodIOStatsStrictlyFromCRI(assert, p1, exceptedPodStatsMap[prf1])
-
-	if runtime.GOOS == "linux" {
-		if _, ok := cadvisorInfos[sandbox1Cgroup]; ok {
-			t.Errorf("expect no cadvisor stats for pod %v", prf1)
-		}
-	}
-}
 func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeletPSI, true)
-	tCtx := ktesting.Init(t)
 
 	var (
 		imageFsMountpoint = "/test/mount/point"
@@ -601,8 +371,12 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 		containerStats9 = makeFakeContainerStats(container9, imageFsMountpoint)
 	)
 
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
 	var (
-		mockCadvisor       = cadvisortest.NewMockInterface(t)
+		mockCadvisor       = cadvisortest.NewMockInterface(mockCtrl)
+		mockRuntimeCache   = new(kubecontainertest.MockRuntimeCache)
 		mockPodManager     = new(kubepodtest.MockManager)
 		resourceAnalyzer   = new(fakeResourceAnalyzer)
 		fakeRuntimeService = critest.NewFakeRuntimeService()
@@ -612,14 +386,14 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 		"/":                           getTestContainerInfo(seedRoot, "", "", ""),
 		"/kubelet":                    getTestContainerInfo(seedKubelet, "", "", ""),
 		"/system":                     getTestContainerInfo(seedMisc, "", "", ""),
-		sandbox0.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
+		sandbox0.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, leaky.PodInfraContainerName),
 		sandbox0Cgroup:                getTestContainerInfo(seedSandbox0, "", "", ""),
 		container0.ContainerStatus.Id: getTestContainerInfo(seedContainer0, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, cName0),
 		container1.ContainerStatus.Id: getTestContainerInfo(seedContainer1, pName0, sandbox0.PodSandboxStatus.Metadata.Namespace, cName1),
-		sandbox1.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox1, pName1, sandbox1.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
+		sandbox1.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox1, pName1, sandbox1.PodSandboxStatus.Metadata.Namespace, leaky.PodInfraContainerName),
 		sandbox1Cgroup:                getTestContainerInfo(seedSandbox1, "", "", ""),
 		container2.ContainerStatus.Id: getTestContainerInfo(seedContainer2, pName1, sandbox1.PodSandboxStatus.Metadata.Namespace, cName2),
-		sandbox2.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox2, pName2, sandbox2.PodSandboxStatus.Metadata.Namespace, kubelettypes.PodInfraContainerName),
+		sandbox2.PodSandboxStatus.Id:  getTestContainerInfo(seedSandbox2, pName2, sandbox2.PodSandboxStatus.Metadata.Namespace, leaky.PodInfraContainerName),
 		sandbox2Cgroup:                getTestContainerInfo(seedSandbox2, "", "", ""),
 		container4.ContainerStatus.Id: getTestContainerInfo(seedContainer3, pName2, sandbox2.PodSandboxStatus.Metadata.Namespace, cName3),
 		sandbox3Cgroup:                getTestContainerInfo(seedSandbox3, "", "", ""),
@@ -654,17 +428,17 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 		mockCadvisor,
 		resourceAnalyzer,
 		mockPodManager,
+		mockRuntimeCache,
 		fakeRuntimeService,
 		nil,
-		NewFakeHostStatsProvider(&kubecontainertest.FakeOS{}),
+		NewFakeHostStatsProvider(),
 		false,
-		fakeContainerStatsProvider{},
 	)
 
-	stats, err := provider.ListPodCPUAndMemoryStats(tCtx)
+	stats, err := provider.ListPodCPUAndMemoryStats()
 	assert := assert.New(t)
 	assert.NoError(err)
-	assert.Len(stats, 5)
+	assert.Equal(5, len(stats))
 
 	podStatsMap := make(map[statsapi.PodReference]statsapi.PodStats)
 	for _, s := range stats {
@@ -673,11 +447,10 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 
 	p0 := podStatsMap[statsapi.PodReference{Name: "sandbox0-name", UID: "sandbox0-uid", Namespace: "sandbox0-ns"}]
 	assert.Equal(sandbox0.CreatedAt, p0.StartTime.UnixNano())
-	assert.Len(p0.Containers, 2)
+	assert.Equal(2, len(p0.Containers))
 	assert.Nil(p0.EphemeralStorage)
 	assert.Nil(p0.VolumeStats)
 	assert.Nil(p0.Network)
-	assert.Nil(p0.IO)
 	checkCRIPodCPUAndMemoryStats(assert, p0, infos[sandbox0Cgroup].Stats[0])
 
 	containerStatsMap := make(map[string]statsapi.ContainerStats)
@@ -688,65 +461,55 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 	c0 := containerStatsMap[cName0]
 	assert.Equal(container0.CreatedAt, c0.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c0, infos[container0.ContainerStatus.Id].Stats[0])
-	checkSwapStats(t, cName0, seedContainer0, infos[container0.ContainerStatus.Id], c0.Swap)
 	assert.Nil(c0.Rootfs)
 	assert.Nil(c0.Logs)
 	assert.Nil(c0.Accelerators)
 	assert.Nil(c0.UserDefinedMetrics)
-	assert.Nil(c0.IO)
 	c1 := containerStatsMap[cName1]
 	assert.Equal(container1.CreatedAt, c1.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c1, infos[container1.ContainerStatus.Id].Stats[0])
-	checkSwapStats(t, cName1, seedContainer1, infos[container1.ContainerStatus.Id], c1.Swap)
 	assert.Nil(c1.Rootfs)
 	assert.Nil(c1.Logs)
 	assert.Nil(c1.Accelerators)
 	assert.Nil(c1.UserDefinedMetrics)
-	assert.Nil(c1.IO)
 
 	p1 := podStatsMap[statsapi.PodReference{Name: "sandbox1-name", UID: "sandbox1-uid", Namespace: "sandbox1-ns"}]
 	assert.Equal(sandbox1.CreatedAt, p1.StartTime.UnixNano())
-	assert.Len(p1.Containers, 1)
+	assert.Equal(1, len(p1.Containers))
 	assert.Nil(p1.EphemeralStorage)
 	assert.Nil(p1.VolumeStats)
 	assert.Nil(p1.Network)
-	assert.Nil(p1.IO)
 	checkCRIPodCPUAndMemoryStats(assert, p1, infos[sandbox1Cgroup].Stats[0])
 
 	c2 := p1.Containers[0]
 	assert.Equal(cName2, c2.Name)
 	assert.Equal(container2.CreatedAt, c2.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c2, infos[container2.ContainerStatus.Id].Stats[0])
-	checkSwapStats(t, cName2, seedContainer2, infos[container2.ContainerStatus.Id], c2.Swap)
 	assert.Nil(c2.Rootfs)
 	assert.Nil(c2.Logs)
 	assert.Nil(c2.Accelerators)
 	assert.Nil(c2.UserDefinedMetrics)
-	assert.Nil(c2.IO)
 
 	p2 := podStatsMap[statsapi.PodReference{Name: "sandbox2-name", UID: "sandbox2-uid", Namespace: "sandbox2-ns"}]
 	assert.Equal(sandbox2.CreatedAt, p2.StartTime.UnixNano())
-	assert.Len(p2.Containers, 1)
+	assert.Equal(1, len(p2.Containers))
 	assert.Nil(p2.EphemeralStorage)
 	assert.Nil(p2.VolumeStats)
 	assert.Nil(p2.Network)
-	assert.Nil(p2.IO)
 	checkCRIPodCPUAndMemoryStats(assert, p2, infos[sandbox2Cgroup].Stats[0])
 
 	c3 := p2.Containers[0]
 	assert.Equal(cName3, c3.Name)
 	assert.Equal(container4.CreatedAt, c3.StartTime.UnixNano())
 	checkCRICPUAndMemoryStats(assert, c3, infos[container4.ContainerStatus.Id].Stats[0])
-	checkSwapStats(t, cName3, seedContainer3, infos[container4.ContainerStatus.Id], c3.Swap)
 	assert.Nil(c2.Rootfs)
 	assert.Nil(c2.Logs)
 	assert.Nil(c2.Accelerators)
 	assert.Nil(c2.UserDefinedMetrics)
-	assert.Nil(c2.IO)
 
 	p3 := podStatsMap[statsapi.PodReference{Name: "sandbox3-name", UID: "sandbox3-uid", Namespace: "sandbox3-ns"}]
 	assert.Equal(sandbox3.CreatedAt, p3.StartTime.UnixNano())
-	assert.Len(p3.Containers, 1)
+	assert.Equal(1, len(p3.Containers))
 
 	c8 := p3.Containers[0]
 	assert.Equal(cName8, c8.Name)
@@ -757,7 +520,7 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 
 	p6 := podStatsMap[statsapi.PodReference{Name: "sandbox6-name", UID: "sandbox6-uid", Namespace: "sandbox6-ns"}]
 	assert.Equal(sandbox6.CreatedAt, p6.StartTime.UnixNano())
-	assert.Len(p6.Containers, 1)
+	assert.Equal(1, len(p6.Containers))
 
 	c9 := p6.Containers[0]
 	assert.Equal(cName9, c9.Name)
@@ -768,117 +531,19 @@ func TestCRIListPodCPUAndMemoryStats(t *testing.T) {
 	assert.Equal(containerStats9.Memory.Timestamp, p6.Memory.Time.UnixNano())
 }
 
-func TestCRIPodCPUAndMemoryStats(t *testing.T) {
-	tCtx := ktesting.Init(t)
-
-	const (
-		podName      = "test-pod"
-		podNamespace = "test-ns"
-		podUID       = types.UID(podName + "-uid")
-	)
-	var (
-		sandbox0        = makeFakePodSandbox(podName, string(podUID), podNamespace, false)
-		sandbox1        = makeFakePodSandbox(podName, string(podUID), podNamespace, true)
-		container0      = makeFakeContainer(sandbox0, cName0, 0, false)
-		containerStats0 = makeFakeContainerStatsStrictlyFromCRI(seedContainer0, container0, "")
-		container1      = makeFakeContainer(sandbox0, cName1, 0, false)
-		containerStats1 = makeFakeContainerStatsStrictlyFromCRI(seedContainer1, container1, "")
-	)
-
-	var (
-		mockCadvisor               = cadvisortest.NewMockInterface(t)
-		mockPodManager             = new(kubepodtest.MockManager)
-		resourceAnalyzer           = new(fakeResourceAnalyzer)
-		fakeRuntimeService         = critest.NewFakeRuntimeService()
-		fakeContainerStatsProvider = fakeContainerStatsProvider{
-			podStats: ptr.To(getPodSandboxStatsStrictlyFromCRI(seedSandbox0, sandbox0)),
-		}
-	)
-
-	fakeRuntimeService.SetFakeSandboxes([]*critest.FakePodSandbox{
-		sandbox0,
-	})
-	fakeRuntimeService.SetFakeContainers([]*critest.FakeContainer{
-		container0, container1,
-	})
-	fakeRuntimeService.SetFakeContainerStats([]*runtimeapi.ContainerStats{
-		containerStats0, containerStats1,
-	})
-
-	provider := NewCRIStatsProvider(
-		mockCadvisor,
-		resourceAnalyzer,
-		mockPodManager,
-		fakeRuntimeService,
-		nil,
-		NewFakeHostStatsProvider(&kubecontainertest.FakeOS{}),
-		false,
-		fakeContainerStatsProvider,
-	)
-
-	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      podName,
-			Namespace: podNamespace,
-			UID:       podUID,
-		},
-	}
-	podStatus := &kubecontainer.PodStatus{
-		ID:              podUID,
-		Name:            podName,
-		Namespace:       podNamespace,
-		SandboxStatuses: []*runtimeapi.PodSandboxStatus{&sandbox0.PodSandboxStatus, &sandbox1.PodSandboxStatus},
-		ContainerStatuses: []*kubecontainer.Status{
-			{Name: cName0, CreatedAt: time.Unix(0, container0.CreatedAt)},
-			{Name: cName1, CreatedAt: time.Unix(0, container1.CreatedAt)},
-		},
-	}
-
-	stats, err := provider.PodCPUAndMemoryStats(tCtx, pod, podStatus)
-	assert := assert.New(t)
-	require.NoError(t, err)
-
-	assert.Equal(sandbox0.CreatedAt, stats.StartTime.UnixNano())
-	assert.Len(stats.Containers, 2)
-	assert.Nil(stats.EphemeralStorage)
-	assert.Nil(stats.VolumeStats)
-	assert.Nil(stats.Network)
-	assert.Nil(stats.IO)
-	checkCRIPodCPUAndMemoryStatsStrictlyFromCRI(assert, *stats, getPodSandboxStatsStrictlyFromCRI(seedSandbox0, sandbox0))
-
-	containerStatsMap := make(map[string]statsapi.ContainerStats)
-	for _, s := range stats.Containers {
-		containerStatsMap[s.Name] = s
-	}
-
-	c0 := containerStatsMap[cName0]
-	assert.Equal(container0.CreatedAt, c0.StartTime.UnixNano())
-	checkCRICPUAndMemoryStatsForStrictlyFromCRI(assert, c0, getCRIContainerStatsStrictlyFromCRI(seedContainer0, cName0))
-	assert.Nil(c0.Rootfs)
-	assert.Nil(c0.Logs)
-	assert.Nil(c0.Accelerators)
-	assert.Nil(c0.UserDefinedMetrics)
-	assert.Nil(c0.IO)
-	c1 := containerStatsMap[cName1]
-	assert.Equal(container1.CreatedAt, c1.StartTime.UnixNano())
-	checkCRICPUAndMemoryStatsForStrictlyFromCRI(assert, c1, getCRIContainerStatsStrictlyFromCRI(seedContainer1, cName1))
-	assert.Nil(c1.Rootfs)
-	assert.Nil(c1.Logs)
-	assert.Nil(c1.Accelerators)
-	assert.Nil(c1.UserDefinedMetrics)
-	assert.Nil(c1.IO)
-}
-
 func TestCRIImagesFsStats(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	var (
 		imageFsMountpoint = "/test/mount/point"
 		imageFsInfo       = getTestFsInfo(2000)
 		imageFsUsage      = makeFakeImageFsUsage(imageFsMountpoint)
 	)
 
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
 	var (
-		mockCadvisor       = cadvisortest.NewMockInterface(t)
+		mockCadvisor       = cadvisortest.NewMockInterface(mockCtrl)
+		mockRuntimeCache   = new(kubecontainertest.MockRuntimeCache)
 		mockPodManager     = new(kubepodtest.MockManager)
 		resourceAnalyzer   = new(fakeResourceAnalyzer)
 		fakeRuntimeService = critest.NewFakeRuntimeService()
@@ -893,14 +558,14 @@ func TestCRIImagesFsStats(t *testing.T) {
 		mockCadvisor,
 		resourceAnalyzer,
 		mockPodManager,
+		mockRuntimeCache,
 		fakeRuntimeService,
 		fakeImageService,
-		NewFakeHostStatsProvider(&kubecontainertest.FakeOS{}),
+		NewFakeHostStatsProvider(),
 		false,
-		fakeContainerStatsProvider{},
 	)
 
-	stats, containerStats, err := provider.ImageFsStats(tCtx)
+	stats, err := provider.ImageFsStats()
 	assert := assert.New(t)
 	assert.NoError(err)
 
@@ -911,15 +576,6 @@ func TestCRIImagesFsStats(t *testing.T) {
 	assert.Equal(imageFsInfo.Inodes, stats.Inodes)
 	assert.Equal(imageFsUsage.UsedBytes.Value, *stats.UsedBytes)
 	assert.Equal(imageFsUsage.InodesUsed.Value, *stats.InodesUsed)
-
-	assert.Equal(imageFsUsage.Timestamp, containerStats.Time.UnixNano())
-	assert.Equal(imageFsInfo.Available, *containerStats.AvailableBytes)
-	assert.Equal(imageFsInfo.Capacity, *containerStats.CapacityBytes)
-	assert.Equal(imageFsInfo.InodesFree, containerStats.InodesFree)
-	assert.Equal(imageFsInfo.Inodes, containerStats.Inodes)
-	assert.Equal(imageFsUsage.UsedBytes.Value, *containerStats.UsedBytes)
-	assert.Equal(imageFsUsage.InodesUsed.Value, *containerStats.InodesUsed)
-
 }
 
 func makeFakePodSandbox(name, uid, namespace string, terminated bool) *critest.FakePodSandbox {
@@ -996,133 +652,6 @@ func makeFakeContainerStats(container *critest.FakeContainer, imageFsMountpoint 
 	return containerStats
 }
 
-// makeFakeContainerStatsStrictlyFromCRI use CRI offset to fake CRI container stats to distinguish cadvisor stats.
-func makeFakeContainerStatsStrictlyFromCRI(seed int, container *critest.FakeContainer, imageFsMountpoint string) *runtimeapi.ContainerStats {
-	containerStats := &runtimeapi.ContainerStats{
-		Attributes: &runtimeapi.ContainerAttributes{
-			Id:       container.ContainerStatus.Id,
-			Metadata: container.ContainerStatus.Metadata,
-		},
-		WritableLayer: &runtimeapi.FilesystemUsage{
-			Timestamp:  timestamp.UnixNano(),
-			FsId:       &runtimeapi.FilesystemIdentifier{Mountpoint: imageFsMountpoint},
-			UsedBytes:  &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetFsUsage)},
-			InodesUsed: &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetFsInodeUsage)},
-		},
-	}
-	if container.State == runtimeapi.ContainerState_CONTAINER_EXITED {
-		containerStats.Cpu = nil
-		containerStats.Memory = nil
-		containerStats.Io = nil
-	} else {
-		containerStats.Cpu = &runtimeapi.CpuUsage{
-			Timestamp:            timestamp.UnixNano(),
-			UsageCoreNanoSeconds: &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetCPUUsageCoreSeconds)},
-			Psi:                  getCRITestPSIStats(seed),
-		}
-		containerStats.Memory = &runtimeapi.MemoryUsage{
-			Timestamp:       timestamp.UnixNano(),
-			WorkingSetBytes: &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetMemWorkingSetBytes)},
-			UsageBytes:      &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetMemUsageBytes)},
-			RssBytes:        &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetMemRSSBytes)},
-			Psi:             getCRITestPSIStats(seed),
-		}
-		containerStats.Io = &runtimeapi.IoUsage{
-			Timestamp: timestamp.UnixNano(),
-			Psi:       getCRITestPSIStats(seed),
-		}
-	}
-	return containerStats
-}
-
-func makeFakePodSandboxStatsStrictlyFromCRI(seed int, podSandbox *critest.FakePodSandbox, podContainerStats ...*runtimeapi.ContainerStats) *runtimeapi.PodSandboxStats {
-	podSandboxStats := &runtimeapi.PodSandboxStats{
-		Attributes: &runtimeapi.PodSandboxAttributes{
-			Id:       podSandbox.Id,
-			Metadata: podSandbox.Metadata,
-		},
-		Linux: &runtimeapi.LinuxPodSandboxStats{},
-	}
-	podSandboxStats.Linux.Containers = append(podSandboxStats.Linux.Containers, podContainerStats...)
-	if podSandbox.State == runtimeapi.PodSandboxState_SANDBOX_NOTREADY {
-		podSandboxStats.Linux.Cpu = nil
-		podSandboxStats.Linux.Memory = nil
-		podSandboxStats.Linux.Io = nil
-	} else {
-		podSandboxStats.Linux.Cpu = &runtimeapi.CpuUsage{
-			Timestamp:            timestamp.UnixNano(),
-			UsageCoreNanoSeconds: &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetCPUUsageCoreSeconds)},
-			Psi:                  getCRITestPSIStats(seed),
-		}
-		podSandboxStats.Linux.Memory = &runtimeapi.MemoryUsage{
-			Timestamp:       timestamp.UnixNano(),
-			WorkingSetBytes: &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetMemWorkingSetBytes)},
-			UsageBytes:      &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetMemUsageBytes)},
-			RssBytes:        &runtimeapi.UInt64Value{Value: uint64(seed + offsetCRI + offsetMemRSSBytes)},
-			Psi:             getCRITestPSIStats(seed),
-		}
-		podSandboxStats.Linux.Io = &runtimeapi.IoUsage{
-			Timestamp: timestamp.UnixNano(),
-			Psi:       getCRITestPSIStats(seed),
-		}
-	}
-	return podSandboxStats
-}
-
-func getCRITestPSIStats(seed int) *runtimeapi.PsiStats {
-	return &runtimeapi.PsiStats{
-		Full: getCRITestPSIData(seed),
-		Some: getCRITestPSIData(seed),
-	}
-}
-
-func getCRITestPSIData(seed int) *runtimeapi.PsiData {
-	return &runtimeapi.PsiData{
-		Total:  uint64(seed + offsetPSIDataTotal),
-		Avg10:  float64(10),
-		Avg60:  float64(10),
-		Avg300: float64(10),
-	}
-}
-
-func getPodSandboxStatsStrictlyFromCRI(seed int, podSandbox *critest.FakePodSandbox) statsapi.PodStats {
-	psi := getTestPSIStats(seed)
-	podStats := statsapi.PodStats{
-		PodRef: statsapi.PodReference{
-			Name:      podSandbox.Metadata.Name,
-			UID:       podSandbox.Metadata.Uid,
-			Namespace: podSandbox.Metadata.Namespace,
-		},
-		// The StartTime in the summary API is the pod creation time.
-		StartTime: metav1.NewTime(time.Unix(0, podSandbox.CreatedAt)),
-	}
-	if podSandbox.State == runtimeapi.PodSandboxState_SANDBOX_NOTREADY {
-		podStats.CPU = nil
-		podStats.Memory = nil
-		podStats.IO = nil
-	} else {
-		usageCoreNanoSeconds := uint64(seed + offsetCRI + offsetCPUUsageCoreSeconds)
-		podStats.CPU = &statsapi.CPUStats{
-			Time:                 metav1.NewTime(timestamp),
-			UsageCoreNanoSeconds: &usageCoreNanoSeconds,
-			PSI:                  cadvisorPSIToStatsPSI(&psi),
-		}
-		podStats.Memory = &statsapi.MemoryStats{
-			Time:            metav1.NewTime(timestamp),
-			WorkingSetBytes: ptr.To(uint64(seed + offsetCRI + offsetMemWorkingSetBytes)),
-			UsageBytes:      ptr.To(uint64(seed + offsetCRI + offsetMemUsageBytes)),
-			RSSBytes:        ptr.To(uint64(seed + offsetCRI + offsetMemRSSBytes)),
-			PSI:             cadvisorPSIToStatsPSI(&psi),
-		}
-		podStats.IO = &statsapi.IOStats{
-			Time: metav1.NewTime(timestamp),
-			PSI:  cadvisorPSIToStatsPSI(&psi),
-		}
-	}
-
-	return podStats
-}
-
 func makeFakeImageFsUsage(fsMountpoint string) *runtimeapi.FilesystemUsage {
 	return &runtimeapi.FilesystemUsage{
 		Timestamp:  time.Now().UnixNano(),
@@ -1168,36 +697,6 @@ func checkCRICPUAndMemoryStats(assert *assert.Assertions, actual statsapi.Contai
 	assert.Equal(cs.Memory.RSS, *actual.Memory.RSSBytes)
 	assert.Equal(cs.Memory.ContainerData.Pgfault, *actual.Memory.PageFaults)
 	assert.Equal(cs.Memory.ContainerData.Pgmajfault, *actual.Memory.MajorPageFaults)
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStats(assert, &cs.Cpu.PSI, actual.CPU.PSI)
-		checkCRIPSIStats(assert, &cs.Memory.PSI, actual.Memory.PSI)
-	}
-}
-
-func checkCRIIOStats(assert *assert.Assertions, actual statsapi.ContainerStats, cs *cadvisorapiv2.ContainerStats) {
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStats(assert, &cs.DiskIo.PSI, actual.IO.PSI)
-	}
-}
-
-func checkCRICPUAndMemoryStatsForStrictlyFromCRI(assert *assert.Assertions, actual statsapi.ContainerStats, expected statsapi.ContainerStats) {
-	assert.Equal(expected.CPU.Time.UnixNano(), actual.CPU.Time.UnixNano())
-	assert.Equal(*expected.CPU.UsageCoreNanoSeconds, *actual.CPU.UsageCoreNanoSeconds)
-	assert.Equal(*expected.Memory.WorkingSetBytes, *actual.Memory.WorkingSetBytes)
-	assert.Equal(*expected.Memory.UsageBytes, *actual.Memory.UsageBytes)
-	assert.Equal(*expected.Memory.RSSBytes, *actual.Memory.RSSBytes)
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStatsStrictlyFromCRI(assert, expected.CPU.PSI, actual.CPU.PSI)
-		checkCRIPSIStatsStrictlyFromCRI(assert, expected.Memory.PSI, actual.Memory.PSI)
-	}
-}
-
-func checkCRIIOStatsForStrictlyFromCRI(assert *assert.Assertions, actual statsapi.ContainerStats, expected statsapi.ContainerStats) {
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStatsStrictlyFromCRI(assert, expected.IO.PSI, actual.IO.PSI)
-	}
 }
 
 func checkCRIRootfsStats(assert *assert.Assertions, actual statsapi.ContainerStats, cs *runtimeapi.ContainerStats, imageFsInfo *cadvisorapiv2.FsInfo) {
@@ -1278,80 +777,6 @@ func checkCRIPodCPUAndMemoryStats(assert *assert.Assertions, actual statsapi.Pod
 	assert.Equal(cs.Memory.RSS, *actual.Memory.RSSBytes)
 	assert.Equal(cs.Memory.ContainerData.Pgfault, *actual.Memory.PageFaults)
 	assert.Equal(cs.Memory.ContainerData.Pgmajfault, *actual.Memory.MajorPageFaults)
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStats(assert, &cs.Cpu.PSI, actual.CPU.PSI)
-		checkCRIPSIStats(assert, &cs.Memory.PSI, actual.Memory.PSI)
-	}
-}
-
-func checkCRIPodIOStats(assert *assert.Assertions, actual statsapi.PodStats, cs *cadvisorapiv2.ContainerStats) {
-	if runtime.GOOS != "linux" {
-		return
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStats(assert, &cs.DiskIo.PSI, actual.IO.PSI)
-	}
-}
-
-func checkCRIPSIStats(assert *assert.Assertions, want *cadvisorapiv1.PSIStats, got *statsapi.PSIStats) {
-	assert.NotNil(want)
-	assert.NotNil(got)
-	checkCRIPSIData(assert, want.Full, got.Full)
-	checkCRIPSIData(assert, want.Some, got.Some)
-}
-
-func checkCRIPSIData(assert *assert.Assertions, want cadvisorapiv1.PSIData, got statsapi.PSIData) {
-	assert.Equal(want.Total, got.Total)
-	assert.InDelta(want.Avg10, got.Avg10, 0.01)
-	assert.InDelta(want.Avg60, got.Avg60, 0.01)
-	assert.InDelta(want.Avg300, got.Avg300, 0.01)
-}
-
-func checkCRIPSIStatsStrictlyFromCRI(assert *assert.Assertions, want, got *statsapi.PSIStats) {
-	assert.NotNil(want)
-	assert.NotNil(got)
-	checkCRIPSIDataStrictlyFromCRI(assert, want.Full, got.Full)
-	checkCRIPSIDataStrictlyFromCRI(assert, want.Some, got.Some)
-}
-
-func checkCRIPSIDataStrictlyFromCRI(assert *assert.Assertions, want, got statsapi.PSIData) {
-	assert.Equal(want.Total, got.Total)
-	assert.InDelta(want.Avg10, got.Avg10, 0.01)
-	assert.InDelta(want.Avg60, got.Avg60, 0.01)
-	assert.InDelta(want.Avg300, got.Avg300, 0.01)
-}
-
-func checkCRIPodSwapStats(assert *assert.Assertions, actual statsapi.PodStats, cs *cadvisorapiv2.ContainerStats) {
-	if runtime.GOOS != "linux" {
-		return
-	}
-
-	assert.Equal(cs.Timestamp.UnixNano(), actual.Swap.Time.UnixNano())
-	assert.Equal(cs.Memory.Swap, *actual.Swap.SwapUsageBytes)
-}
-
-func checkCRIPodCPUAndMemoryStatsStrictlyFromCRI(assert *assert.Assertions, actual statsapi.PodStats, expected statsapi.PodStats) {
-	if runtime.GOOS != "linux" {
-		return
-	}
-	assert.Equal(expected.CPU.Time.UnixNano(), actual.CPU.Time.UnixNano())
-	assert.Equal(*expected.CPU.UsageCoreNanoSeconds, *actual.CPU.UsageCoreNanoSeconds)
-	assert.Equal(*expected.Memory.WorkingSetBytes, *actual.Memory.WorkingSetBytes)
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStatsStrictlyFromCRI(assert, expected.CPU.PSI, actual.CPU.PSI)
-		checkCRIPSIStatsStrictlyFromCRI(assert, expected.Memory.PSI, actual.Memory.PSI)
-	}
-}
-
-func checkCRIPodIOStatsStrictlyFromCRI(assert *assert.Assertions, actual statsapi.PodStats, expected statsapi.PodStats) {
-	if runtime.GOOS != "linux" {
-		return
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPSI) {
-		checkCRIPSIStatsStrictlyFromCRI(assert, expected.IO.PSI, actual.IO.PSI)
-	}
 }
 
 func makeFakeLogStats(seed int) *volume.Metrics {
@@ -1517,7 +942,6 @@ func TestGetContainerUsageNanoCores(t *testing.T) {
 			expected: nil,
 		},
 	}
-	logger, _ := ktesting.NewTestContext(t)
 	for _, test := range tests {
 		provider := &criStatsProvider{cpuUsageCache: test.cpuUsageCache}
 		// Before the update, the cached value should be nil
@@ -1525,7 +949,7 @@ func TestGetContainerUsageNanoCores(t *testing.T) {
 		assert.Nil(t, cached)
 
 		// Update the cache and get the latest value.
-		real := provider.getAndUpdateContainerUsageNanoCores(logger, test.stats)
+		real := provider.getAndUpdateContainerUsageNanoCores(test.stats)
 		assert.Equal(t, test.expected, real, test.desc)
 
 		// After the update, the cached value should be up-to-date
@@ -1557,40 +981,4 @@ func TestExtractIDFromCgroupPath(t *testing.T) {
 		id := extractIDFromCgroupPath(test.cgroupPath)
 		assert.Equal(t, test.expected, id)
 	}
-}
-
-func getCRIContainerStatsStrictlyFromCRI(seed int, containerName string) statsapi.ContainerStats {
-	psi := getTestPSIStats(seed)
-	result := statsapi.ContainerStats{
-		Name:      containerName,
-		StartTime: metav1.NewTime(timestamp),
-		CPU:       &statsapi.CPUStats{},
-		Memory:    &statsapi.MemoryStats{},
-		// UserDefinedMetrics is not supported by CRI.
-		Rootfs: &statsapi.FsStats{},
-		IO:     &statsapi.IOStats{},
-	}
-
-	result.CPU.Time = metav1.NewTime(timestamp)
-	usageCoreNanoSeconds := uint64(seed + offsetCRI + offsetCPUUsageCoreSeconds)
-	result.CPU.UsageCoreNanoSeconds = &usageCoreNanoSeconds
-	result.CPU.PSI = cadvisorPSIToStatsPSI(&psi)
-
-	result.Memory.Time = metav1.NewTime(timestamp)
-	result.Memory.WorkingSetBytes = ptr.To(uint64(seed + offsetCRI + offsetMemWorkingSetBytes))
-	result.Memory.UsageBytes = ptr.To(uint64(seed + offsetCRI + offsetMemUsageBytes))
-	result.Memory.RSSBytes = ptr.To(uint64(seed + offsetCRI + offsetMemRSSBytes))
-	result.Memory.PSI = cadvisorPSIToStatsPSI(&psi)
-
-	result.IO.Time = metav1.NewTime(timestamp)
-	result.IO.PSI = cadvisorPSIToStatsPSI(&psi)
-
-	result.Rootfs.Time = metav1.NewTime(timestamp)
-	usedBytes := uint64(seed + offsetCRI + offsetFsUsage)
-	result.Rootfs.UsedBytes = &usedBytes
-
-	inodesUsed := uint64(seed + offsetCRI + offsetFsInodeUsage)
-	result.Rootfs.InodesUsed = &inodesUsed
-
-	return result
 }

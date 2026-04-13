@@ -303,8 +303,7 @@
               }
             ]
           }
-        },
-        "volumeAttributesClassName": "volumeAttributesClassNameValue"
+        }
       }
     },
     "nodeName": "nodeNameValue"
@@ -316,13 +315,11 @@
     },
     "attachError": {
       "time": "2001-01-01T01:01:01Z",
-      "message": "messageValue",
-      "errorCode": 3
+      "message": "messageValue"
     },
     "detachError": {
       "time": "2001-01-01T01:01:01Z",
-      "message": "messageValue",
-      "errorCode": 3
+      "message": "messageValue"
     }
   }
 }

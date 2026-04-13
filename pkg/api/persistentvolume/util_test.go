@@ -24,76 +24,67 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/apimachinery/pkg/util/version"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/utils/ptr"
 )
 
 func TestDropDisabledFields(t *testing.T) {
-	vacName := ptr.To("vac")
+	secretRef := &api.SecretReference{
+		Name:      "expansion-secret",
+		Namespace: "default",
+	}
 
 	tests := map[string]struct {
-		oldSpec       *api.PersistentVolumeSpec
-		newSpec       *api.PersistentVolumeSpec
-		expectOldSpec *api.PersistentVolumeSpec
-		expectNewSpec *api.PersistentVolumeSpec
-		vacEnabled    bool
+		oldSpec             *api.PersistentVolumeSpec
+		newSpec             *api.PersistentVolumeSpec
+		expectOldSpec       *api.PersistentVolumeSpec
+		expectNewSpec       *api.PersistentVolumeSpec
+		csiExpansionEnabled bool
 	}{
-		"disabled vac clears volume attributes class name": {
-			vacEnabled:    false,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(nil),
-			oldSpec:       nil,
-			expectOldSpec: nil,
+		"disabled csi expansion clears secrets": {
+			csiExpansionEnabled: false,
+			newSpec:             specWithCSISecrets(secretRef),
+			expectNewSpec:       specWithCSISecrets(nil),
+			oldSpec:             nil,
+			expectOldSpec:       nil,
 		},
-		"enabled vac preserve volume attributes class name": {
-			vacEnabled:    true,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       nil,
-			expectOldSpec: nil,
+		"enabled csi expansion preserve secrets": {
+			csiExpansionEnabled: true,
+			newSpec:             specWithCSISecrets(secretRef),
+			expectNewSpec:       specWithCSISecrets(secretRef),
+			oldSpec:             nil,
+			expectOldSpec:       nil,
 		},
-		"enabled vac preserve volume attributes class name when both old and new have it": {
-			vacEnabled:    true,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       specWithVACName(vacName),
-			expectOldSpec: specWithVACName(vacName),
+		"enabled csi expansion preserve secrets when both old and new have it": {
+			csiExpansionEnabled: true,
+			newSpec:             specWithCSISecrets(secretRef),
+			expectNewSpec:       specWithCSISecrets(secretRef),
+			oldSpec:             specWithCSISecrets(secretRef),
+			expectOldSpec:       specWithCSISecrets(secretRef),
 		},
-		"disabled vac old pv had volume attributes class name": {
-			vacEnabled:    false,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       specWithVACName(vacName),
-			expectOldSpec: specWithVACName(vacName),
+		"disabled csi expansion old pv had secrets": {
+			csiExpansionEnabled: false,
+			newSpec:             specWithCSISecrets(secretRef),
+			expectNewSpec:       specWithCSISecrets(secretRef),
+			oldSpec:             specWithCSISecrets(secretRef),
+			expectOldSpec:       specWithCSISecrets(secretRef),
 		},
-		"enabled vac preserves volume attributes class name when old pv did not had it": {
-			vacEnabled:    true,
-			newSpec:       specWithVACName(vacName),
-			expectNewSpec: specWithVACName(vacName),
-			oldSpec:       specWithVACName(nil),
-			expectOldSpec: specWithVACName(nil),
-		},
-		"disabled vac neither new pv nor old pv had volume attributes class name": {
-			vacEnabled:    false,
-			newSpec:       specWithVACName(nil),
-			expectNewSpec: specWithVACName(nil),
-			oldSpec:       specWithVACName(nil),
-			expectOldSpec: specWithVACName(nil),
+		"enabled csi expansion preserves secrets when old pv did not had secrets": {
+			csiExpansionEnabled: true,
+			newSpec:             specWithCSISecrets(secretRef),
+			expectNewSpec:       specWithCSISecrets(secretRef),
+			oldSpec:             specWithCSISecrets(nil),
+			expectOldSpec:       specWithCSISecrets(nil),
 		},
 	}
 
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			if !tc.vacEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, version.MustParse("1.35"))
-			}
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.VolumeAttributesClass, tc.vacEnabled)
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.CSINodeExpandSecret, tc.csiExpansionEnabled)()
 
-			DropDisabledSpecFields(tc.newSpec, tc.oldSpec)
+			DropDisabledFields(tc.newSpec, tc.oldSpec)
 			if !reflect.DeepEqual(tc.newSpec, tc.expectNewSpec) {
 				t.Error(cmp.Diff(tc.newSpec, tc.expectNewSpec))
 			}
@@ -104,7 +95,7 @@ func TestDropDisabledFields(t *testing.T) {
 	}
 }
 
-func specWithVACName(vacName *string) *api.PersistentVolumeSpec {
+func specWithCSISecrets(secret *api.SecretReference) *api.PersistentVolumeSpec {
 	pvSpec := &api.PersistentVolumeSpec{
 		PersistentVolumeSource: api.PersistentVolumeSource{
 			CSI: &api.CSIPersistentVolumeSource{
@@ -114,8 +105,8 @@ func specWithVACName(vacName *string) *api.PersistentVolumeSpec {
 		},
 	}
 
-	if vacName != nil {
-		pvSpec.VolumeAttributesClassName = vacName
+	if secret != nil {
+		pvSpec.CSI.NodeExpandSecretRef = secret
 	}
 	return pvSpec
 }
@@ -148,10 +139,6 @@ func TestWarnings(t *testing.T) {
 			template: &api.PersistentVolume{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "foo",
-					Annotations: map[string]string{
-						api.BetaStorageClassAnnotation: "",
-						api.MountOptionAnnotation:      "",
-					},
 				},
 				Spec: api.PersistentVolumeSpec{
 					NodeAffinity: &api.VolumeNodeAffinity{
@@ -175,150 +162,19 @@ func TestWarnings(t *testing.T) {
 				},
 			},
 			expected: []string{
-				`metadata.annotations[volume.beta.kubernetes.io/storage-class]: deprecated since v1.8; use "storageClassName" attribute instead`,
-				`metadata.annotations[volume.beta.kubernetes.io/mount-options]: deprecated since v1.31; use "mountOptions" attribute instead`,
 				`spec.nodeAffinity.required.nodeSelectorTerms[0].matchExpressions[0].key: beta.kubernetes.io/os is deprecated since v1.14; use "kubernetes.io/os" instead`,
-			},
-		},
-		{
-			name: "PersistentVolumeReclaimRecycle deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeReclaimPolicy: api.PersistentVolumeReclaimRecycle,
-				},
-			},
-			expected: []string{
-				`spec.persistentVolumeReclaimPolicy: The Recycle reclaim policy is deprecated. Instead, the recommended approach is to use dynamic provisioning.`,
-			},
-		},
-		{
-			name: "PV CephFS deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeSource: api.PersistentVolumeSource{
-						CephFS: &api.CephFSPersistentVolumeSource{
-							Monitors:   nil,
-							Path:       "",
-							User:       "",
-							SecretFile: "",
-							SecretRef:  nil,
-							ReadOnly:   false,
-						},
-					},
-				},
-			},
-			expected: []string{
-				`spec.cephfs: deprecated in v1.28, non-functional in v1.31+`,
-			},
-		},
-		{
-			name: "PV PhotonPersistentDisk deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeSource: api.PersistentVolumeSource{
-						PhotonPersistentDisk: &api.PhotonPersistentDiskVolumeSource{
-							PdID:   "",
-							FSType: "",
-						},
-					},
-				},
-			},
-			expected: []string{
-				`spec.photonPersistentDisk: deprecated in v1.11, non-functional in v1.16+`,
-			},
-		},
-		{
-			name: "PV RBD deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeSource: api.PersistentVolumeSource{
-						RBD: &api.RBDPersistentVolumeSource{
-							CephMonitors: nil,
-							RBDImage:     "",
-							FSType:       "",
-							RBDPool:      "",
-							RadosUser:    "",
-							Keyring:      "",
-							SecretRef:    nil,
-							ReadOnly:     false,
-						},
-					},
-				},
-			},
-			expected: []string{
-				`spec.rbd: deprecated in v1.28, non-functional in v1.31+`},
-		},
-		{
-			name: "PV ScaleIO deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeSource: api.PersistentVolumeSource{
-						ScaleIO: &api.ScaleIOPersistentVolumeSource{
-							Gateway:          "",
-							System:           "",
-							SecretRef:        nil,
-							SSLEnabled:       false,
-							ProtectionDomain: "",
-							StoragePool:      "",
-							StorageMode:      "",
-							VolumeName:       "",
-							FSType:           "",
-							ReadOnly:         false,
-						},
-					},
-				},
-			},
-			expected: []string{
-				`spec.scaleIO: deprecated in v1.16, non-functional in v1.22+`,
-			},
-		},
-		{
-			name: "PV StorageOS deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeSource: api.PersistentVolumeSource{
-						StorageOS: &api.StorageOSPersistentVolumeSource{
-							VolumeName:      "",
-							VolumeNamespace: "",
-							FSType:          "",
-							ReadOnly:        false,
-							SecretRef:       nil,
-						},
-					},
-				},
-			},
-			expected: []string{
-				`spec.storageOS: deprecated in v1.22, non-functional in v1.25+`,
-			},
-		},
-		{
-			name: "PV GlusterFS deprecation warning",
-			template: &api.PersistentVolume{
-				Spec: api.PersistentVolumeSpec{
-					PersistentVolumeSource: api.PersistentVolumeSource{
-						Glusterfs: &api.GlusterfsPersistentVolumeSource{
-							EndpointsName:      "",
-							Path:               "",
-							ReadOnly:           false,
-							EndpointsNamespace: nil,
-						},
-					},
-				},
-			},
-			expected: []string{
-				`spec.glusterfs: deprecated in v1.25, non-functional in v1.26+`,
 			},
 		},
 	}
 
 	for _, tc := range testcases {
 		t.Run("podspec_"+tc.name, func(t *testing.T) {
-			actual := sets.New[string](GetWarningsForPersistentVolume(tc.template)...)
-			expected := sets.New[string](tc.expected...)
-			for _, missing := range sets.List[string](expected.Difference(actual)) {
+			actual := sets.NewString(GetWarningsForPersistentVolume(tc.template)...)
+			expected := sets.NewString(tc.expected...)
+			for _, missing := range expected.Difference(actual).List() {
 				t.Errorf("missing: %s", missing)
 			}
-			for _, extra := range sets.List[string](actual.Difference(expected)) {
+			for _, extra := range actual.Difference(expected).List() {
 				t.Errorf("extra: %s", extra)
 			}
 		})

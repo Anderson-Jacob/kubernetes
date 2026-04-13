@@ -38,23 +38,23 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/intstr"
-	"k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apiserver/pkg/util/feature"
 	cacheddiscovery "k8s.io/client-go/discovery/cached/memory"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/informers"
 	clientset "k8s.io/client-go/kubernetes"
-	policyv1client "k8s.io/client-go/kubernetes/typed/policy/v1"
 	restclient "k8s.io/client-go/rest"
 	"k8s.io/client-go/restmapper"
 	"k8s.io/client-go/scale"
 	"k8s.io/client-go/tools/cache"
+	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/klog/v2"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller/disruption"
+	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 const (
@@ -66,16 +66,16 @@ const (
 func TestConcurrentEvictionRequests(t *testing.T) {
 	podNameFormat := "test-pod-%d"
 
-	tCtx := ktesting.Init(t)
-	closeFn, rm, informers, _, clientSet := rmSetup(tCtx, t)
+	closeFn, rm, informers, _, clientSet := rmSetup(t)
 	defer closeFn()
 
 	ns := framework.CreateNamespaceOrDie(clientSet, "concurrent-eviction-requests", t)
 	defer framework.DeleteNamespaceOrDie(clientSet, ns, t)
-	defer tCtx.Cancel("test has completed")
 
-	informers.Start(tCtx.Done())
-	go rm.Run(tCtx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	informers.Start(ctx.Done())
+	go rm.Run(ctx)
 
 	var gracePeriodSeconds int64 = 30
 	deleteOption := metav1.DeleteOptions{
@@ -83,7 +83,7 @@ func TestConcurrentEvictionRequests(t *testing.T) {
 	}
 
 	// Generate numOfEvictions pods to evict
-	for i := range numOfEvictions {
+	for i := 0; i < numOfEvictions; i++ {
 		podName := fmt.Sprintf(podNameFormat, i)
 		pod := newPod(podName)
 
@@ -104,13 +104,13 @@ func TestConcurrentEvictionRequests(t *testing.T) {
 		t.Errorf("Failed to create PodDisruptionBudget: %v", err)
 	}
 
-	waitPDBStable(t, clientSet, ns.Name, pdb.Name, numOfEvictions)
+	waitPDBStable(t, clientSet, numOfEvictions, ns.Name, pdb.Name)
 
-	var numberPodsEvicted atomic.Uint32
+	var numberPodsEvicted uint32
 	errCh := make(chan error, 3*numOfEvictions)
 	var wg sync.WaitGroup
 	// spawn numOfEvictions goroutines to concurrently evict the pods
-	for i := range numOfEvictions {
+	for i := 0; i < numOfEvictions; i++ {
 		wg.Add(1)
 		go func(id int, errCh chan error) {
 			defer wg.Done()
@@ -139,7 +139,7 @@ func TestConcurrentEvictionRequests(t *testing.T) {
 			_, err = clientSet.CoreV1().Pods(ns.Name).Get(context.TODO(), podName, metav1.GetOptions{})
 			switch {
 			case apierrors.IsNotFound(err):
-				numberPodsEvicted.Add(1)
+				atomic.AddUint32(&numberPodsEvicted, 1)
 				// pod was evicted and deleted so return from goroutine immediately
 				return
 			case err == nil:
@@ -172,23 +172,23 @@ func TestConcurrentEvictionRequests(t *testing.T) {
 		t.Fatal(utilerrors.NewAggregate(errList))
 	}
 
-	if numberPodsEvicted.Load() != numOfEvictions {
-		t.Fatalf("fewer number of successful evictions than expected : %d", numberPodsEvicted.Load())
+	if atomic.LoadUint32(&numberPodsEvicted) != numOfEvictions {
+		t.Fatalf("fewer number of successful evictions than expected : %d", numberPodsEvicted)
 	}
 }
 
 // TestTerminalPodEviction ensures that PDB is not checked for terminal pods.
 func TestTerminalPodEviction(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	closeFn, rm, informers, _, clientSet := rmSetup(tCtx, t)
+	closeFn, rm, informers, _, clientSet := rmSetup(t)
 	defer closeFn()
 
 	ns := framework.CreateNamespaceOrDie(clientSet, "terminalpod-eviction", t)
 	defer framework.DeleteNamespaceOrDie(clientSet, ns, t)
-	defer tCtx.Cancel("test has completed")
 
-	informers.Start(tCtx.Done())
-	go rm.Run(tCtx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	informers.Start(ctx.Done())
+	go rm.Run(ctx)
 
 	var gracePeriodSeconds int64 = 30
 	deleteOption := metav1.DeleteOptions{
@@ -212,7 +212,7 @@ func TestTerminalPodEviction(t *testing.T) {
 		t.Errorf("Failed to create PodDisruptionBudget: %v", err)
 	}
 
-	waitPDBStable(t, clientSet, ns.Name, pdb.Name, 1)
+	waitPDBStable(t, clientSet, 1, ns.Name, pdb.Name)
 
 	pdbList, err := clientSet.PolicyV1().PodDisruptionBudgets(ns.Name).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
@@ -253,13 +253,13 @@ func TestTerminalPodEviction(t *testing.T) {
 
 // TestEvictionVersions ensures the eviction endpoint accepts and returns the correct API versions
 func TestEvictionVersions(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	closeFn, rm, informers, config, clientSet := rmSetup(tCtx, t)
+	closeFn, rm, informers, config, clientSet := rmSetup(t)
 	defer closeFn()
-	defer tCtx.Cancel("test has completed")
 
-	informers.Start(tCtx.Done())
-	go rm.Run(tCtx)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	informers.Start(ctx.Done())
+	go rm.Run(ctx)
 
 	ns := "default"
 	subresource := "eviction"
@@ -343,260 +343,77 @@ func TestEvictionVersions(t *testing.T) {
 // TestEvictionWithFinalizers tests eviction with the use of finalizers
 func TestEvictionWithFinalizers(t *testing.T) {
 	cases := map[string]struct {
-		phase                    v1.PodPhase
-		dryRun                   bool
-		wantDisruptionTargetCond bool
+		enablePodDisruptionConditions bool
+		phase                         v1.PodPhase
 	}{
-		"terminal pod": {
-			phase:                    v1.PodSucceeded,
-			wantDisruptionTargetCond: true,
+		"terminal pod with PodDisruptionConditions enabled": {
+			enablePodDisruptionConditions: true,
+			phase:                         v1.PodSucceeded,
 		},
-		"running pod": {
-			phase:                    v1.PodRunning,
-			wantDisruptionTargetCond: true,
+		"terminal pod with PodDisruptionConditions disabled": {
+			enablePodDisruptionConditions: false,
+			phase:                         v1.PodSucceeded,
 		},
-		"running pod should not update conditions in dry-run mode": {
-			phase:                    v1.PodRunning,
-			dryRun:                   true,
-			wantDisruptionTargetCond: false,
+		"running pod with PodDisruptionConditions enabled": {
+			enablePodDisruptionConditions: true,
+			phase:                         v1.PodRunning,
+		},
+		"running pod with PodDisruptionConditions disabled": {
+			enablePodDisruptionConditions: false,
+			phase:                         v1.PodRunning,
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
-			closeFn, rm, informers, _, clientSet := rmSetup(tCtx, t)
+			closeFn, rm, informers, _, clientSet := rmSetup(t)
 			defer closeFn()
 
 			ns := framework.CreateNamespaceOrDie(clientSet, "eviction-with-finalizers", t)
 			defer framework.DeleteNamespaceOrDie(clientSet, ns, t)
-			defer tCtx.Cancel("test has completed")
+			defer featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PodDisruptionConditions, tc.enablePodDisruptionConditions)()
 
-			informers.Start(tCtx.Done())
-			go rm.Run(tCtx)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			informers.Start(ctx.Done())
+			go rm.Run(ctx)
 
 			pod := newPod("pod")
 			pod.ObjectMeta.Finalizers = []string{"test.k8s.io/finalizer"}
-			if _, err := clientSet.CoreV1().Pods(ns.Name).Create(tCtx, pod, metav1.CreateOptions{}); err != nil {
+			if _, err := clientSet.CoreV1().Pods(ns.Name).Create(ctx, pod, metav1.CreateOptions{}); err != nil {
 				t.Errorf("Failed to create pod: %v", err)
 			}
 
 			pod.Status.Phase = tc.phase
 			addPodConditionReady(pod)
-			if _, err := clientSet.CoreV1().Pods(ns.Name).UpdateStatus(tCtx, pod, metav1.UpdateOptions{}); err != nil {
+			if _, err := clientSet.CoreV1().Pods(ns.Name).UpdateStatus(ctx, pod, metav1.UpdateOptions{}); err != nil {
 				t.Fatal(err)
 			}
 
 			waitToObservePods(t, informers.Core().V1().Pods().Informer(), 1, tc.phase)
 			deleteOption := metav1.DeleteOptions{}
-			if tc.dryRun {
-				deleteOption.DryRun = []string{metav1.DryRunAll}
-			}
 
 			eviction := newV1Eviction(ns.Name, pod.Name, deleteOption)
 
-			err := clientSet.PolicyV1().Evictions(ns.Name).Evict(tCtx, eviction)
+			err := wait.PollImmediate(5*time.Second, 60*time.Second, func() (bool, error) {
+				e := clientSet.PolicyV1().Evictions(ns.Name).Evict(ctx, eviction)
+				if e != nil {
+					return false, e
+				}
+				return true, nil
+			})
 			if err != nil {
 				t.Fatalf("Eviction of pod failed %v", err)
 			}
 
-			updatedPod, e := clientSet.CoreV1().Pods(ns.Name).Get(tCtx, pod.Name, metav1.GetOptions{})
+			updatedPod, e := clientSet.CoreV1().Pods(ns.Name).Get(ctx, pod.Name, metav1.GetOptions{})
 			if e != nil {
 				t.Fatalf("Failed to get the pod %q with error: %q", klog.KObj(pod), e)
 			}
-			_, cond := podutil.GetPodCondition(&updatedPod.Status, v1.PodConditionType(v1.DisruptionTarget))
-			if tc.wantDisruptionTargetCond && cond == nil {
-				t.Errorf("Pod %q does not have the expected condition: %q", klog.KObj(updatedPod), v1.DisruptionTarget)
-			} else if !tc.wantDisruptionTargetCond && cond != nil {
-				t.Errorf("Pod %q has an unexpected condition: %q", klog.KObj(updatedPod), v1.DisruptionTarget)
-			}
-		})
-	}
-}
-
-// TestEvictionWithUnhealthyPodEvictionPolicy tests eviction with a PDB that has a UnhealthyPodEvictionPolicy
-func TestEvictionWithUnhealthyPodEvictionPolicy(t *testing.T) {
-	cases := map[string]struct {
-		unhealthyPodEvictionPolicy *policyv1.UnhealthyPodEvictionPolicyType
-		isPodReady                 bool
-	}{
-		"UnhealthyPodEvictionPolicy enabled but policy not set": {
-			unhealthyPodEvictionPolicy: nil,
-			isPodReady:                 true,
-		},
-		"UnhealthyPodEvictionPolicy enabled but policy set to IfHealthyBudget with ready pod": {
-			unhealthyPodEvictionPolicy: unhealthyPolicyPtr(policyv1.IfHealthyBudget),
-			isPodReady:                 true,
-		},
-		"UnhealthyPodEvictionPolicy enabled but policy set to AlwaysAllow with ready pod": {
-			unhealthyPodEvictionPolicy: unhealthyPolicyPtr(policyv1.AlwaysAllow),
-			isPodReady:                 true,
-		},
-		"UnhealthyPodEvictionPolicy enabled but policy set to AlwaysAllow with unready pod": {
-			unhealthyPodEvictionPolicy: unhealthyPolicyPtr(policyv1.AlwaysAllow),
-			isPodReady:                 false,
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
-			closeFn, rm, informers, _, clientSet := rmSetup(tCtx, t)
-			defer closeFn()
-
-			ns := framework.CreateNamespaceOrDie(clientSet, "eviction-with-pdb-pod-healthy-policy", t)
-			defer framework.DeleteNamespaceOrDie(clientSet, ns, t)
-			defer tCtx.Cancel("test has completed")
-
-			informers.Start(tCtx.Done())
-			go rm.Run(tCtx)
-
-			pod := newPod("pod")
-			if _, err := clientSet.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
-				t.Errorf("Failed to create pod: %v", err)
-			}
-
-			pod.Status.Phase = v1.PodRunning
-			if tc.isPodReady {
-				addPodConditionReady(pod)
-			}
-
-			if _, err := clientSet.CoreV1().Pods(ns.Name).UpdateStatus(tCtx, pod, metav1.UpdateOptions{}); err != nil {
-				t.Fatal(err)
-			}
-
-			waitToObservePods(t, informers.Core().V1().Pods().Informer(), 1, v1.PodRunning)
-
-			pdb := newPDB()
-			pdb.Spec.UnhealthyPodEvictionPolicy = tc.unhealthyPodEvictionPolicy
-			if _, err := clientSet.PolicyV1().PodDisruptionBudgets(ns.Name).Create(context.TODO(), pdb, metav1.CreateOptions{}); err != nil {
-				t.Errorf("Failed to create PodDisruptionBudget: %v", err)
-			}
-
-			if tc.isPodReady {
-				waitPDBStable(t, clientSet, ns.Name, pdb.Name, 1)
-			} else {
-				waitPDB(t, clientSet, ns.Name, pdb.Name, func(pdb *policyv1.PodDisruptionBudget) bool {
-					return pdb.Status.ExpectedPods == 1
-				})
-			}
-			// Eviction API can potentially return http.StatusTooManyRequests (429) or http.StatusGatewayTimeout (504) with retryAfterSeconds == 10s
-			// Do not retry - we want to test that the first request succeeds and make sure it doesn't unnecessarily block the test for 10s
-			policyV1NoRetriesRESTClient := &noRetriesRESTClient{Interface: clientSet.PolicyV1().RESTClient()}
-			policyV1NoRetriesClient := policyv1client.New(policyV1NoRetriesRESTClient)
-
-			deleteOption := metav1.DeleteOptions{}
-			eviction := newV1Eviction(ns.Name, pod.Name, deleteOption)
-			err := policyV1NoRetriesClient.Evictions(ns.Name).Evict(tCtx, eviction)
-			if err != nil {
-				t.Fatalf("Eviction of pod failed %v", err)
-			}
-			if policyV1NoRetriesRESTClient.postCalls != 1 {
-				t.Fatalf("expected a single POST call, got %d", policyV1NoRetriesRESTClient.postCalls)
-			}
-
-			waitToObservePods(t, informers.Core().V1().Pods().Informer(), 0, v1.PodRunning)
-			waitPDBStable(t, clientSet, ns.Name, pdb.Name, 0)
-		})
-	}
-}
-
-// TestEvictionWithPrecondition tests eviction with delete preconditions
-func TestEvictionWithPrecondition(t *testing.T) {
-	cases := map[string]struct {
-		enforceResourceVersion     bool
-		injectWrongResourceVersion bool
-		enforceUID                 bool
-		injectWrongUID             bool
-		shouldErr                  bool
-	}{
-		"eviction enforcing resource version": {
-			enforceResourceVersion: true,
-		},
-		"eviction enforcing UID": {
-			enforceUID: true,
-		},
-		"eviction enforcing resource version and UID": {
-			enforceUID:             true,
-			enforceResourceVersion: true,
-		},
-		"eviction enforcing wrong resource version should fail": {
-			enforceResourceVersion:     true,
-			injectWrongResourceVersion: true,
-			shouldErr:                  true,
-		},
-		"eviction enforcing wrong UID should fail": {
-			enforceUID:     true,
-			injectWrongUID: true,
-			shouldErr:      true,
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
-			closeFn, rm, informers, _, clientSet := rmSetup(tCtx, t)
-			defer closeFn()
-
-			ns := framework.CreateNamespaceOrDie(clientSet, "eviction-with-preconditions", t)
-			defer framework.DeleteNamespaceOrDie(clientSet, ns, t)
-
-			defer tCtx.Cancel("test has completed")
-			informers.Start(tCtx.Done())
-			go rm.Run(tCtx)
-
-			pod := newPod("pod")
-			pod, err := clientSet.CoreV1().Pods(ns.Name).Create(context.TODO(), pod, metav1.CreateOptions{})
-			if err != nil {
-				t.Errorf("Failed to create pod: %q", err)
-			}
-
-			pod.Status.Phase = v1.PodRunning
-			addPodConditionReady(pod)
-
-			// generate a new resource version
-			updatedPod, err := clientSet.CoreV1().Pods(ns.Name).UpdateStatus(tCtx, pod, metav1.UpdateOptions{})
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			waitToObservePods(t, informers.Core().V1().Pods().Informer(), 1, v1.PodRunning)
-
-			deleteOption := metav1.DeleteOptions{}
-
-			if tc.enforceResourceVersion || tc.enforceUID {
-				deleteOption.Preconditions = &metav1.Preconditions{}
-			}
-
-			if tc.enforceResourceVersion {
-				if tc.injectWrongResourceVersion {
-					deleteOption.Preconditions.ResourceVersion = &pod.ResourceVersion
-				} else {
-					deleteOption.Preconditions.ResourceVersion = &updatedPod.ResourceVersion
-				}
-
-			}
-			if tc.enforceUID {
-				if tc.injectWrongUID {
-					newUID := uuid.NewUUID()
-					deleteOption.Preconditions.UID = &newUID
-				} else {
-					deleteOption.Preconditions.UID = &updatedPod.UID
-				}
-			}
-
-			// Eviction API can potentially return http.StatusTooManyRequests (429) or http.StatusGatewayTimeout (504) with retryAfterSeconds == 10s
-			// Do not retry - we want to test that the first request succeeds and make sure it doesn't unnecessarily block the test for 10s
-			policyV1NoRetriesRESTClient := &noRetriesRESTClient{Interface: clientSet.PolicyV1().RESTClient()}
-			policyV1NoRetriesClient := policyv1client.New(policyV1NoRetriesRESTClient)
-
-			eviction := newV1Eviction(ns.Name, updatedPod.Name, deleteOption)
-			err = policyV1NoRetriesClient.Evictions(ns.Name).Evict(tCtx, eviction)
-			if err != nil && !tc.shouldErr {
-				t.Fatalf("Eviction of pod failed %q", err)
-			}
-			if err == nil && tc.shouldErr {
-				t.Fatal("Eviction of pod should fail")
-			}
-			if policyV1NoRetriesRESTClient.postCalls != 1 {
-				t.Fatalf("expected a single POST call, got %d", policyV1NoRetriesRESTClient.postCalls)
+			_, cond := podutil.GetPodCondition(&updatedPod.Status, v1.PodConditionType(v1.AlphaNoCompatGuaranteeDisruptionTarget))
+			if tc.enablePodDisruptionConditions == true && cond == nil {
+				t.Errorf("Pod %q does not have the expected condition: %q", klog.KObj(updatedPod), v1.AlphaNoCompatGuaranteeDisruptionTarget)
+			} else if tc.enablePodDisruptionConditions == false && cond != nil {
+				t.Errorf("Pod %q has an unexpected condition: %q", klog.KObj(updatedPod), v1.AlphaNoCompatGuaranteeDisruptionTarget)
 			}
 		})
 	}
@@ -657,9 +474,9 @@ func newV1Eviction(ns, evictionName string, deleteOption metav1.DeleteOptions) *
 	}
 }
 
-func rmSetup(ctx context.Context, t *testing.T) (kubeapiservertesting.TearDownFunc, *disruption.DisruptionController, informers.SharedInformerFactory, *restclient.Config, clientset.Interface) {
+func rmSetup(t *testing.T) (kubeapiservertesting.TearDownFunc, *disruption.DisruptionController, informers.SharedInformerFactory, *restclient.Config, clientset.Interface) {
 	// Disable ServiceAccount admission plugin as we don't have serviceaccount controller running.
-	server := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
+	server := kubeapiservertesting.StartTestServerOrDie(t, nil, []string{"--disable-admission-plugins=ServiceAccount"}, framework.SharedEtcd())
 
 	config := restclient.CopyConfig(server.ClientConfig)
 	clientSet, err := clientset.NewForConfig(config)
@@ -681,7 +498,6 @@ func rmSetup(ctx context.Context, t *testing.T) (kubeapiservertesting.TearDownFu
 	}
 
 	rm := disruption.NewDisruptionController(
-		ctx,
 		informers.Core().V1().Pods(),
 		informers.Policy().V1().PodDisruptionBudgets(),
 		informers.Core().V1().ReplicationControllers(),
@@ -717,37 +533,17 @@ func waitToObservePods(t *testing.T, podInformer cache.SharedIndexInformer, podN
 	}
 }
 
-func waitPDBStable(t *testing.T, clientSet clientset.Interface, ns, pdbName string, podNum int32) {
-	waitPDB(t, clientSet, ns, pdbName, func(pdb *policyv1.PodDisruptionBudget) bool {
-		return pdb.Status.CurrentHealthy == podNum
-	})
-}
-
-func waitPDB(t *testing.T, clientSet clientset.Interface, ns, pdbName string, condition func(budget *policyv1.PodDisruptionBudget) bool) {
+func waitPDBStable(t *testing.T, clientSet clientset.Interface, podNum int32, ns, pdbName string) {
 	if err := wait.PollImmediate(2*time.Second, 60*time.Second, func() (bool, error) {
 		pdb, err := clientSet.PolicyV1().PodDisruptionBudgets(ns).Get(context.TODO(), pdbName, metav1.GetOptions{})
 		if err != nil {
 			return false, err
 		}
-		return condition(pdb), nil
+		if pdb.Status.CurrentHealthy != podNum {
+			return false, nil
+		}
+		return true, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-}
-
-func unhealthyPolicyPtr(unhealthyPodEvictionPolicy policyv1.UnhealthyPodEvictionPolicyType) *policyv1.UnhealthyPodEvictionPolicyType {
-	return &unhealthyPodEvictionPolicy
-}
-
-type noRetriesRESTClient struct {
-	mu        sync.Mutex
-	postCalls int
-	restclient.Interface
-}
-
-func (n *noRetriesRESTClient) Post() *restclient.Request {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.postCalls++
-	return n.Interface.Post().MaxRetries(0)
 }

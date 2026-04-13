@@ -17,10 +17,10 @@ limitations under the License.
 package service
 
 import (
-	"context"
+	"golang.org/x/net/context"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
-	"google.golang.org/protobuf/types/known/wrapperspb"
+	"github.com/golang/protobuf/ptypes/wrappers"
 )
 
 func (s *service) GetPluginInfo(
@@ -41,7 +41,7 @@ func (s *service) Probe(
 	*csi.ProbeResponse, error) {
 
 	return &csi.ProbeResponse{
-		Ready: &wrapperspb.BoolValue{Value: true},
+		Ready: &wrappers.BoolValue{Value: true},
 	}, nil
 }
 

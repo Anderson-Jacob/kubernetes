@@ -28,6 +28,7 @@ import (
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/validation/path"
 	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/conversion"
@@ -36,7 +37,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apiserver/pkg/authentication/user"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/registry/rest"
 )
@@ -52,8 +52,6 @@ type Tester struct {
 	generatesName       bool
 	returnDeletedObject bool
 	namer               func(int) string
-	userInfo            user.Info
-	requestInfo         *genericapirequest.RequestInfo
 }
 
 func New(t *testing.T, storage rest.Storage) *Tester {
@@ -95,12 +93,6 @@ func (t *Tester) ReturnDeletedObject() *Tester {
 	return t
 }
 
-// SetRequestInfo sets the RequestInfo that should be present in the context when the
-// storage operation is called.
-func (t *Tester) SetRequestInfo(requestInfo *genericapirequest.RequestInfo) {
-	t.requestInfo = requestInfo
-}
-
 // TestNamespace returns the namespace that will be used when creating contexts.
 // Returns NamespaceNone for cluster-scoped objects.
 func (t *Tester) TestNamespace() string {
@@ -110,24 +102,10 @@ func (t *Tester) TestNamespace() string {
 	return "test"
 }
 
-// SetUserInfo sets the UserInfo that should be present in the context when the
-// storage operation is called.
-func (t *Tester) SetUserInfo(userInfo user.Info) {
-	t.userInfo = userInfo
-}
-
 // TestContext returns a namespaced context that will be used when making storage calls.
 // Namespace is determined by TestNamespace()
 func (t *Tester) TestContext() context.Context {
-	ctx := genericapirequest.NewContext()
-	ctx = genericapirequest.WithNamespace(ctx, t.TestNamespace())
-	if t.userInfo != nil {
-		ctx = genericapirequest.WithUser(ctx, t.userInfo)
-	}
-	if t.requestInfo != nil {
-		ctx = genericapirequest.WithRequestInfo(ctx, t.requestInfo)
-	}
-	return ctx
+	return genericapirequest.WithNamespace(genericapirequest.NewContext(), t.TestNamespace())
 }
 
 func (t *Tester) getObjectMetaOrFail(obj runtime.Object) metav1.Object {
@@ -425,9 +403,6 @@ func (t *Tester) testCreateHasMetadata(valid runtime.Object) {
 func (t *Tester) testCreateIgnoresContextNamespace(valid runtime.Object, opts metav1.CreateOptions) {
 	// Ignore non-empty namespace in context
 	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "not-default2")
-	if t.requestInfo != nil {
-		ctx = genericapirequest.WithRequestInfo(ctx, t.requestInfo)
-	}
 
 	// Ideally, we'd get an error back here, but at least verify the namespace wasn't persisted
 	created, err := t.storage.(rest.Creater).Create(ctx, valid.DeepCopyObject(), rest.ValidateAllObjectFunc, &opts)
@@ -447,9 +422,6 @@ func (t *Tester) testCreateIgnoresMismatchedNamespace(valid runtime.Object, opts
 	// Ignore non-empty namespace in object meta
 	objectMeta.SetNamespace("not-default")
 	ctx := genericapirequest.WithNamespace(genericapirequest.NewContext(), "not-default2")
-	if t.requestInfo != nil {
-		ctx = genericapirequest.WithRequestInfo(ctx, t.requestInfo)
-	}
 
 	// Ideally, we'd get an error back here, but at least verify the namespace wasn't persisted
 	created, err := t.storage.(rest.Creater).Create(ctx, valid.DeepCopyObject(), rest.ValidateAllObjectFunc, &opts)
@@ -464,8 +436,7 @@ func (t *Tester) testCreateIgnoresMismatchedNamespace(valid runtime.Object, opts
 }
 
 func (t *Tester) testCreateValidatesNames(valid runtime.Object, opts metav1.CreateOptions) {
-	invalidPathElements := []string{".", ".."}
-	for _, invalidName := range invalidPathElements {
+	for _, invalidName := range path.NameMayNotBe {
 		objCopy := valid.DeepCopyObject()
 		objCopyMeta := t.getObjectMetaOrFail(objCopy)
 		objCopyMeta.SetName(invalidName)
@@ -477,8 +448,7 @@ func (t *Tester) testCreateValidatesNames(valid runtime.Object, opts metav1.Crea
 		}
 	}
 
-	invalidInPath := []string{"/", "%"}
-	for _, invalidSuffix := range invalidInPath {
+	for _, invalidSuffix := range path.NameMayNotContain {
 		objCopy := valid.DeepCopyObject()
 		objCopyMeta := t.getObjectMetaOrFail(objCopy)
 		objCopyMeta.SetName(objCopyMeta.GetName() + invalidSuffix)
@@ -1195,9 +1165,6 @@ func (t *Tester) testGetDifferentNamespace(obj runtime.Object) {
 	objMeta.SetName(t.namer(5))
 
 	ctx1 := genericapirequest.WithNamespace(genericapirequest.NewContext(), "bar3")
-	if t.requestInfo != nil {
-		ctx1 = genericapirequest.WithRequestInfo(ctx1, t.requestInfo)
-	}
 	objMeta.SetNamespace(genericapirequest.NamespaceValue(ctx1))
 	_, err := t.storage.(rest.Creater).Create(ctx1, obj, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
 	if err != nil {
@@ -1205,9 +1172,6 @@ func (t *Tester) testGetDifferentNamespace(obj runtime.Object) {
 	}
 
 	ctx2 := genericapirequest.WithNamespace(genericapirequest.NewContext(), "bar4")
-	if t.requestInfo != nil {
-		ctx2 = genericapirequest.WithRequestInfo(ctx2, t.requestInfo)
-	}
 	objMeta.SetNamespace(genericapirequest.NamespaceValue(ctx2))
 	_, err = t.storage.(rest.Creater).Create(ctx2, obj, rest.ValidateAllObjectFunc, &metav1.CreateOptions{})
 	if err != nil {
@@ -1262,13 +1226,7 @@ func (t *Tester) testGetFound(obj runtime.Object) {
 
 func (t *Tester) testGetMimatchedNamespace(obj runtime.Object) {
 	ctx1 := genericapirequest.WithNamespace(genericapirequest.NewContext(), "bar1")
-	if t.requestInfo != nil {
-		ctx1 = genericapirequest.WithRequestInfo(ctx1, t.requestInfo)
-	}
 	ctx2 := genericapirequest.WithNamespace(genericapirequest.NewContext(), "bar2")
-	if t.requestInfo != nil {
-		ctx2 = genericapirequest.WithRequestInfo(ctx2, t.requestInfo)
-	}
 	objMeta := t.getObjectMetaOrFail(obj)
 	objMeta.SetName(t.namer(4))
 	objMeta.SetNamespace(genericapirequest.NamespaceValue(ctx1))

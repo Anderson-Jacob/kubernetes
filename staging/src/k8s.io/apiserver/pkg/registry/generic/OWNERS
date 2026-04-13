@@ -2,6 +2,7 @@
 
 reviewers:
   - thockin
+  - lavalamp
   - smarterclayton
   - wojtek-t
   - deads2k
@@ -13,7 +14,6 @@ reviewers:
   - saad-ali
   - janetkuo
   - pwittrock
+  - ncdc
   - dims
   - enj
-emeritus_reviewers:
-  - ncdc

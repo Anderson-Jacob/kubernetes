@@ -18,23 +18,13 @@ package runtime
 
 import (
 	"bytes"
-	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"regexp"
-	"runtime"
 	"strings"
-	"sync"
 	"testing"
-	"time"
-
-	"github.com/stretchr/testify/assert"
-
-	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/textlogger"
 )
 
 func TestHandleCrash(t *testing.T) {
@@ -43,7 +33,6 @@ func TestHandleCrash(t *testing.T) {
 			t.Errorf("Expected a panic to recover from")
 		}
 	}()
-	//nolint:logcheck // Intentionally uses the old API.
 	defer HandleCrash()
 	panic("Test Panic")
 }
@@ -52,8 +41,8 @@ func TestCustomHandleCrash(t *testing.T) {
 	old := PanicHandlers
 	defer func() { PanicHandlers = old }()
 	var result interface{}
-	PanicHandlers = []func(context.Context, interface{}){
-		func(_ context.Context, r interface{}) {
+	PanicHandlers = []func(interface{}){
+		func(r interface{}) {
 			result = r
 		},
 	}
@@ -63,7 +52,6 @@ func TestCustomHandleCrash(t *testing.T) {
 				t.Errorf("Expected a panic to recover from")
 			}
 		}()
-		//nolint:logcheck // Intentionally uses the old API.
 		defer HandleCrash()
 		panic("test")
 	}()
@@ -76,13 +64,12 @@ func TestCustomHandleError(t *testing.T) {
 	old := ErrorHandlers
 	defer func() { ErrorHandlers = old }()
 	var result error
-	ErrorHandlers = []ErrorHandler{
-		func(_ context.Context, err error, msg string, keysAndValues ...interface{}) {
+	ErrorHandlers = []func(error){
+		func(err error) {
 			result = err
 		},
 	}
 	err := fmt.Errorf("test")
-	//nolint:logcheck // Intentionally uses the old API.
 	HandleError(err)
 	if result != err {
 		t.Errorf("did not receive custom handler")
@@ -96,7 +83,6 @@ func TestHandleCrashLog(t *testing.T) {
 				t.Fatalf("expected a panic to recover from")
 			}
 		}()
-		//nolint:logcheck // Intentionally uses the old API.
 		defer HandleCrash()
 		panic("test panic")
 	})
@@ -113,8 +99,7 @@ func TestHandleCrashLog(t *testing.T) {
 	if len(lines) < 4 {
 		t.Fatalf("panic log should have 1 line of message, 1 line per goroutine and 2 lines per function call")
 	}
-	t.Logf("Got log output:\n%s", strings.Join(lines, "\n"))
-	if match, _ := regexp.MatchString(`"Observed a panic" panic="test panic"`, lines[0]); !match {
+	if match, _ := regexp.MatchString("Observed a panic: test panic", lines[0]); !match {
 		t.Errorf("mismatch panic message: %s", lines[0])
 	}
 	// The following regexp's verify that Kubernetes panic log matches Golang stdlib
@@ -130,72 +115,6 @@ func TestHandleCrashLog(t *testing.T) {
 	}
 }
 
-func TestHandleCrashContextual(t *testing.T) {
-	for name, handleCrash := range map[string]func(logger klog.Logger, trigger func(), additionalHandlers ...func(context.Context, interface{})){
-		"WithLogger": func(logger klog.Logger, trigger func(), additionalHandlers ...func(context.Context, interface{})) {
-			logger = logger.WithCallDepth(2) // This function *and* the trigger helper.
-			defer HandleCrashWithLogger(logger, additionalHandlers...)
-			trigger()
-		},
-		"WithContext": func(logger klog.Logger, trigger func(), additionalHandlers ...func(context.Context, interface{})) {
-			logger = logger.WithCallDepth(2)
-			defer HandleCrashWithContext(klog.NewContext(context.Background(), logger), additionalHandlers...)
-			trigger()
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			for name, tt := range map[string]struct {
-				trigger     func()
-				expectPanic string
-			}{
-				"no-panic": {
-					trigger:     func() {},
-					expectPanic: "",
-				},
-				"string-panic": {
-					trigger:     func() { panic("fake") },
-					expectPanic: "fake",
-				},
-				"int-panic": {
-					trigger:     func() { panic(42) },
-					expectPanic: "42",
-				},
-			} {
-				t.Run(name, func(t *testing.T) {
-					var buffer bytes.Buffer
-					timeInUTC := time.Date(2009, 12, 1, 13, 30, 40, 42000, time.UTC)
-					timeString := "1201 13:30:40.000042"
-					logger := textlogger.NewLogger(textlogger.NewConfig(
-						textlogger.FixedTime(timeInUTC),
-						textlogger.Output(&buffer),
-					))
-					ReallyCrash = false
-					defer func() { ReallyCrash = true }()
-
-					handler := func(ctx context.Context, r interface{}) {
-						// Same formatting as in HandleCrash.
-						str, ok := r.(string)
-						if !ok {
-							str = fmt.Sprintf("%v", r)
-						}
-						klog.FromContext(ctx).Info("handler called", "panic", str)
-					}
-
-					_, _, line, _ := runtime.Caller(0)
-					handleCrash(logger, tt.trigger, handler)
-					if tt.expectPanic != "" {
-						assert.Contains(t, buffer.String(), fmt.Sprintf(`E%s %7d runtime_test.go:%d] "Observed a panic" panic=%q`, timeString, os.Getpid(), line+1, tt.expectPanic))
-						assert.Contains(t, buffer.String(), fmt.Sprintf(`I%s %7d runtime_test.go:%d] "handler called" panic=%q
-`, timeString, os.Getpid(), line+1, tt.expectPanic))
-					} else {
-						assert.Empty(t, buffer.String())
-					}
-				})
-			}
-		})
-	}
-}
-
 func TestHandleCrashLogSilenceHTTPErrAbortHandler(t *testing.T) {
 	log, err := captureStderr(func() {
 		defer func() {
@@ -203,7 +122,6 @@ func TestHandleCrashLogSilenceHTTPErrAbortHandler(t *testing.T) {
 				t.Fatalf("expected to recover from http.ErrAbortHandler")
 			}
 		}()
-		//nolint:logcheck // Intentionally uses the old API.
 		defer HandleCrash()
 		panic(http.ErrAbortHandler)
 	})
@@ -237,113 +155,4 @@ func captureStderr(f func()) (string, error) {
 	w.Close()
 
 	return <-resultCh, nil
-}
-
-func Test_rudimentaryErrorBackoff_OnError_ParallelSleep(t *testing.T) {
-	r := &rudimentaryErrorBackoff{
-		minPeriod: time.Second,
-	}
-
-	start := make(chan struct{})
-	var wg sync.WaitGroup
-	for i := 0; i < 30; i++ {
-		wg.Add(1)
-		go func() {
-			<-start
-			r.OnError()
-			wg.Done()
-		}()
-	}
-	st := time.Now()
-	close(start)
-	wg.Wait()
-
-	if since := time.Since(st); since > 5*time.Second {
-		t.Errorf("OnError slept for too long: %s", since)
-	}
-}
-
-func TestHandleError(t *testing.T) {
-	for name, handleError := range map[string]func(logger klog.Logger, err error, msg string, keysAndValues ...interface{}){
-		"WithLogger": func(logger klog.Logger, err error, msg string, keysAndValues ...interface{}) {
-			helper, logger := logger.WithCallStackHelper()
-			helper()
-			HandleErrorWithLogger(logger, err, msg, keysAndValues...)
-		},
-		"WithContext": func(logger klog.Logger, err error, msg string, keysAndValues ...interface{}) {
-			helper, logger := logger.WithCallStackHelper()
-			helper()
-			HandleErrorWithContext(klog.NewContext(context.Background(), logger), err, msg, keysAndValues...)
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			for name, tc := range map[string]struct {
-				err           error
-				msg           string
-				keysAndValues []interface{}
-				expectLog     string
-			}{
-				"no-error": {
-					msg:       "hello world",
-					expectLog: `"hello world" logger="UnhandledError"`,
-				},
-				"complex": {
-					err:           errors.New("fake error"),
-					msg:           "ignore",
-					keysAndValues: []interface{}{"a", 1, "b", "c"},
-					expectLog:     `"ignore" err="fake error" logger="UnhandledError" a=1 b="c"`,
-				},
-			} {
-				t.Run(name, func(t *testing.T) {
-					var buffer bytes.Buffer
-					timeInUTC := time.Date(2009, 12, 1, 13, 30, 40, 42000, time.UTC)
-					timeString := "1201 13:30:40.000042"
-					logger := textlogger.NewLogger(textlogger.NewConfig(
-						textlogger.FixedTime(timeInUTC),
-						textlogger.Output(&buffer),
-					))
-
-					_, _, line, _ := runtime.Caller(0)
-					handleError(logger, tc.err, tc.msg, tc.keysAndValues...)
-					assert.Equal(t, fmt.Sprintf("E%s %7d runtime_test.go:%d] %s\n", timeString, os.Getpid(), line+1, tc.expectLog), buffer.String())
-				})
-			}
-		})
-	}
-}
-
-func TestErrorToString(t *testing.T) {
-	for name, tt := range map[string]struct {
-		err          error
-		msg          string
-		kvs          []any
-		expectString string
-	}{
-		"simple": {
-			errors.New("some error"),
-			"Unhandled error",
-			nil,
-			`"Unhandled error" err="some error"`,
-		},
-		"nil-error": {
-			nil,
-			"Some problem occurred",
-			nil,
-			`"Some problem occurred"`,
-		},
-		"keys-and-values": {
-			errors.New("some error"),
-			"Some error occurred",
-			[]any{"str", "foobar", "int", 1, "multiLine", "line 1\nline 2"},
-			`"Some error occurred" err="some error" str="foobar" int=1 multiLine=<
-	line 1
-	line 2
- >`,
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			actualString := ErrorToString(tt.err, tt.msg, tt.kvs...)
-			assert.Equal(t, tt.expectString, actualString)
-		})
-	}
 }

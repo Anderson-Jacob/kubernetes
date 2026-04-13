@@ -18,19 +18,14 @@ limitations under the License.
 
 package v1
 
-// HTTPHeaderApplyConfiguration represents a declarative configuration of the HTTPHeader type for use
+// HTTPHeaderApplyConfiguration represents an declarative configuration of the HTTPHeader type for use
 // with apply.
-//
-// HTTPHeader describes a custom header to be used in HTTP probes
 type HTTPHeaderApplyConfiguration struct {
-	// The header field name.
-	// This will be canonicalized upon output, so case-variant names will be understood as the same header.
-	Name *string `json:"name,omitempty"`
-	// The header field value
+	Name  *string `json:"name,omitempty"`
 	Value *string `json:"value,omitempty"`
 }
 
-// HTTPHeaderApplyConfiguration constructs a declarative configuration of the HTTPHeader type for use with
+// HTTPHeaderApplyConfiguration constructs an declarative configuration of the HTTPHeader type for use with
 // apply.
 func HTTPHeader() *HTTPHeaderApplyConfiguration {
 	return &HTTPHeaderApplyConfiguration{}

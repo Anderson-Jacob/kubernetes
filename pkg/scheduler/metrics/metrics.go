@@ -20,208 +20,24 @@ import (
 	"sync"
 	"time"
 
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/metrics"
 	"k8s.io/component-base/metrics/legacyregistry"
-	"k8s.io/kubernetes/pkg/features"
 	volumebindingmetrics "k8s.io/kubernetes/pkg/scheduler/framework/plugins/volumebinding/metrics"
 )
 
 const (
-	// SchedulerSubsystem - subsystem name used by scheduler.
+	// SchedulerSubsystem - subsystem name used by scheduler
 	SchedulerSubsystem = "scheduler"
-)
+	// Below are possible values for the work label.
 
-// Below are possible values for the work and operation label.
-const (
-	// PrioritizingExtender - prioritizing extender work/operation label value.
+	// PrioritizingExtender - prioritizing extender work label value
 	PrioritizingExtender = "prioritizing_extender"
-	// Binding - binding work/operation label value.
+	// Binding - binding work label value
 	Binding = "binding"
-)
-
-const (
-	GoroutineResultSuccess = "success"
-	GoroutineResultError   = "error"
-)
-
-// ExtensionPoints is a list of possible values for the extension_point label.
-var ExtensionPoints = []string{
-	PreFilter,
-	Filter,
-	PreFilterExtensionAddPod,
-	PreFilterExtensionRemovePod,
-	PostFilter,
-	PreScore,
-	Score,
-	ScoreExtensionNormalize,
-	PreBind,
-	PreBindPreFlight,
-	Bind,
-	PostBind,
-	Reserve,
-	Unreserve,
-	Permit,
-	Sign,
-	PlacementGenerate,
-}
-
-const (
-	PreFilter                        = "PreFilter"
-	Filter                           = "Filter"
-	PreFilterExtensionAddPod         = "PreFilterExtensionAddPod"
-	PreFilterExtensionRemovePod      = "PreFilterExtensionRemovePod"
-	PostFilter                       = "PostFilter"
-	PreScore                         = "PreScore"
-	Score                            = "Score"
-	ScoreExtensionNormalize          = "ScoreExtensionNormalize"
-	PreBind                          = "PreBind"
-	PreBindPreFlight                 = "PreBindPreFlight"
-	Bind                             = "Bind"
-	PostBind                         = "PostBind"
-	Reserve                          = "Reserve"
-	Unreserve                        = "Unreserve"
-	Permit                           = "Permit"
-	Sign                             = "Sign"
-	PlacementGenerate                = "PlacementGenerate"
-	PlacementScore                   = "PlacementScore"
-	PlacementScoreExtensionNormalize = "PlacementScoreExtensionNormalize"
-)
-
-const (
-	QueueingHintResultQueue     = "Queue"
-	QueueingHintResultQueueSkip = "QueueSkip"
-	QueueingHintResultError     = "Error"
-)
-
-const (
-	PodPoppedInFlightEvent = "PodPopped"
-)
-
-// Possible batch attempt results
-const (
-	BatchAttemptNoHint      = "no_hint"
-	BatchAttemptHintUsed    = "hint_used"
-	BatchAttemptHintNotUsed = "hint_not_used"
-)
-
-// Possible batch cache flush reasons
-const (
-	BatchFlushPodFailed       = "pod_failed"
-	BatchFlushPodSkipped      = "pod_skipped"
-	BatchFlushNodeMissing     = "node_missing"
-	BatchFlushNodeNotFull     = "node_not_full"
-	BatchFlushEmptyList       = "empty_list"
-	BatchFlushExpired         = "expired"
-	BatchFlushPodIncompatible = "pod_incompatible"
-	BatchFlushPodNotBatchable = "pod_not_batchable"
-)
-
-// DRADeviceBindingConditions status labels
-const (
-	BindingConditionsStatusSuccess = "success"
-	BindingConditionsStatusFailed  = "failure"
-	BindingConditionsStatusTimeout = "timeout"
-	BindingConditionsStatusError   = "error"
 )
 
 // All the histogram based metrics have 1ms as size for the smallest bucket.
 var (
-	scheduleAttempts             *metrics.CounterVec
-	EventHandlingLatency         *metrics.HistogramVec
-	schedulingLatency            *metrics.HistogramVec
-	SchedulingAlgorithmLatency   *metrics.Histogram
-	PreemptionVictims            *metrics.Histogram
-	PreemptionAttempts           *metrics.Counter
-	pendingPods                  *metrics.GaugeVec
-	InFlightEvents               *metrics.GaugeVec
-	Goroutines                   *metrics.GaugeVec
-	BatchAttemptStats            *metrics.CounterVec
-	BatchCacheFlushed            *metrics.CounterVec
-	GetNodeHintDuration          *metrics.HistogramVec
-	StoreScheduleResultsDuration *metrics.HistogramVec
-
-	PodSchedulingSLIDuration        *metrics.HistogramVec
-	PodSchedulingAttempts           *metrics.Histogram
-	PodScheduledAfterFlush          *metrics.Counter
-	FrameworkExtensionPointDuration *metrics.HistogramVec
-	PluginExecutionDuration         *metrics.HistogramVec
-
-	PermitWaitDuration    *metrics.HistogramVec
-	CacheSize             *metrics.GaugeVec
-	unschedulableReasons  *metrics.GaugeVec
-	PluginEvaluationTotal *metrics.CounterVec
-
-	// The below two are only available when the QHint feature gate is enabled.
-	queueingHintExecutionDuration *metrics.HistogramVec
-	SchedulerQueueIncomingPods    *metrics.CounterVec
-
-	// The below two are only available when the async-preemption feature gate is enabled.
-	PreemptionGoroutinesDuration       *metrics.HistogramVec
-	PreemptionGoroutinesExecutionTotal *metrics.CounterVec
-
-	// The below are only available when the SchedulerAsyncAPICalls feature gate is enabled.
-	AsyncAPICallsTotal   *metrics.CounterVec
-	AsyncAPICallDuration *metrics.HistogramVec
-	AsyncAPIPendingCalls *metrics.GaugeVec
-
-	// The below is only available when the DRAExtendedResource feature gate is enabled.
-	ResourceClaimCreatesTotal *metrics.CounterVec
-
-	podGroupScheduleAttempts           *metrics.CounterVec
-	podGroupSchedulingLatency          *metrics.HistogramVec
-	PodGroupSchedulingAlgorithmLatency *metrics.Histogram
-	// The below are only available when the DRADeviceBindingConditions feature gate is enabled.
-	DRABindingConditionsAllocationsTotal *metrics.CounterVec
-	DRABindingConditionsPreBindDuration  *metrics.HistogramVec
-
-	// metricsList is a list of all metrics that should be registered always, regardless of any feature gate's value.
-	metricsList []metrics.Registerable
-)
-
-var registerMetrics sync.Once
-
-// Register all metrics.
-func Register() {
-	// Register the metrics.
-	registerMetrics.Do(func() {
-		InitMetrics()
-		RegisterMetrics(metricsList...)
-		volumebindingmetrics.RegisterVolumeSchedulingMetrics()
-
-		if utilfeature.DefaultFeatureGate.Enabled(features.SchedulerQueueingHints) {
-			RegisterMetrics(queueingHintExecutionDuration, InFlightEvents)
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.SchedulerAsyncPreemption) {
-			RegisterMetrics(PreemptionGoroutinesDuration, PreemptionGoroutinesExecutionTotal)
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.SchedulerAsyncAPICalls) {
-			RegisterMetrics(
-				AsyncAPICallsTotal,
-				AsyncAPICallDuration,
-				AsyncAPIPendingCalls,
-			)
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.DRAExtendedResource) {
-			RegisterMetrics(ResourceClaimCreatesTotal)
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.GenericWorkload) {
-			RegisterMetrics(
-				podGroupScheduleAttempts,
-				podGroupSchedulingLatency,
-				PodGroupSchedulingAlgorithmLatency,
-			)
-		}
-		if utilfeature.DefaultFeatureGate.Enabled(features.DRADeviceBindingConditions) {
-			RegisterMetrics(
-				DRABindingConditionsAllocationsTotal,
-				DRABindingConditionsPreBindDuration,
-			)
-		}
-	})
-}
-
-func InitMetrics() {
 	scheduleAttempts = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      SchedulerSubsystem,
@@ -230,16 +46,15 @@ func InitMetrics() {
 			StabilityLevel: metrics.STABLE,
 		}, []string{"result", "profile"})
 
-	EventHandlingLatency = metrics.NewHistogramVec(
+	e2eSchedulingLatency = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
-			Subsystem: SchedulerSubsystem,
-			Name:      "event_handling_duration_seconds",
-			Help:      "Event handling latency in seconds.",
-			// Start with 0.1ms with the last bucket being [~200ms, Inf)
-			Buckets:        metrics.ExponentialBuckets(0.0001, 2, 12),
-			StabilityLevel: metrics.ALPHA,
-		}, []string{"event"})
-
+			Subsystem:         SchedulerSubsystem,
+			Name:              "e2e_scheduling_duration_seconds",
+			DeprecatedVersion: "1.23.0",
+			Help:              "E2e scheduling latency in seconds (scheduling algorithm + binding). This metric is replaced by scheduling_attempt_duration_seconds.",
+			Buckets:           metrics.ExponentialBuckets(0.001, 2, 15),
+			StabilityLevel:    metrics.ALPHA,
+		}, []string{"result", "profile"})
 	schedulingLatency = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem:      SchedulerSubsystem,
@@ -277,46 +92,34 @@ func InitMetrics() {
 		&metrics.GaugeOpts{
 			Subsystem:      SchedulerSubsystem,
 			Name:           "pending_pods",
-			Help:           "Number of pending pods, by the queue type. 'active' means number of pods in activeQ; 'backoff' means number of pods in backoffQ; 'unschedulable' means number of pods in unschedulablePods that the scheduler attempted to schedule and failed; 'gated' is the number of unschedulable pods that the scheduler never attempted to schedule because they are gated.",
+			Help:           "Number of pending pods, by the queue type. 'active' means number of pods in activeQ; 'backoff' means number of pods in backoffQ; 'unschedulable' means number of pods in unschedulablePods.",
 			StabilityLevel: metrics.STABLE,
 		}, []string{"queue"})
-	InFlightEvents = metrics.NewGaugeVec(
+	// SchedulerGoroutines isn't called in some parts where goroutines start.
+	// Goroutines metric replaces SchedulerGoroutines metric. Goroutine metric tracks all goroutines.
+	SchedulerGoroutines = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "inflight_events",
-			Help:           "Number of events currently tracked in the scheduling queue.",
-			StabilityLevel: metrics.ALPHA,
-		}, []string{"event"})
+			Subsystem:         SchedulerSubsystem,
+			DeprecatedVersion: "1.26.0",
+			Name:              "scheduler_goroutines",
+			Help:              "Number of running goroutines split by the work they do such as binding. This metric is replaced by the \"goroutines\" metric.",
+			StabilityLevel:    metrics.ALPHA,
+		}, []string{"work"})
 	Goroutines = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      SchedulerSubsystem,
 			Name:           "goroutines",
 			Help:           "Number of running goroutines split by the work they do such as binding.",
-			StabilityLevel: metrics.BETA,
+			StabilityLevel: metrics.ALPHA,
 		}, []string{"operation"})
-	BatchAttemptStats = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "batch_attempts_total",
-			Help:           "Counts of results when we attempt to use batching.",
-			StabilityLevel: metrics.ALPHA,
-		}, []string{"profile", "result"})
-	BatchCacheFlushed = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "batch_cache_flushed_total",
-			Help:           "Counts of cache flushes by reason.",
-			StabilityLevel: metrics.ALPHA,
-		}, []string{"profile", "reason"})
-
-	PodSchedulingSLIDuration = metrics.NewHistogramVec(
+	PodSchedulingDuration = metrics.NewHistogramVec(
 		&metrics.HistogramOpts{
 			Subsystem: SchedulerSubsystem,
-			Name:      "pod_scheduling_sli_duration_seconds",
-			Help:      "E2e latency for a pod being scheduled, from the time the pod enters the scheduling queue and might involve multiple scheduling attempts.",
+			Name:      "pod_scheduling_duration_seconds",
+			Help:      "E2e latency for a pod being scheduled which may include multiple scheduling attempts.",
 			// Start with 10ms with the last bucket being [~88m, Inf).
 			Buckets:        metrics.ExponentialBuckets(0.01, 2, 20),
-			StabilityLevel: metrics.BETA,
+			StabilityLevel: metrics.STABLE,
 		},
 		[]string{"attempts"})
 
@@ -327,14 +130,6 @@ func InitMetrics() {
 			Help:           "Number of attempts to successfully schedule a pod.",
 			Buckets:        metrics.ExponentialBuckets(1, 2, 5),
 			StabilityLevel: metrics.STABLE,
-		})
-
-	PodScheduledAfterFlush = metrics.NewCounter(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "pod_scheduled_after_flush_total",
-			Help:           "Number of pods that were successfully scheduled after being flushed from unschedulablePods due to timeout. This metric helps detect potential queueing hint misconfigurations or event handling issues.",
-			StabilityLevel: metrics.ALPHA,
 		})
 
 	FrameworkExtensionPointDuration = metrics.NewHistogramVec(
@@ -360,19 +155,6 @@ func InitMetrics() {
 		},
 		[]string{"plugin", "extension_point", "status"})
 
-	// This is only available when the QHint feature gate is enabled.
-	queueingHintExecutionDuration = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem: SchedulerSubsystem,
-			Name:      "queueing_hint_execution_duration_seconds",
-			Help:      "Duration for running a queueing hint function of a plugin.",
-			// Start with 0.01ms with the last bucket being [~22ms, Inf). We use a small factor (1.5)
-			// so that we have better granularity since plugin latency is very sensitive.
-			Buckets:        metrics.ExponentialBuckets(0.00001, 1.5, 20),
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"plugin", "event", "hint"})
-
 	SchedulerQueueIncomingPods = metrics.NewCounterVec(
 		&metrics.CounterOpts{
 			Subsystem:      SchedulerSubsystem,
@@ -387,14 +169,14 @@ func InitMetrics() {
 			Name:           "permit_wait_duration_seconds",
 			Help:           "Duration of waiting on permit.",
 			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15),
-			StabilityLevel: metrics.BETA,
+			StabilityLevel: metrics.ALPHA,
 		},
 		[]string{"result"})
 
 	CacheSize = metrics.NewGaugeVec(
 		&metrics.GaugeOpts{
 			Subsystem:      SchedulerSubsystem,
-			Name:           "cache_size",
+			Name:           "scheduler_cache_size",
 			Help:           "Number of nodes, pods, and assumed (bound) pods in the scheduler cache.",
 			StabilityLevel: metrics.ALPHA,
 		}, []string{"type"})
@@ -404,166 +186,39 @@ func InitMetrics() {
 			Subsystem:      SchedulerSubsystem,
 			Name:           "unschedulable_pods",
 			Help:           "The number of unschedulable pods broken down by plugin name. A pod will increment the gauge for all plugins that caused it to not schedule and so this metric have meaning only when broken down by plugin.",
-			StabilityLevel: metrics.BETA,
+			StabilityLevel: metrics.ALPHA,
 		}, []string{"plugin", "profile"})
-
-	PluginEvaluationTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "plugin_evaluation_total",
-			Help:           "Number of attempts to schedule pods by each plugin and the extension point (available only in PreFilter, Filter, PreScore, and Score).",
-			StabilityLevel: metrics.BETA,
-		}, []string{"plugin", "extension_point", "profile"})
-
-	PreemptionGoroutinesDuration = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "preemption_goroutines_duration_seconds",
-			Help:           "Duration in seconds for running goroutines for the preemption.",
-			Buckets:        metrics.ExponentialBuckets(0.01, 2, 20),
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"result"})
-
-	PreemptionGoroutinesExecutionTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "preemption_goroutines_execution_total",
-			Help:           "Number of preemption goroutines executed.",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"result"})
-
-	// The below (AsyncAPICallsTotal, AsyncAPICallDuration and AsyncAPIPendingCalls) are only available when the SchedulerAsyncAPICalls feature gate is enabled.
-	AsyncAPICallsTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "async_api_call_execution_total",
-			Help:           "Total number of API calls executed by the async dispatcher.",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"call_type", "result"})
-
-	AsyncAPICallDuration = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "async_api_call_execution_duration_seconds",
-			Help:           "Duration in seconds for executing API call in the async dispatcher.",
-			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15),
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"call_type", "result"})
-
-	AsyncAPIPendingCalls = metrics.NewGaugeVec(
-		&metrics.GaugeOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "pending_async_api_calls",
-			Help:           "Number of API calls currently pending in the async queue.",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"call_type"})
-
-	ResourceClaimCreatesTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "resourceclaim_creates_total",
-			Help:           "Number of ResourceClaims creation requests within scheduler",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"status"})
-
-	DRABindingConditionsAllocationsTotal = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "dra_bindingconditions_allocations_total",
-			Help:           "Number of allocations using devices with BindingConditions, counted per driver per scheduling attempt",
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"profile", "driver", "status"},
-	)
-
-	DRABindingConditionsPreBindDuration = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "dra_bindingconditions_wait_duration_seconds",
-			Help:           "Time in seconds spent waiting for BindingConditions to be satisfied during PreBind.",
-			Buckets:        metrics.ExponentialBuckets(0.1, 2, 14),
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"profile", "driver", "status"},
-	)
-
-	GetNodeHintDuration = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem: SchedulerSubsystem,
-			Name:      "get_node_hint_duration_seconds",
-			Help:      "Latency for getting a node hint.",
-			// Start with 0.01ms with the last bucket being [~200ms, Inf)
-			Buckets:        metrics.ExponentialBuckets(0.00001, 2, 12),
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"hinted", "profile"})
-
-	StoreScheduleResultsDuration = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem: SchedulerSubsystem,
-			Name:      "store_schedule_results_duration_seconds",
-			Help:      "Latency for getting a no.",
-			// Start with 0.01ms with the last bucket being [~200ms, Inf)
-			Buckets:        metrics.ExponentialBuckets(0.00001, 2, 12),
-			StabilityLevel: metrics.ALPHA,
-		},
-		[]string{"profile"})
-
-	// The below (podGroupScheduleAttempts, podGroupSchedulingLatency and PodGroupSchedulingAlgorithmLatency) are only available when the GenericWorkload feature gate is enabled.
-	podGroupScheduleAttempts = metrics.NewCounterVec(
-		&metrics.CounterOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "podgroup_schedule_attempts_total",
-			Help:           "Number of attempts to schedule pod group, by the result. 'unschedulable' means a pod group could not be scheduled, while 'error' means an internal scheduler problem.",
-			StabilityLevel: metrics.ALPHA,
-		}, []string{"result", "profile"})
-	podGroupSchedulingLatency = metrics.NewHistogramVec(
-		&metrics.HistogramOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "podgroup_scheduling_attempt_duration_seconds",
-			Help:           "Pod group scheduling attempt latency in seconds (scheduling algorithm + binding)",
-			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15), // TBD: Correct buckets
-			StabilityLevel: metrics.ALPHA,
-		}, []string{"result", "profile"})
-	PodGroupSchedulingAlgorithmLatency = metrics.NewHistogram(
-		&metrics.HistogramOpts{
-			Subsystem:      SchedulerSubsystem,
-			Name:           "podgroup_scheduling_algorithm_duration_seconds",
-			Help:           "Pod group scheduling algorithm latency in seconds",
-			Buckets:        metrics.ExponentialBuckets(0.001, 2, 15), // TBD: Correct buckets
-			StabilityLevel: metrics.ALPHA,
-		})
 
 	metricsList = []metrics.Registerable{
 		scheduleAttempts,
+		e2eSchedulingLatency,
 		schedulingLatency,
 		SchedulingAlgorithmLatency,
-		EventHandlingLatency,
 		PreemptionVictims,
 		PreemptionAttempts,
 		pendingPods,
-		PodSchedulingSLIDuration,
+		PodSchedulingDuration,
 		PodSchedulingAttempts,
-		PodScheduledAfterFlush,
 		FrameworkExtensionPointDuration,
 		PluginExecutionDuration,
 		SchedulerQueueIncomingPods,
+		SchedulerGoroutines,
 		Goroutines,
 		PermitWaitDuration,
 		CacheSize,
 		unschedulableReasons,
-		PluginEvaluationTotal,
-		BatchAttemptStats,
-		BatchCacheFlushed,
-		GetNodeHintDuration,
-		StoreScheduleResultsDuration,
 	}
+)
+
+var registerMetrics sync.Once
+
+// Register all metrics.
+func Register() {
+	// Register the metrics.
+	registerMetrics.Do(func() {
+		RegisterMetrics(metricsList...)
+		volumebindingmetrics.RegisterVolumeSchedulingMetrics()
+	})
 }
 
 // RegisterMetrics registers a list of metrics.
@@ -592,11 +247,6 @@ func BackoffPods() metrics.GaugeMetric {
 // UnschedulablePods returns the pending pods metrics with the label unschedulable
 func UnschedulablePods() metrics.GaugeMetric {
 	return pendingPods.With(metrics.Labels{"queue": "unschedulable"})
-}
-
-// GatedPods returns the pending pods metrics with the label gated
-func GatedPods() metrics.GaugeMetric {
-	return pendingPods.With(metrics.Labels{"queue": "gated"})
 }
 
 // SinceInSeconds gets the time since the specified start in seconds.

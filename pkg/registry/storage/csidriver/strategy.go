@@ -30,10 +30,6 @@ import (
 	"k8s.io/kubernetes/pkg/features"
 )
 
-const (
-	warningServiceAccountTokenInSecretsRecommended = "spec.serviceAccountTokenInSecrets is unset; if supported by this CSI driver, set to true to prevent possible logging of tokens in volume attributes"
-)
-
 // csiDriverStrategy implements behavior for CSIDriver objects
 type csiDriverStrategy struct {
 	runtime.ObjectTyper
@@ -54,15 +50,6 @@ func (csiDriverStrategy) PrepareForCreate(ctx context.Context, obj runtime.Objec
 	if !utilfeature.DefaultFeatureGate.Enabled(features.SELinuxMountReadWriteOncePod) {
 		csiDriver.Spec.SELinuxMount = nil
 	}
-	if !utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) {
-		csiDriver.Spec.NodeAllocatableUpdatePeriodSeconds = nil
-	}
-	if !utilfeature.DefaultFeatureGate.Enabled(features.CSIServiceAccountTokenSecrets) {
-		csiDriver.Spec.ServiceAccountTokenInSecrets = nil
-	}
-	if !utilfeature.DefaultFeatureGate.Enabled(features.VolumeLimitScaling) {
-		csiDriver.Spec.PreventPodSchedulingIfMissing = nil
-	}
 }
 
 func (csiDriverStrategy) Validate(ctx context.Context, obj runtime.Object) field.ErrorList {
@@ -73,17 +60,7 @@ func (csiDriverStrategy) Validate(ctx context.Context, obj runtime.Object) field
 
 // WarningsOnCreate returns warnings for the creation of the given object.
 func (csiDriverStrategy) WarningsOnCreate(ctx context.Context, obj runtime.Object) []string {
-	csiDriver := obj.(*storage.CSIDriver)
-	var warnings []string
-
-	// Warn if tokenRequests is configured but serviceAccountTokenInSecrets is not enabled
-	if utilfeature.DefaultFeatureGate.Enabled(features.CSIServiceAccountTokenSecrets) &&
-		len(csiDriver.Spec.TokenRequests) > 0 &&
-		csiDriver.Spec.ServiceAccountTokenInSecrets == nil {
-		warnings = append(warnings, warningServiceAccountTokenInSecretsRecommended)
-	}
-
-	return warnings
+	return nil
 }
 
 // Canonicalize normalizes the object after validation.
@@ -106,23 +83,10 @@ func (csiDriverStrategy) PrepareForUpdate(ctx context.Context, obj, old runtime.
 		newCSIDriver.Spec.SELinuxMount = nil
 	}
 
-	if oldCSIDriver.Spec.ServiceAccountTokenInSecrets == nil &&
-		!utilfeature.DefaultFeatureGate.Enabled(features.CSIServiceAccountTokenSecrets) {
-		newCSIDriver.Spec.ServiceAccountTokenInSecrets = nil
-	}
-
-	if oldCSIDriver.Spec.NodeAllocatableUpdatePeriodSeconds == nil &&
-		!utilfeature.DefaultFeatureGate.Enabled(features.MutableCSINodeAllocatableCount) {
-		newCSIDriver.Spec.NodeAllocatableUpdatePeriodSeconds = nil
-	}
-
-	if oldCSIDriver.Spec.PreventPodSchedulingIfMissing == nil &&
-		!utilfeature.DefaultFeatureGate.Enabled(features.VolumeLimitScaling) {
-		newCSIDriver.Spec.PreventPodSchedulingIfMissing = nil
-	}
-
-	// Any changes to the spec increment the generation number.
-	if !apiequality.Semantic.DeepEqual(oldCSIDriver.Spec, newCSIDriver.Spec) {
+	// Any changes to the mutable fields increment the generation number.
+	if !apiequality.Semantic.DeepEqual(oldCSIDriver.Spec.TokenRequests, newCSIDriver.Spec.TokenRequests) ||
+		!apiequality.Semantic.DeepEqual(oldCSIDriver.Spec.RequiresRepublish, newCSIDriver.Spec.RequiresRepublish) ||
+		!apiequality.Semantic.DeepEqual(oldCSIDriver.Spec.SELinuxMount, newCSIDriver.Spec.SELinuxMount) {
 		newCSIDriver.Generation = oldCSIDriver.Generation + 1
 	}
 }
@@ -135,20 +99,7 @@ func (csiDriverStrategy) ValidateUpdate(ctx context.Context, obj, old runtime.Ob
 
 // WarningsOnUpdate returns warnings for the given update.
 func (csiDriverStrategy) WarningsOnUpdate(ctx context.Context, obj, old runtime.Object) []string {
-	newCSIDriver := obj.(*storage.CSIDriver)
-	oldCSIDriver := old.(*storage.CSIDriver)
-
-	var warnings []string
-
-	// Warn if tokenRequests is being changed and serviceAccountTokenInSecrets is not enabled
-	if utilfeature.DefaultFeatureGate.Enabled(features.CSIServiceAccountTokenSecrets) &&
-		!apiequality.Semantic.DeepEqual(oldCSIDriver.Spec.TokenRequests, newCSIDriver.Spec.TokenRequests) &&
-		len(newCSIDriver.Spec.TokenRequests) > 0 &&
-		newCSIDriver.Spec.ServiceAccountTokenInSecrets == nil {
-		warnings = append(warnings, warningServiceAccountTokenInSecretsRecommended)
-	}
-
-	return warnings
+	return nil
 }
 
 func (csiDriverStrategy) AllowUnconditionalUpdate() bool {

@@ -23,10 +23,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/cli-runtime/pkg/resource"
 	"k8s.io/client-go/rest/fake"
 	"k8s.io/client-go/tools/clientcmd"
@@ -113,8 +110,7 @@ func TestUserCompletionFunc(t *testing.T) {
 
 func TestResourceTypeAndNameCompletionFuncOneArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceTypeAndNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{"pod"}, "b")
@@ -123,8 +119,7 @@ func TestResourceTypeAndNameCompletionFuncOneArg(t *testing.T) {
 
 func TestResourceTypeAndNameCompletionFuncRepeating(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceTypeAndNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{"pod", "bar"}, "")
@@ -134,8 +129,7 @@ func TestResourceTypeAndNameCompletionFuncRepeating(t *testing.T) {
 
 func TestResourceTypeAndNameCompletionFuncJointForm(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceTypeAndNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{}, "pod/b")
@@ -144,8 +138,7 @@ func TestResourceTypeAndNameCompletionFuncJointForm(t *testing.T) {
 
 func TestResourceTypeAndNameCompletionFuncJointFormRepeating(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceTypeAndNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{"pod/bar"}, "pod/")
@@ -155,8 +148,7 @@ func TestResourceTypeAndNameCompletionFuncJointFormRepeating(t *testing.T) {
 
 func TestSpecifiedResourceTypeAndNameCompletionFuncNoArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameCompletionFunc(tf, []string{"pod", "service", "statefulset"})
 	comps, directive := compFunc(cmd, []string{}, "s")
@@ -165,8 +157,7 @@ func TestSpecifiedResourceTypeAndNameCompletionFuncNoArgs(t *testing.T) {
 
 func TestSpecifiedResourceTypeAndNameCompletionFuncOneArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{"pod"}, "b")
@@ -175,8 +166,7 @@ func TestSpecifiedResourceTypeAndNameCompletionFuncOneArg(t *testing.T) {
 
 func TestSpecifiedResourceTypeAndNameCompletionFuncRepeating(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{"pod", "bar"}, "")
@@ -186,8 +176,7 @@ func TestSpecifiedResourceTypeAndNameCompletionFuncRepeating(t *testing.T) {
 
 func TestSpecifiedResourceTypeAndNameCompletionFuncJointFormOneArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{}, "pod/b")
@@ -196,8 +185,7 @@ func TestSpecifiedResourceTypeAndNameCompletionFuncJointFormOneArg(t *testing.T)
 
 func TestSpecifiedResourceTypeAndNameCompletionFuncJointFormRepeating(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{"pod/bar"}, "pod/")
@@ -206,8 +194,7 @@ func TestSpecifiedResourceTypeAndNameCompletionFuncJointFormRepeating(t *testing
 }
 func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncOneArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameNoRepeatCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{"pod"}, "b")
@@ -216,8 +203,7 @@ func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncOneArg(t *testing.T) 
 
 func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncMultiArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameNoRepeatCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{"pod", "bar"}, "")
@@ -227,8 +213,7 @@ func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncMultiArg(t *testing.T
 
 func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncJointFormOneArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameNoRepeatCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{}, "pod/b")
@@ -237,8 +222,7 @@ func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncJointFormOneArg(t *te
 
 func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncJointFormMultiArg(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := SpecifiedResourceTypeAndNameNoRepeatCompletionFunc(tf, []string{"pod"})
 	comps, directive := compFunc(cmd, []string{"pod/bar"}, "pod/")
@@ -248,8 +232,7 @@ func TestSpecifiedResourceTypeAndNameCompletionNoRepeatFuncJointFormMultiArg(t *
 
 func TestResourceNameCompletionFuncNoArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceNameCompletionFunc(tf, "pod")
 	comps, directive := compFunc(cmd, []string{}, "b")
@@ -258,8 +241,7 @@ func TestResourceNameCompletionFuncNoArgs(t *testing.T) {
 
 func TestResourceNameCompletionFuncTooManyArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceNameCompletionFunc(tf, "pod")
 	comps, directive := compFunc(cmd, []string{"pod-name"}, "")
@@ -268,8 +250,7 @@ func TestResourceNameCompletionFuncTooManyArgs(t *testing.T) {
 
 func TestResourceNameCompletionFuncJointFormNoArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := ResourceNameCompletionFunc(tf, "pod")
 	comps, directive := compFunc(cmd, []string{}, "pod/b")
@@ -279,8 +260,7 @@ func TestResourceNameCompletionFuncJointFormNoArgs(t *testing.T) {
 
 func TestPodResourceNameCompletionFuncNoArgsPodName(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := PodResourceNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{}, "b")
@@ -289,8 +269,7 @@ func TestPodResourceNameCompletionFuncNoArgsPodName(t *testing.T) {
 
 func TestPodResourceNameCompletionFuncNoArgsResources(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := PodResourceNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{}, "d")
@@ -301,8 +280,7 @@ func TestPodResourceNameCompletionFuncNoArgsResources(t *testing.T) {
 
 func TestPodResourceNameCompletionFuncTooManyArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := PodResourceNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{"pod-name"}, "")
@@ -311,8 +289,7 @@ func TestPodResourceNameCompletionFuncTooManyArgs(t *testing.T) {
 
 func TestPodResourceNameCompletionFuncJointFormNoArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := PodResourceNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{}, "pod/b")
@@ -322,269 +299,59 @@ func TestPodResourceNameCompletionFuncJointFormNoArgs(t *testing.T) {
 
 func TestPodResourceNameCompletionFuncJointFormTooManyArgs(t *testing.T) {
 	tf, cmd := prepareCompletionTest()
-	pods, _, _ := cmdtesting.TestData()
-	addResourceToFactory(tf, pods)
+	addPodsToFactory(tf)
 
 	compFunc := PodResourceNameCompletionFunc(tf)
 	comps, directive := compFunc(cmd, []string{"pod/name"}, "pod/b")
 	checkCompletion(t, comps, []string{}, directive, cobra.ShellCompDirectiveNoFileComp)
 }
 
-func TestResourceAndContainerNameCompletionFunc(t *testing.T) {
-	barPod := getTestPod()
+func TestPodResourceNameAndContainerCompletionFuncNoArgsPodName(t *testing.T) {
+	tf, cmd := prepareCompletionTest()
+	addPodsToFactory(tf)
 
-	testCases := []struct {
-		name              string
-		args              []string
-		toComplete        string
-		expectedComps     []string
-		expectedDirective cobra.ShellCompDirective
-	}{
-		{
-			name:              "no args pod name",
-			args:              []string{},
-			toComplete:        "b",
-			expectedComps:     []string{"bar"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "no args resources",
-			args:              []string{},
-			toComplete:        "s",
-			expectedComps:     []string{"services/", "statefulsets/"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveNoSpace,
-		},
-		{
-			name:              "joint form no args",
-			args:              []string{},
-			toComplete:        "pod/b",
-			expectedComps:     []string{"pod/bar"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "joint form too many args",
-			args:              []string{"pod/pod-name", "container-name"},
-			toComplete:        "",
-			expectedComps:     []string{},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete all containers' names",
-			args:              []string{"bar"},
-			toComplete:        "",
-			expectedComps:     []string{"bar", "foo"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete specific container name",
-			args:              []string{"bar"},
-			toComplete:        "b",
-			expectedComps:     []string{"bar"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tf, cmd := prepareCompletionTest()
-			addResourceToFactory(tf, barPod)
-			compFunc := PodResourceNameAndContainerCompletionFunc(tf)
-			comps, directive := compFunc(cmd, tc.args, tc.toComplete)
-			checkCompletion(t, comps, tc.expectedComps, directive, tc.expectedDirective)
-		})
-	}
+	compFunc := PodResourceNameAndContainerCompletionFunc(tf)
+	comps, directive := compFunc(cmd, []string{}, "b")
+	checkCompletion(t, comps, []string{"bar"}, directive, cobra.ShellCompDirectiveNoFileComp)
 }
 
-func TestResourceAndPortCompletionFunc(t *testing.T) {
-	barPod := getTestPod()
-	bazService := getTestService()
+func TestPodResourceNameAndContainerCompletionFuncNoArgsResources(t *testing.T) {
+	tf, cmd := prepareCompletionTest()
+	addPodsToFactory(tf)
 
-	testCases := []struct {
-		name              string
-		obj               runtime.Object
-		args              []string
-		toComplete        string
-		expectedComps     []string
-		expectedDirective cobra.ShellCompDirective
-	}{
-		{
-			name:              "no args pod name",
-			obj:               barPod,
-			args:              []string{},
-			toComplete:        "b",
-			expectedComps:     []string{"bar"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "no args resources",
-			obj:               barPod,
-			args:              []string{},
-			toComplete:        "s",
-			expectedComps:     []string{"services/", "statefulsets/"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp | cobra.ShellCompDirectiveNoSpace,
-		},
-		{
-			name:              "too many args",
-			obj:               barPod,
-			args:              []string{"pod-name", "port-number"},
-			toComplete:        "",
-			expectedComps:     []string{},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "joint from no args",
-			obj:               barPod,
-			args:              []string{},
-			toComplete:        "pod/b",
-			expectedComps:     []string{"pod/bar"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "joint from too many args",
-			obj:               barPod,
-			args:              []string{"pod/pod-name", "port-number"},
-			toComplete:        "",
-			expectedComps:     []string{},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete container port with default exposed port",
-			obj:               barPod,
-			args:              []string{"bar"},
-			toComplete:        "",
-			expectedComps:     []string{"80:80", "81:81"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete container port with custom exposed port",
-			obj:               barPod,
-			args:              []string{"bar"},
-			toComplete:        "90",
-			expectedComps:     []string{"90:80", "90:81"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete service port with default exposed port",
-			obj:               bazService,
-			args:              []string{"service/baz"},
-			toComplete:        "",
-			expectedComps:     []string{"8080:8080", "8081:8081"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete container port with custom exposed port",
-			obj:               bazService,
-			args:              []string{"service/baz"},
-			toComplete:        "9090",
-			expectedComps:     []string{"9090:8080", "9090:8081"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-	}
+	compFunc := PodResourceNameAndContainerCompletionFunc(tf)
+	comps, directive := compFunc(cmd, []string{}, "s")
+	checkCompletion(
+		t, comps, []string{"services/", "statefulsets/"},
+		directive, cobra.ShellCompDirectiveNoFileComp|cobra.ShellCompDirectiveNoSpace)
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tf, cmd := prepareCompletionTest()
-			addResourceToFactory(tf, tc.obj)
-			compFunc := ResourceAndPortCompletionFunc(tf)
-			comps, directive := compFunc(cmd, tc.args, tc.toComplete)
-			checkCompletion(t, comps, tc.expectedComps, directive, tc.expectedDirective)
-		})
-	}
 }
 
-func TestResourceTypeAndNameCompletionFuncResourceList(t *testing.T) {
-	// Set up a fake discovery client with some API resources
-	dc := cmdtesting.NewFakeCachedDiscoveryClient()
-	dc.PreferredResources = []*metav1.APIResourceList{
-		{
-			GroupVersion: "v1",
-			APIResources: []metav1.APIResource{
-				{
-					Name:       "pods",
-					Namespaced: true,
-					Kind:       "Pod",
-					Verbs:      []string{"get", "list"},
-				},
-				{
-					Name:       "services",
-					Namespaced: true,
-					Kind:       "Service",
-					Verbs:      []string{"get", "list"},
-				},
-				{
-					Name:       "secrets",
-					Namespaced: true,
-					Kind:       "Secret",
-					Verbs:      []string{"get", "list"},
-				},
-			},
-		},
-		{
-			GroupVersion: "apps/v1",
-			APIResources: []metav1.APIResource{
-				{
-					Name:       "deployments",
-					Namespaced: true,
-					Kind:       "Deployment",
-					Verbs:      []string{"get", "list"},
-				},
-			},
-		},
-	}
+func TestPodResourceNameAndContainerCompletionFuncTooManyArgs(t *testing.T) {
+	tf, cmd := prepareCompletionTest()
+	addPodsToFactory(tf)
 
-	testCases := []struct {
-		name              string
-		args              []string
-		toComplete        string
-		expectedComps     []string
-		expectedDirective cobra.ShellCompDirective
-	}{
-		{
-			name:              "complete resources starting with 's'",
-			args:              []string{},
-			toComplete:        "s",
-			expectedComps:     []string{"secrets", "services"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete resources starting with 'p'",
-			args:              []string{},
-			toComplete:        "p",
-			expectedComps:     []string{"pods"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete resources starting with 'd'",
-			args:              []string{},
-			toComplete:        "d",
-			expectedComps:     []string{"deployments.apps"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "complete all resources with empty string",
-			args:              []string{},
-			toComplete:        "",
-			expectedComps:     []string{"deployments.apps", "pods", "secrets", "services"},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-		{
-			name:              "no matches",
-			args:              []string{},
-			toComplete:        "xyz",
-			expectedComps:     []string{},
-			expectedDirective: cobra.ShellCompDirectiveNoFileComp,
-		},
-	}
+	compFunc := PodResourceNameAndContainerCompletionFunc(tf)
+	comps, directive := compFunc(cmd, []string{"pod-name", "container-name"}, "")
+	checkCompletion(t, comps, []string{}, directive, cobra.ShellCompDirectiveNoFileComp)
+}
 
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			tf, cmd := prepareCompletionTest()
-			tf.WithDiscoveryClient(dc)
-			compFunc := ResourceTypeAndNameCompletionFunc(tf)
-			comps, directive := compFunc(cmd, tc.args, tc.toComplete)
-			checkCompletion(t, comps, tc.expectedComps, directive, tc.expectedDirective)
-		})
-	}
+func TestPodResourceNameAndContainerCompletionFuncJointFormNoArgs(t *testing.T) {
+	tf, cmd := prepareCompletionTest()
+	addPodsToFactory(tf)
+
+	compFunc := PodResourceNameAndContainerCompletionFunc(tf)
+	comps, directive := compFunc(cmd, []string{}, "pod/b")
+	checkCompletion(t, comps, []string{"pod/bar"}, directive, cobra.ShellCompDirectiveNoFileComp)
+}
+
+func TestPodResourceNameAndContainerCompletionFuncJointFormTooManyArgs(t *testing.T) {
+	tf, cmd := prepareCompletionTest()
+	addPodsToFactory(tf)
+
+	compFunc := PodResourceNameAndContainerCompletionFunc(tf)
+	comps, directive := compFunc(cmd, []string{"pod/pod-name", "container-name"}, "")
+	checkCompletion(t, comps, []string{}, directive, cobra.ShellCompDirectiveNoFileComp)
 }
 
 func setMockFactory(config api.Config) {
@@ -597,16 +364,17 @@ func prepareCompletionTest() (*cmdtesting.TestFactory, *cobra.Command) {
 	tf := cmdtesting.NewTestFactory().WithNamespace("test")
 	defer tf.Cleanup()
 
-	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+	streams, _, _, _ := genericclioptions.NewTestIOStreams()
 	cmd := get.NewCmdGet("kubectl", tf, streams)
 	return tf, cmd
 }
 
-func addResourceToFactory(tf *cmdtesting.TestFactory, obj runtime.Object) {
+func addPodsToFactory(tf *cmdtesting.TestFactory) {
+	pods, _, _ := cmdtesting.TestData()
 	codec := scheme.Codecs.LegacyCodec(scheme.Scheme.PrioritizedVersionsAllGroups()...)
 	tf.UnstructuredClient = &fake.RESTClient{
 		NegotiatedSerializer: resource.UnstructuredPlusDefaultContentConfig().NegotiatedSerializer,
-		Resp:                 &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, obj)},
+		Resp:                 &http.Response{StatusCode: http.StatusOK, Header: cmdtesting.DefaultHeader(), Body: cmdtesting.ObjBody(codec, pods)},
 	}
 }
 
@@ -627,45 +395,5 @@ func checkCompletion(t *testing.T, comps, expectedComps []string, directive, exp
 			t.Errorf("expected completions\n%v\nbut got\n%v", expectedComps, comps)
 			break
 		}
-	}
-}
-
-func getTestPod() *corev1.Pod {
-	return &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Name: "bar", Namespace: "test", ResourceVersion: "11"},
-		Spec: corev1.PodSpec{
-			Containers: []corev1.Container{
-				{
-					Name: "bar",
-					Ports: []corev1.ContainerPort{
-						{
-							ContainerPort: 80,
-						},
-						{
-							ContainerPort: 81,
-						},
-					},
-				},
-				{
-					Name: "foo",
-				},
-			},
-		},
-	}
-}
-
-func getTestService() *corev1.Service {
-	return &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: "baz", Namespace: "test", ResourceVersion: "12"},
-		Spec: corev1.ServiceSpec{
-			Ports: []corev1.ServicePort{
-				{
-					Port: 8080,
-				},
-				{
-					Port: 8081,
-				},
-			},
-		},
 	}
 }

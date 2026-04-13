@@ -24,11 +24,12 @@ import (
 	"context"
 	"fmt"
 	"reflect"
-	"sync"
 	"time"
 
+	"k8s.io/klog/v2"
+
 	apps "k8s.io/api/apps/v1"
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -45,7 +46,6 @@ import (
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
-	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/deployment/util"
 )
@@ -83,8 +83,6 @@ type DeploymentController struct {
 	rsLister appslisters.ReplicaSetLister
 	// podLister can list/get pods from the shared informer's store
 	podLister corelisters.PodLister
-	// podIndexer allows looking up pods by ControllerRef UID
-	podIndexer cache.Indexer
 
 	// dListerSynced returns true if the Deployment store has been synced at least once.
 	// Added as a member to the struct to allow injection for testing.
@@ -97,23 +95,18 @@ type DeploymentController struct {
 	podListerSynced cache.InformerSynced
 
 	// Deployments that need to be synced
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 }
 
 // NewDeploymentController creates a new DeploymentController.
-func NewDeploymentController(ctx context.Context, dInformer appsinformers.DeploymentInformer, rsInformer appsinformers.ReplicaSetInformer, podInformer coreinformers.PodInformer, client clientset.Interface) (*DeploymentController, error) {
-	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
-	logger := klog.FromContext(ctx)
+func NewDeploymentController(dInformer appsinformers.DeploymentInformer, rsInformer appsinformers.ReplicaSetInformer, podInformer coreinformers.PodInformer, client clientset.Interface) (*DeploymentController, error) {
+	eventBroadcaster := record.NewBroadcaster()
+
 	dc := &DeploymentController{
 		client:           client,
 		eventBroadcaster: eventBroadcaster,
 		eventRecorder:    eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "deployment-controller"}),
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "deployment",
-			},
-		),
+		queue:            workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "deployment"),
 	}
 	dc.rsControl = controller.RealRSControl{
 		KubeClient: client,
@@ -121,32 +114,18 @@ func NewDeploymentController(ctx context.Context, dInformer appsinformers.Deploy
 	}
 
 	dInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			dc.addDeployment(logger, obj)
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			dc.updateDeployment(logger, oldObj, newObj)
-		},
+		AddFunc:    dc.addDeployment,
+		UpdateFunc: dc.updateDeployment,
 		// This will enter the sync loop and no-op, because the deployment has been deleted from the store.
-		DeleteFunc: func(obj interface{}) {
-			dc.deleteDeployment(logger, obj)
-		},
+		DeleteFunc: dc.deleteDeployment,
 	})
 	rsInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			dc.addReplicaSet(logger, obj)
-		},
-		UpdateFunc: func(oldObj, newObj interface{}) {
-			dc.updateReplicaSet(logger, oldObj, newObj)
-		},
-		DeleteFunc: func(obj interface{}) {
-			dc.deleteReplicaSet(logger, obj)
-		},
+		AddFunc:    dc.addReplicaSet,
+		UpdateFunc: dc.updateReplicaSet,
+		DeleteFunc: dc.deleteReplicaSet,
 	})
 	podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-		DeleteFunc: func(obj interface{}) {
-			dc.deletePod(logger, obj)
-		},
+		DeleteFunc: dc.deletePod,
 	})
 
 	dc.syncHandler = dc.syncDeployment
@@ -158,12 +137,6 @@ func NewDeploymentController(ctx context.Context, dInformer appsinformers.Deploy
 	dc.dListerSynced = dInformer.Informer().HasSynced
 	dc.rsListerSynced = rsInformer.Informer().HasSynced
 	dc.podListerSynced = podInformer.Informer().HasSynced
-
-	if err := controller.AddPodControllerIndexer(podInformer.Informer()); err != nil {
-		return nil, fmt.Errorf("adding Pod controller UID indexer: %w", err)
-	}
-	dc.podIndexer = podInformer.Informer().GetIndexer()
-
 	return dc, nil
 }
 
@@ -172,46 +145,40 @@ func (dc *DeploymentController) Run(ctx context.Context, workers int) {
 	defer utilruntime.HandleCrash()
 
 	// Start events processing pipeline.
-	dc.eventBroadcaster.StartStructuredLogging(3)
+	dc.eventBroadcaster.StartStructuredLogging(0)
 	dc.eventBroadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: dc.client.CoreV1().Events("")})
 	defer dc.eventBroadcaster.Shutdown()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting controller", "controller", "deployment")
+	defer dc.queue.ShutDown()
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down controller", "controller", "deployment")
-		dc.queue.ShutDown()
-		wg.Wait()
-	}()
+	klog.InfoS("Starting controller", "controller", "deployment")
+	defer klog.InfoS("Shutting down controller", "controller", "deployment")
 
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, dc.dListerSynced, dc.rsListerSynced, dc.podListerSynced) {
+	if !cache.WaitForNamedCacheSync("deployment", ctx.Done(), dc.dListerSynced, dc.rsListerSynced, dc.podListerSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, dc.worker, time.Second)
-		})
+		go wait.UntilWithContext(ctx, dc.worker, time.Second)
 	}
+
 	<-ctx.Done()
 }
 
-func (dc *DeploymentController) addDeployment(logger klog.Logger, obj interface{}) {
+func (dc *DeploymentController) addDeployment(obj interface{}) {
 	d := obj.(*apps.Deployment)
-	logger.V(4).Info("Adding deployment", "deployment", klog.KObj(d))
+	klog.V(4).InfoS("Adding deployment", "deployment", klog.KObj(d))
 	dc.enqueueDeployment(d)
 }
 
-func (dc *DeploymentController) updateDeployment(logger klog.Logger, old, cur interface{}) {
+func (dc *DeploymentController) updateDeployment(old, cur interface{}) {
 	oldD := old.(*apps.Deployment)
 	curD := cur.(*apps.Deployment)
-	logger.V(4).Info("Updating deployment", "deployment", klog.KObj(oldD))
+	klog.V(4).InfoS("Updating deployment", "deployment", klog.KObj(oldD))
 	dc.enqueueDeployment(curD)
 }
 
-func (dc *DeploymentController) deleteDeployment(logger klog.Logger, obj interface{}) {
+func (dc *DeploymentController) deleteDeployment(obj interface{}) {
 	d, ok := obj.(*apps.Deployment)
 	if !ok {
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
@@ -225,38 +192,39 @@ func (dc *DeploymentController) deleteDeployment(logger klog.Logger, obj interfa
 			return
 		}
 	}
-	logger.V(4).Info("Deleting deployment", "deployment", klog.KObj(d))
+	klog.V(4).InfoS("Deleting deployment", "deployment", klog.KObj(d))
 	dc.enqueueDeployment(d)
 }
 
 // addReplicaSet enqueues the deployment that manages a ReplicaSet when the ReplicaSet is created.
-func (dc *DeploymentController) addReplicaSet(logger klog.Logger, obj interface{}) {
+func (dc *DeploymentController) addReplicaSet(obj interface{}) {
 	rs := obj.(*apps.ReplicaSet)
 
 	if rs.DeletionTimestamp != nil {
 		// On a restart of the controller manager, it's possible for an object to
 		// show up in a state that is already pending deletion.
-		dc.deleteReplicaSet(logger, rs)
+		dc.deleteReplicaSet(rs)
 		return
 	}
+
 	// If it has a ControllerRef, that's all that matters.
 	if controllerRef := metav1.GetControllerOf(rs); controllerRef != nil {
 		d := dc.resolveControllerRef(rs.Namespace, controllerRef)
 		if d == nil {
 			return
 		}
-		logger.V(4).Info("ReplicaSet added", "replicaSet", klog.KObj(rs))
+		klog.V(4).InfoS("ReplicaSet added", "replicaSet", klog.KObj(rs))
 		dc.enqueueDeployment(d)
 		return
 	}
 
 	// Otherwise, it's an orphan. Get a list of all matching Deployments and sync
 	// them to see if anyone wants to adopt it.
-	ds := dc.getDeploymentsForReplicaSet(logger, rs)
+	ds := dc.getDeploymentsForReplicaSet(rs)
 	if len(ds) == 0 {
 		return
 	}
-	logger.V(4).Info("Orphan ReplicaSet added", "replicaSet", klog.KObj(rs))
+	klog.V(4).InfoS("Orphan ReplicaSet added", "replicaSet", klog.KObj(rs))
 	for _, d := range ds {
 		dc.enqueueDeployment(d)
 	}
@@ -264,7 +232,7 @@ func (dc *DeploymentController) addReplicaSet(logger klog.Logger, obj interface{
 
 // getDeploymentsForReplicaSet returns a list of Deployments that potentially
 // match a ReplicaSet.
-func (dc *DeploymentController) getDeploymentsForReplicaSet(logger klog.Logger, rs *apps.ReplicaSet) []*apps.Deployment {
+func (dc *DeploymentController) getDeploymentsForReplicaSet(rs *apps.ReplicaSet) []*apps.Deployment {
 	deployments, err := util.GetDeploymentsForReplicaSet(dc.dLister, rs)
 	if err != nil || len(deployments) == 0 {
 		return nil
@@ -276,7 +244,7 @@ func (dc *DeploymentController) getDeploymentsForReplicaSet(logger klog.Logger, 
 	if len(deployments) > 1 {
 		// ControllerRef will ensure we don't do anything crazy, but more than one
 		// item in this list nevertheless constitutes user error.
-		logger.V(4).Info("user error! more than one deployment is selecting replica set",
+		klog.V(4).InfoS("user error! more than one deployment is selecting replica set",
 			"replicaSet", klog.KObj(rs), "labels", rs.Labels, "deployment", klog.KObj(deployments[0]))
 	}
 	return deployments
@@ -286,7 +254,7 @@ func (dc *DeploymentController) getDeploymentsForReplicaSet(logger klog.Logger, 
 // is updated and wake them up. If the anything of the ReplicaSets have changed, we need to
 // awaken both the old and new deployments. old and cur must be *apps.ReplicaSet
 // types.
-func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur interface{}) {
+func (dc *DeploymentController) updateReplicaSet(old, cur interface{}) {
 	curRS := cur.(*apps.ReplicaSet)
 	oldRS := old.(*apps.ReplicaSet)
 	if curRS.ResourceVersion == oldRS.ResourceVersion {
@@ -304,13 +272,14 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 			dc.enqueueDeployment(d)
 		}
 	}
+
 	// If it has a ControllerRef, that's all that matters.
 	if curControllerRef != nil {
 		d := dc.resolveControllerRef(curRS.Namespace, curControllerRef)
 		if d == nil {
 			return
 		}
-		logger.V(4).Info("ReplicaSet updated", "replicaSet", klog.KObj(curRS))
+		klog.V(4).InfoS("ReplicaSet updated", "replicaSet", klog.KObj(curRS))
 		dc.enqueueDeployment(d)
 		return
 	}
@@ -319,11 +288,11 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 	// to see if anyone wants to adopt it now.
 	labelChanged := !reflect.DeepEqual(curRS.Labels, oldRS.Labels)
 	if labelChanged || controllerRefChanged {
-		ds := dc.getDeploymentsForReplicaSet(logger, curRS)
+		ds := dc.getDeploymentsForReplicaSet(curRS)
 		if len(ds) == 0 {
 			return
 		}
-		logger.V(4).Info("Orphan ReplicaSet updated", "replicaSet", klog.KObj(curRS))
+		klog.V(4).InfoS("Orphan ReplicaSet updated", "replicaSet", klog.KObj(curRS))
 		for _, d := range ds {
 			dc.enqueueDeployment(d)
 		}
@@ -333,7 +302,7 @@ func (dc *DeploymentController) updateReplicaSet(logger klog.Logger, old, cur in
 // deleteReplicaSet enqueues the deployment that manages a ReplicaSet when
 // the ReplicaSet is deleted. obj could be an *apps.ReplicaSet, or
 // a DeletionFinalStateUnknown marker item.
-func (dc *DeploymentController) deleteReplicaSet(logger klog.Logger, obj interface{}) {
+func (dc *DeploymentController) deleteReplicaSet(obj interface{}) {
 	rs, ok := obj.(*apps.ReplicaSet)
 
 	// When a delete is dropped, the relist will notice a pod in the store not
@@ -362,12 +331,12 @@ func (dc *DeploymentController) deleteReplicaSet(logger klog.Logger, obj interfa
 	if d == nil {
 		return
 	}
-	logger.V(4).Info("ReplicaSet deleted", "replicaSet", klog.KObj(rs))
+	klog.V(4).InfoS("ReplicaSet deleted", "replicaSet", klog.KObj(rs))
 	dc.enqueueDeployment(d)
 }
 
 // deletePod will enqueue a Recreate Deployment once all of its pods have stopped running.
-func (dc *DeploymentController) deletePod(logger klog.Logger, obj interface{}) {
+func (dc *DeploymentController) deletePod(obj interface{}) {
 	pod, ok := obj.(*v1.Pod)
 
 	// When a delete is dropped, the relist will notice a pod in the store not
@@ -386,12 +355,8 @@ func (dc *DeploymentController) deletePod(logger klog.Logger, obj interface{}) {
 			return
 		}
 	}
-	d := dc.getDeploymentForPod(logger, pod)
-	if d == nil {
-		return
-	}
-	logger.V(4).Info("Pod deleted", "pod", klog.KObj(pod))
-	if d.Spec.Strategy.Type == apps.RecreateDeploymentStrategyType {
+	klog.V(4).InfoS("Pod deleted", "pod", klog.KObj(pod))
+	if d := dc.getDeploymentForPod(pod); d != nil && d.Spec.Strategy.Type == apps.RecreateDeploymentStrategyType {
 		// Sync if this Deployment now has no more Pods.
 		rsList, err := util.ListReplicaSets(d, util.RsListFromClient(dc.client.AppsV1()))
 		if err != nil {
@@ -443,7 +408,7 @@ func (dc *DeploymentController) enqueueAfter(deployment *apps.Deployment, after 
 }
 
 // getDeploymentForPod returns the deployment managing the given Pod.
-func (dc *DeploymentController) getDeploymentForPod(logger klog.Logger, pod *v1.Pod) *apps.Deployment {
+func (dc *DeploymentController) getDeploymentForPod(pod *v1.Pod) *apps.Deployment {
 	// Find the owning replica set
 	var rs *apps.ReplicaSet
 	var err error
@@ -458,7 +423,7 @@ func (dc *DeploymentController) getDeploymentForPod(logger klog.Logger, pod *v1.
 	}
 	rs, err = dc.rsLister.ReplicaSets(pod.Namespace).Get(controllerRef.Name)
 	if err != nil || rs.UID != controllerRef.UID {
-		logger.V(4).Info("Cannot get replicaset for pod", "ownerReference", controllerRef.Name, "pod", klog.KObj(pod), "err", err)
+		klog.V(4).InfoS("Cannot get replicaset for pod", "ownerReference", controllerRef.Name, "pod", klog.KObj(pod), "err", err)
 		return nil
 	}
 
@@ -505,31 +470,31 @@ func (dc *DeploymentController) processNextWorkItem(ctx context.Context) bool {
 	}
 	defer dc.queue.Done(key)
 
-	err := dc.syncHandler(ctx, key)
-	dc.handleErr(ctx, err, key)
+	err := dc.syncHandler(ctx, key.(string))
+	dc.handleErr(err, key)
 
 	return true
 }
 
-func (dc *DeploymentController) handleErr(ctx context.Context, err error, key string) {
-	logger := klog.FromContext(ctx)
+func (dc *DeploymentController) handleErr(err error, key interface{}) {
 	if err == nil || errors.HasStatusCause(err, v1.NamespaceTerminatingCause) {
 		dc.queue.Forget(key)
 		return
 	}
-	ns, name, keyErr := cache.SplitMetaNamespaceKey(key)
+
+	ns, name, keyErr := cache.SplitMetaNamespaceKey(key.(string))
 	if keyErr != nil {
-		logger.Error(err, "Failed to split meta namespace cache key", "cacheKey", key)
+		klog.ErrorS(err, "Failed to split meta namespace cache key", "cacheKey", key)
 	}
 
 	if dc.queue.NumRequeues(key) < maxRetries {
-		logger.V(2).Info("Error syncing deployment", "deployment", klog.KRef(ns, name), "err", err)
+		klog.V(2).InfoS("Error syncing deployment", "deployment", klog.KRef(ns, name), "err", err)
 		dc.queue.AddRateLimited(key)
 		return
 	}
 
 	utilruntime.HandleError(err)
-	logger.V(2).Info("Dropping deployment out of the queue", "deployment", klog.KRef(ns, name), "err", err)
+	klog.V(2).InfoS("Dropping deployment out of the queue", "deployment", klog.KRef(ns, name), "err", err)
 	dc.queue.Forget(key)
 }
 
@@ -570,16 +535,31 @@ func (dc *DeploymentController) getReplicaSetsForDeployment(ctx context.Context,
 // NOTE: The pod pointers returned by this method point the pod objects in the cache and thus
 // shouldn't be modified in any way.
 func (dc *DeploymentController) getPodMapForDeployment(d *apps.Deployment, rsList []*apps.ReplicaSet) (map[types.UID][]*v1.Pod, error) {
+	// Get all Pods that potentially belong to this Deployment.
+	selector, err := metav1.LabelSelectorAsSelector(d.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	pods, err := dc.podLister.Pods(d.Namespace).List(selector)
+	if err != nil {
+		return nil, err
+	}
 	// Group Pods by their controller (if it's in rsList).
 	podMap := make(map[types.UID][]*v1.Pod, len(rsList))
-
 	for _, rs := range rsList {
-		// list all pods managed by this ReplicaSet using the pod indexer
-		pods, err := controller.FilterPodsByOwner(dc.podIndexer, &rs.ObjectMeta, "ReplicaSet", false)
-		if err != nil {
-			return nil, err
+		podMap[rs.UID] = []*v1.Pod{}
+	}
+	for _, pod := range pods {
+		// Do not ignore inactive Pods because Recreate Deployments need to verify that no
+		// Pods from older versions are running before spinning up new Pods.
+		controllerRef := metav1.GetControllerOf(pod)
+		if controllerRef == nil {
+			continue
 		}
-		podMap[rs.UID] = pods
+		// Only append if we care about this UID.
+		if _, ok := podMap[controllerRef.UID]; ok {
+			podMap[controllerRef.UID] = append(podMap[controllerRef.UID], pod)
+		}
 	}
 	return podMap, nil
 }
@@ -587,22 +567,21 @@ func (dc *DeploymentController) getPodMapForDeployment(d *apps.Deployment, rsLis
 // syncDeployment will sync the deployment with the given key.
 // This function is not meant to be invoked concurrently with the same key.
 func (dc *DeploymentController) syncDeployment(ctx context.Context, key string) error {
-	logger := klog.FromContext(ctx)
 	namespace, name, err := cache.SplitMetaNamespaceKey(key)
 	if err != nil {
-		logger.Error(err, "Failed to split meta namespace cache key", "cacheKey", key)
+		klog.ErrorS(err, "Failed to split meta namespace cache key", "cacheKey", key)
 		return err
 	}
 
 	startTime := time.Now()
-	logger.V(4).Info("Started syncing deployment", "deployment", klog.KRef(namespace, name), "startTime", startTime)
+	klog.V(4).InfoS("Started syncing deployment", "deployment", klog.KRef(namespace, name), "startTime", startTime)
 	defer func() {
-		logger.V(4).Info("Finished syncing deployment", "deployment", klog.KRef(namespace, name), "duration", time.Since(startTime))
+		klog.V(4).InfoS("Finished syncing deployment", "deployment", klog.KRef(namespace, name), "duration", time.Since(startTime))
 	}()
 
 	deployment, err := dc.dLister.Deployments(namespace).Get(name)
 	if errors.IsNotFound(err) {
-		logger.V(2).Info("Deployment has been deleted", "deployment", klog.KRef(namespace, name))
+		klog.V(2).InfoS("Deployment has been deleted", "deployment", klog.KRef(namespace, name))
 		return nil
 	}
 	if err != nil {

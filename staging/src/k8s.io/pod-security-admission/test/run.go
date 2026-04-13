@@ -37,8 +37,8 @@ import (
 )
 
 const (
-	newestMinorVersionToTest            = 35
-	podOSBasedRestrictionEnabledVersion = 29
+	newestMinorVersionToTest            = 25
+	podOSBasedRestrictionEnabledVersion = 25
 )
 
 // Options hold configuration for running integration tests against an existing server.
@@ -52,10 +52,6 @@ type Options struct {
 	// This is used to skip failure cases for negative tests of data in alpha/beta fields.
 	// If unset, all testcases are run.
 	Features featuregate.FeatureGate
-
-	// EmulationVersion optionally indicates a different minor version is being emulated.
-	// This can lower the effective "latest" version.
-	EmulationVersion *api.Version
 
 	// CreateNamespace is an optional stub for creating a namespace with the given name and labels.
 	// Returning an error fails the test.
@@ -198,7 +194,7 @@ func Run(t *testing.T, opts Options) {
 	if len(opts.Checks) == 0 {
 		opts.Checks = policy.DefaultChecks()
 	}
-	_, err = policy.NewEvaluator(opts.Checks, opts.EmulationVersion)
+	_, err = policy.NewEvaluator(opts.Checks)
 	if err != nil {
 		t.Fatalf("invalid checks: %v", err)
 	}
@@ -270,9 +266,8 @@ func Run(t *testing.T, opts Options) {
 			}
 
 			// create controller
-			createController := func(t *testing.T, i int, pod *corev1.Pod, expectSuccess bool, expectError bool, expectErrorSubstring string) {
+			createController := func(t *testing.T, i int, pod *corev1.Pod, expectSuccess bool, expectErrorSubstring string) {
 				t.Helper()
-
 				// avoid mutating original pod fixture
 				pod = pod.DeepCopy()
 				if pod.Labels == nil {
@@ -293,45 +288,30 @@ func Run(t *testing.T, opts Options) {
 					},
 				}
 				_, err := client.AppsV1().Deployments(ns).Create(context.Background(), deployment, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
-
-				failureText := ""
-				switch {
-				case expectSuccess && expectError:
-					t.Error("invalid test combination, cannot expectSuccess and expectError")
+				if err != nil {
+					t.Errorf("%d: unexpected error creating controller with %s: %v", i, toJSON(pod), err)
 					return
-				case expectError:
-					if err == nil {
-						t.Errorf("%d: expected error creating controller with %s, got none", i, toJSON(pod))
-						return
-					}
-					failureText = err.Error()
-				default:
-					if err != nil {
-						t.Errorf("%d: unexpected error creating controller with %s: %v", i, toJSON(pod), err)
-						return
-					}
-					failureText = strings.Join(warningHandler.FlushWarnings(), "; ")
 				}
-
+				warningText := strings.Join(warningHandler.FlushWarnings(), "; ")
 				if !expectSuccess {
-					if len(failureText) == 0 {
+					if len(warningText) == 0 {
 						t.Errorf("%d: expected warnings creating %s, got none", i, toJSON(pod))
 						return
 					}
-					if strings.Contains(failureText, policy.UnknownForbiddenReason) {
-						t.Errorf("%d: unexpected unknown forbidden reason creating %s: %v", i, toJSON(pod), failureText)
+					if strings.Contains(warningText, policy.UnknownForbiddenReason) {
+						t.Errorf("%d: unexpected unknown forbidden reason creating %s: %v", i, toJSON(pod), warningText)
 						return
 					}
-					if !strings.Contains(failureText, expectErrorSubstring) {
-						t.Errorf("%d: expected warning with substring %q, got %v", i, expectErrorSubstring, failureText)
+					if !strings.Contains(warningText, expectErrorSubstring) {
+						t.Errorf("%d: expected warning with substring %q, got %v", i, expectErrorSubstring, warningText)
 						return
 					}
 				}
 
-				if expectSuccess && len(failureText) > 0 {
-					if (len(expectErrorSubstring) > 0 && strings.Contains(failureText, expectErrorSubstring)) ||
-						strings.Contains(failureText, policy.UnknownForbiddenReason) {
-						t.Errorf("%d: unexpected warning creating %s: %v", i, toJSON(pod), failureText)
+				if expectSuccess && len(warningText) > 0 {
+					if (len(expectErrorSubstring) > 0 && strings.Contains(warningText, expectErrorSubstring)) ||
+						strings.Contains(warningText, policy.UnknownForbiddenReason) {
+						t.Errorf("%d: unexpected warning creating %s: %v", i, toJSON(pod), warningText)
 					}
 				}
 			}
@@ -355,15 +335,15 @@ func Run(t *testing.T, opts Options) {
 
 			t.Run(ns+"_pass_base", func(t *testing.T) {
 				createPod(t, 0, minimalValidOSNeutralPod.DeepCopy(), true, "")
-				createController(t, 0, minimalValidOSNeutralPod.DeepCopy(), true, false, "")
+				createController(t, 0, minimalValidOSNeutralPod.DeepCopy(), true, "")
 				if minimalValidLinuxPod != nil && minimalValidWindowsPod != nil {
 					// Linux specific pods
 					createPod(t, 0, minimalValidLinuxPod.DeepCopy(), true, "")
-					createController(t, 0, minimalValidLinuxPod.DeepCopy(), true, false, "")
+					createController(t, 0, minimalValidLinuxPod.DeepCopy(), true, "")
 
 					// Windows specific pods
 					createPod(t, 0, minimalValidWindowsPod.DeepCopy(), true, "")
-					createController(t, 0, minimalValidWindowsPod.DeepCopy(), true, false, "")
+					createController(t, 0, minimalValidWindowsPod.DeepCopy(), true, "")
 				}
 
 			})
@@ -384,7 +364,7 @@ func Run(t *testing.T, opts Options) {
 				t.Run(ns+"_pass_"+string(checkID), func(t *testing.T) {
 					for i, pod := range checkData.pass {
 						createPod(t, i, pod, true, "")
-						createController(t, i, pod, true, false, "")
+						createController(t, i, pod, true, "")
 					}
 				})
 
@@ -401,7 +381,7 @@ func Run(t *testing.T, opts Options) {
 					}
 					for i, pod := range checkData.fail {
 						createPod(t, i, pod, false, checkData.expectErrorSubstring)
-						createController(t, i, pod, false, checkData.failRequiresError, checkData.expectErrorSubstring)
+						createController(t, i, pod, false, checkData.expectErrorSubstring)
 					}
 				})
 			}

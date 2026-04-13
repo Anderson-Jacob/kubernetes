@@ -22,8 +22,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"sync"
-	"sync/atomic"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -55,13 +53,13 @@ import (
 //
 // stopCh should be used to indicate when the transport is unused and doesn't need
 // to continue checking the manager.
-func UpdateTransport(logger klog.Logger, stopCh <-chan struct{}, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
-	return updateTransport(logger, stopCh, 10*time.Second, clientConfig, clientCertificateManager, exitAfter)
+func UpdateTransport(stopCh <-chan struct{}, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
+	return updateTransport(stopCh, 10*time.Second, clientConfig, clientCertificateManager, exitAfter)
 }
 
 // updateTransport is an internal method that exposes how often this method checks that the
 // client cert has changed.
-func updateTransport(logger klog.Logger, stopCh <-chan struct{}, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
+func updateTransport(stopCh <-chan struct{}, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration) (func(), error) {
 	if clientConfig.Transport != nil || clientConfig.Dial != nil {
 		return nil, fmt.Errorf("there is already a transport or dialer configured")
 	}
@@ -69,7 +67,7 @@ func updateTransport(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 	d := connrotation.NewDialer((&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext)
 
 	if clientCertificateManager != nil {
-		if err := addCertRotation(logger, stopCh, period, clientConfig, clientCertificateManager, exitAfter, d); err != nil {
+		if err := addCertRotation(stopCh, period, clientConfig, clientCertificateManager, exitAfter, d); err != nil {
 			return nil, err
 		}
 	} else {
@@ -79,7 +77,7 @@ func updateTransport(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 	return d.CloseAll, nil
 }
 
-func addCertRotation(logger klog.Logger, stopCh <-chan struct{}, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration, d *connrotation.Dialer) error {
+func addCertRotation(stopCh <-chan struct{}, period time.Duration, clientConfig *restclient.Config, clientCertificateManager certificate.Manager, exitAfter time.Duration, d *connrotation.Dialer) error {
 	tlsConfig, err := restclient.TLSConfigFor(clientConfig)
 	if err != nil {
 		return fmt.Errorf("unable to configure TLS for the rest client: %v", err)
@@ -99,16 +97,7 @@ func addCertRotation(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 
 	lastCertAvailable := time.Now()
 	lastCert := clientCertificateManager.Current()
-
-	var hasCert atomic.Bool
-	hasCert.Store(lastCert != nil)
-
-	checkLock := &sync.Mutex{}
-	checkNewCertificateAndRotate := func() {
-		// don't run concurrently
-		checkLock.Lock()
-		defer checkLock.Unlock()
-
+	go wait.Until(func() {
 		curr := clientCertificateManager.Current()
 
 		if exitAfter > 0 {
@@ -117,20 +106,20 @@ func addCertRotation(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 				// the certificate has been deleted from disk or is otherwise corrupt
 				if now.After(lastCertAvailable.Add(exitAfter)) {
 					if clientCertificateManager.ServerHealthy() {
-						logger.Error(nil, "No valid client certificate is found and the server is responsive, exiting.", "lastCertificateAvailabilityTime", lastCertAvailable, "shutdownThreshold", exitAfter)
+						klog.ErrorS(nil, "No valid client certificate is found and the server is responsive, exiting.", "lastCertificateAvailabilityTime", lastCertAvailable, "shutdownThreshold", exitAfter)
 						os.Exit(1)
 					} else {
-						logger.Error(nil, "No valid client certificate is found but the server is not responsive. A restart may be necessary to retrieve new initial credentials.", "lastCertificateAvailabilityTime", lastCertAvailable, "shutdownThreshold", exitAfter)
+						klog.ErrorS(nil, "No valid client certificate is found but the server is not responsive. A restart may be necessary to retrieve new initial credentials.", "lastCertificateAvailabilityTime", lastCertAvailable, "shutdownThreshold", exitAfter)
 					}
 				}
 			} else {
 				// the certificate is expired
 				if now.After(curr.Leaf.NotAfter) {
 					if clientCertificateManager.ServerHealthy() {
-						logger.Error(nil, "The currently active client certificate has expired and the server is responsive, exiting.")
+						klog.ErrorS(nil, "The currently active client certificate has expired and the server is responsive, exiting.")
 						os.Exit(1)
 					} else {
-						logger.Error(nil, "The currently active client certificate has expired, but the server is not responsive. A restart may be necessary to retrieve new initial credentials.")
+						klog.ErrorS(nil, "The currently active client certificate has expired, but the server is not responsive. A restart may be necessary to retrieve new initial credentials.")
 					}
 				}
 				lastCertAvailable = now
@@ -142,26 +131,14 @@ func addCertRotation(logger klog.Logger, stopCh <-chan struct{}, period time.Dur
 			return
 		}
 		lastCert = curr
-		hasCert.Store(lastCert != nil)
 
-		logger.Info("Certificate rotation detected, shutting down client connections to start using new credentials")
+		klog.InfoS("Certificate rotation detected, shutting down client connections to start using new credentials")
 		// The cert has been rotated. Close all existing connections to force the client
 		// to reperform its TLS handshake with new cert.
 		//
 		// See: https://github.com/kubernetes-incubator/bootkube/pull/663#issuecomment-318506493
 		d.CloseAll()
-	}
-
-	// start long-term check
-	go wait.Until(checkNewCertificateAndRotate, period, stopCh)
-
-	if !hasCert.Load() {
-		// start a faster check until we get the initial certificate
-		go wait.PollUntil(time.Second, func() (bool, error) {
-			checkNewCertificateAndRotate()
-			return hasCert.Load(), nil
-		}, stopCh)
-	}
+	}, period, stopCh)
 
 	clientConfig.Transport = utilnet.SetTransportDefaults(&http.Transport{
 		Proxy:               http.ProxyFromEnvironment,

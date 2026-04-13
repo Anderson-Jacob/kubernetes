@@ -34,8 +34,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	core "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
 	_ "k8s.io/kubernetes/pkg/apis/apps/install"
 	_ "k8s.io/kubernetes/pkg/apis/authentication/install"
 	_ "k8s.io/kubernetes/pkg/apis/authorization/install"
@@ -49,7 +47,7 @@ import (
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/deployment/util"
 	"k8s.io/kubernetes/pkg/controller/testutil"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 var (
@@ -57,7 +55,7 @@ var (
 	noTimestamp = metav1.Time{}
 )
 
-func rs(name string, replicas int32, selector map[string]string, timestamp metav1.Time) *apps.ReplicaSet {
+func rs(name string, replicas int, selector map[string]string, timestamp metav1.Time) *apps.ReplicaSet {
 	return &apps.ReplicaSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              name,
@@ -65,22 +63,22 @@ func rs(name string, replicas int32, selector map[string]string, timestamp metav
 			Namespace:         metav1.NamespaceDefault,
 		},
 		Spec: apps.ReplicaSetSpec{
-			Replicas: ptr.To(replicas),
+			Replicas: pointer.Int32(int32(replicas)),
 			Selector: &metav1.LabelSelector{MatchLabels: selector},
 			Template: v1.PodTemplateSpec{},
 		},
 	}
 }
 
-func newRSWithStatus(name string, specReplicas, statusReplicas int32, selector map[string]string) *apps.ReplicaSet {
+func newRSWithStatus(name string, specReplicas, statusReplicas int, selector map[string]string) *apps.ReplicaSet {
 	rs := rs(name, specReplicas, selector, noTimestamp)
 	rs.Status = apps.ReplicaSetStatus{
-		Replicas: statusReplicas,
+		Replicas: int32(statusReplicas),
 	}
 	return rs
 }
 
-func newDeployment(name string, replicas int32, revisionHistoryLimit *int32, maxSurge, maxUnavailable *intstr.IntOrString, selector map[string]string) *apps.Deployment {
+func newDeployment(name string, replicas int, revisionHistoryLimit *int32, maxSurge, maxUnavailable *intstr.IntOrString, selector map[string]string) *apps.Deployment {
 	d := apps.Deployment{
 		TypeMeta: metav1.TypeMeta{APIVersion: "apps/v1", Kind: "Deployment"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -93,11 +91,11 @@ func newDeployment(name string, replicas int32, revisionHistoryLimit *int32, max
 			Strategy: apps.DeploymentStrategy{
 				Type: apps.RollingUpdateDeploymentStrategyType,
 				RollingUpdate: &apps.RollingUpdateDeployment{
-					MaxUnavailable: ptr.To(intstr.FromInt32(0)),
-					MaxSurge:       ptr.To(intstr.FromInt32(0)),
+					MaxUnavailable: func() *intstr.IntOrString { i := intstr.FromInt(0); return &i }(),
+					MaxSurge:       func() *intstr.IntOrString { i := intstr.FromInt(0); return &i }(),
 				},
 			},
-			Replicas: ptr.To(replicas),
+			Replicas: pointer.Int32(int32(replicas)),
 			Selector: &metav1.LabelSelector{MatchLabels: selector},
 			Template: v1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
@@ -123,7 +121,7 @@ func newDeployment(name string, replicas int32, revisionHistoryLimit *int32, max
 	return &d
 }
 
-func newReplicaSet(d *apps.Deployment, name string, replicas int32) *apps.ReplicaSet {
+func newReplicaSet(d *apps.Deployment, name string, replicas int) *apps.ReplicaSet {
 	return &apps.ReplicaSet{
 		TypeMeta: metav1.TypeMeta{Kind: "ReplicaSet"},
 		ObjectMeta: metav1.ObjectMeta{
@@ -135,7 +133,7 @@ func newReplicaSet(d *apps.Deployment, name string, replicas int32) *apps.Replic
 		},
 		Spec: apps.ReplicaSetSpec{
 			Selector: d.Spec.Selector,
-			Replicas: ptr.To(replicas),
+			Replicas: pointer.Int32(int32(replicas)),
 			Template: d.Spec.Template,
 		},
 	}
@@ -183,10 +181,10 @@ func newFixture(t testing.TB) *fixture {
 	return f
 }
 
-func (f *fixture) newController(ctx context.Context) (*DeploymentController, informers.SharedInformerFactory, error) {
+func (f *fixture) newController() (*DeploymentController, informers.SharedInformerFactory, error) {
 	f.client = fake.NewSimpleClientset(f.objects...)
 	informers := informers.NewSharedInformerFactory(f.client, controller.NoResyncPeriodFunc())
-	c, err := NewDeploymentController(ctx, informers.Apps().V1().Deployments(), informers.Apps().V1().ReplicaSets(), informers.Core().V1().Pods(), f.client)
+	c, err := NewDeploymentController(informers.Apps().V1().Deployments(), informers.Apps().V1().ReplicaSets(), informers.Core().V1().Pods(), f.client)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -206,16 +204,16 @@ func (f *fixture) newController(ctx context.Context) (*DeploymentController, inf
 	return c, informers, nil
 }
 
-func (f *fixture) runExpectError(ctx context.Context, deploymentName string, startInformers bool) {
-	f.run_(ctx, deploymentName, startInformers, true)
+func (f *fixture) runExpectError(deploymentName string, startInformers bool) {
+	f.run_(deploymentName, startInformers, true)
 }
 
-func (f *fixture) run(ctx context.Context, deploymentName string) {
-	f.run_(ctx, deploymentName, true, false)
+func (f *fixture) run(deploymentName string) {
+	f.run_(deploymentName, true, false)
 }
 
-func (f *fixture) run_(ctx context.Context, deploymentName string, startInformers bool, expectError bool) {
-	c, informers, err := f.newController(ctx)
+func (f *fixture) run_(deploymentName string, startInformers bool, expectError bool) {
+	c, informers, err := f.newController()
 	if err != nil {
 		f.t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -225,7 +223,7 @@ func (f *fixture) run_(ctx context.Context, deploymentName string, startInformer
 		informers.Start(stopCh)
 	}
 
-	err = c.syncDeployment(ctx, deploymentName)
+	err = c.syncDeployment(context.TODO(), deploymentName)
 	if !expectError && err != nil {
 		f.t.Errorf("error syncing deployment: %v", err)
 	} else if expectError && err == nil {
@@ -270,8 +268,6 @@ func filterInformerActions(actions []core.Action) []core.Action {
 }
 
 func TestSyncDeploymentCreatesReplicaSet(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -284,12 +280,10 @@ func TestSyncDeploymentCreatesReplicaSet(t *testing.T) {
 	f.expectUpdateDeploymentStatusAction(d)
 	f.expectUpdateDeploymentStatusAction(d)
 
-	f.run(ctx, testutil.GetKey(d, t))
+	f.run(testutil.GetKey(d, t))
 }
 
 func TestSyncDeploymentDontDoAnythingDuringDeletion(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -299,12 +293,10 @@ func TestSyncDeploymentDontDoAnythingDuringDeletion(t *testing.T) {
 	f.objects = append(f.objects, d)
 
 	f.expectUpdateDeploymentStatusAction(d)
-	f.run(ctx, testutil.GetKey(d, t))
+	f.run(testutil.GetKey(d, t))
 }
 
 func TestSyncDeploymentDeletionRace(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -326,15 +318,11 @@ func TestSyncDeploymentDeletionRace(t *testing.T) {
 	f.expectGetDeploymentAction(d)
 	// Sync should fail and requeue to let cache catch up.
 	// Don't start informers, since we don't want cache to catch up for this test.
-	f.runExpectError(ctx, testutil.GetKey(d, t), false)
+	f.runExpectError(testutil.GetKey(d, t), false)
 }
 
 // issue: https://github.com/kubernetes/kubernetes/issues/23218
 func TestDontSyncDeploymentsWithEmptyPodSelector(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -344,12 +332,10 @@ func TestDontSyncDeploymentsWithEmptyPodSelector(t *testing.T) {
 
 	// Normally there should be a status update to sync observedGeneration but the fake
 	// deployment has no generation set so there is no action happening here.
-	f.run(ctx, testutil.GetKey(d, t))
+	f.run(testutil.GetKey(d, t))
 }
 
 func TestReentrantRollback(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -373,15 +359,13 @@ func TestReentrantRollback(t *testing.T) {
 	// Rollback is done here
 	f.expectUpdateDeploymentAction(d)
 	// Expect no update on replica sets though
-	f.run(ctx, testutil.GetKey(d, t))
+	f.run(testutil.GetKey(d, t))
 }
 
 // TestPodDeletionEnqueuesRecreateDeployment ensures that the deletion of a pod
 // will requeue a Recreate deployment iff there is no other pod returned from the
 // client.
 func TestPodDeletionEnqueuesRecreateDeployment(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	foo := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -393,7 +377,7 @@ func TestPodDeletionEnqueuesRecreateDeployment(t *testing.T) {
 	f.rsLister = append(f.rsLister, rs)
 	f.objects = append(f.objects, foo, rs)
 
-	c, _, err := f.newController(ctx)
+	c, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -404,7 +388,7 @@ func TestPodDeletionEnqueuesRecreateDeployment(t *testing.T) {
 		}
 	}
 
-	c.deletePod(logger, pod)
+	c.deletePod(pod)
 
 	if !enqueued {
 		t.Errorf("expected deployment %q to be queued after pod deletion", foo.Name)
@@ -415,8 +399,6 @@ func TestPodDeletionEnqueuesRecreateDeployment(t *testing.T) {
 // will not requeue a Recreate deployment iff there are other pods returned from the
 // client.
 func TestPodDeletionDoesntEnqueueRecreateDeployment(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	foo := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -431,7 +413,7 @@ func TestPodDeletionDoesntEnqueueRecreateDeployment(t *testing.T) {
 	// return a non-empty list.
 	f.podLister = append(f.podLister, pod1, pod2)
 
-	c, _, err := f.newController(ctx)
+	c, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -442,7 +424,7 @@ func TestPodDeletionDoesntEnqueueRecreateDeployment(t *testing.T) {
 		}
 	}
 
-	c.deletePod(logger, pod1)
+	c.deletePod(pod1)
 
 	if enqueued {
 		t.Errorf("expected deployment %q not to be queued after pod deletion", foo.Name)
@@ -454,8 +436,6 @@ func TestPodDeletionDoesntEnqueueRecreateDeployment(t *testing.T) {
 // pod returned from the client in the case where a deployment has multiple replica
 // sets, some of which have empty owner references.
 func TestPodDeletionPartialReplicaSetOwnershipEnqueueRecreateDeployment(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	foo := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -469,7 +449,7 @@ func TestPodDeletionPartialReplicaSetOwnershipEnqueueRecreateDeployment(t *testi
 	f.rsLister = append(f.rsLister, rs1, rs2)
 	f.objects = append(f.objects, foo, rs1, rs2)
 
-	c, _, err := f.newController(ctx)
+	c, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -480,7 +460,7 @@ func TestPodDeletionPartialReplicaSetOwnershipEnqueueRecreateDeployment(t *testi
 		}
 	}
 
-	c.deletePod(logger, pod)
+	c.deletePod(pod)
 
 	if !enqueued {
 		t.Errorf("expected deployment %q to be queued after pod deletion", foo.Name)
@@ -492,8 +472,6 @@ func TestPodDeletionPartialReplicaSetOwnershipEnqueueRecreateDeployment(t *testi
 // returned from the client in the case where a deployment has multiple replica sets,
 // some of which have empty owner references.
 func TestPodDeletionPartialReplicaSetOwnershipDoesntEnqueueRecreateDeployment(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	foo := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -510,7 +488,7 @@ func TestPodDeletionPartialReplicaSetOwnershipDoesntEnqueueRecreateDeployment(t 
 	// return a non-empty list.
 	f.podLister = append(f.podLister, pod)
 
-	c, _, err := f.newController(ctx)
+	c, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -521,7 +499,7 @@ func TestPodDeletionPartialReplicaSetOwnershipDoesntEnqueueRecreateDeployment(t 
 		}
 	}
 
-	c.deletePod(logger, pod)
+	c.deletePod(pod)
 
 	if enqueued {
 		t.Errorf("expected deployment %q not to be queued after pod deletion", foo.Name)
@@ -529,8 +507,6 @@ func TestPodDeletionPartialReplicaSetOwnershipDoesntEnqueueRecreateDeployment(t 
 }
 
 func TestGetReplicaSetsForDeployment(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	// Two Deployments with same labels.
@@ -547,7 +523,7 @@ func TestGetReplicaSetsForDeployment(t *testing.T) {
 	f.objects = append(f.objects, d1, d2, rs1, rs2)
 
 	// Start the fixture.
-	c, informers, err := f.newController(ctx)
+	c, informers, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -555,7 +531,7 @@ func TestGetReplicaSetsForDeployment(t *testing.T) {
 	defer close(stopCh)
 	informers.Start(stopCh)
 
-	rsList, err := c.getReplicaSetsForDeployment(ctx, d1)
+	rsList, err := c.getReplicaSetsForDeployment(context.TODO(), d1)
 	if err != nil {
 		t.Fatalf("getReplicaSetsForDeployment() error: %v", err)
 	}
@@ -567,7 +543,7 @@ func TestGetReplicaSetsForDeployment(t *testing.T) {
 		t.Errorf("getReplicaSetsForDeployment() = %v, want [%v]", rsNames, rs1.Name)
 	}
 
-	rsList, err = c.getReplicaSetsForDeployment(ctx, d2)
+	rsList, err = c.getReplicaSetsForDeployment(context.TODO(), d2)
 	if err != nil {
 		t.Fatalf("getReplicaSetsForDeployment() error: %v", err)
 	}
@@ -581,8 +557,6 @@ func TestGetReplicaSetsForDeployment(t *testing.T) {
 }
 
 func TestGetReplicaSetsForDeploymentAdoptRelease(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -599,7 +573,7 @@ func TestGetReplicaSetsForDeploymentAdoptRelease(t *testing.T) {
 	f.objects = append(f.objects, d, rsAdopt, rsRelease)
 
 	// Start the fixture.
-	c, informers, err := f.newController(ctx)
+	c, informers, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -607,7 +581,7 @@ func TestGetReplicaSetsForDeploymentAdoptRelease(t *testing.T) {
 	defer close(stopCh)
 	informers.Start(stopCh)
 
-	rsList, err := c.getReplicaSetsForDeployment(ctx, d)
+	rsList, err := c.getReplicaSetsForDeployment(context.TODO(), d)
 	if err != nil {
 		t.Fatalf("getReplicaSetsForDeployment() error: %v", err)
 	}
@@ -621,8 +595,6 @@ func TestGetReplicaSetsForDeploymentAdoptRelease(t *testing.T) {
 }
 
 func TestGetPodMapForReplicaSets(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -648,7 +620,7 @@ func TestGetPodMapForReplicaSets(t *testing.T) {
 	f.objects = append(f.objects, d, rs1, rs2, pod1, pod2, pod3, pod4)
 
 	// Start the fixture.
-	c, informers, err := f.newController(ctx)
+	c, informers, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -689,8 +661,6 @@ func TestGetPodMapForReplicaSets(t *testing.T) {
 }
 
 func TestAddReplicaSet(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -706,41 +676,39 @@ func TestAddReplicaSet(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
 
-	dc.addReplicaSet(klog.FromContext(ctx), rs1)
+	dc.addReplicaSet(rs1)
 	if got, want := dc.queue.Len(), 1; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 	key, done := dc.queue.Get()
-	if key == "" || done {
+	if key == nil || done {
 		t.Fatalf("failed to enqueue controller for rs %v", rs1.Name)
 	}
 	expectedKey, _ := controller.KeyFunc(d1)
-	if got, want := key, expectedKey; got != want {
+	if got, want := key.(string), expectedKey; got != want {
 		t.Errorf("queue.Get() = %v, want %v", got, want)
 	}
 
-	dc.addReplicaSet(logger, rs2)
+	dc.addReplicaSet(rs2)
 	if got, want := dc.queue.Len(), 1; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 	key, done = dc.queue.Get()
-	if key == "" || done {
+	if key == nil || done {
 		t.Fatalf("failed to enqueue controller for rs %v", rs2.Name)
 	}
 	expectedKey, _ = controller.KeyFunc(d2)
-	if got, want := key, expectedKey; got != want {
+	if got, want := key.(string), expectedKey; got != want {
 		t.Errorf("queue.Get() = %v, want %v", got, want)
 	}
 }
 
 func TestAddReplicaSetOrphan(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	// 2 will match the RS, 1 won't.
@@ -758,20 +726,18 @@ func TestAddReplicaSetOrphan(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
 
-	dc.addReplicaSet(logger, rs)
+	dc.addReplicaSet(rs)
 	if got, want := dc.queue.Len(), 2; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 }
 
 func TestUpdateReplicaSet(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -788,7 +754,7 @@ func TestUpdateReplicaSet(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -796,39 +762,37 @@ func TestUpdateReplicaSet(t *testing.T) {
 	prev := *rs1
 	next := *rs1
 	bumpResourceVersion(&next)
-	dc.updateReplicaSet(logger, &prev, &next)
+	dc.updateReplicaSet(&prev, &next)
 	if got, want := dc.queue.Len(), 1; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 	key, done := dc.queue.Get()
-	if key == "" || done {
+	if key == nil || done {
 		t.Fatalf("failed to enqueue controller for rs %v", rs1.Name)
 	}
 	expectedKey, _ := controller.KeyFunc(d1)
-	if got, want := key, expectedKey; got != want {
+	if got, want := key.(string), expectedKey; got != want {
 		t.Errorf("queue.Get() = %v, want %v", got, want)
 	}
 
 	prev = *rs2
 	next = *rs2
 	bumpResourceVersion(&next)
-	dc.updateReplicaSet(logger, &prev, &next)
+	dc.updateReplicaSet(&prev, &next)
 	if got, want := dc.queue.Len(), 1; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 	key, done = dc.queue.Get()
-	if key == "" || done {
+	if key == nil || done {
 		t.Fatalf("failed to enqueue controller for rs %v", rs2.Name)
 	}
 	expectedKey, _ = controller.KeyFunc(d2)
-	if got, want := key, expectedKey; got != want {
+	if got, want := key.(string), expectedKey; got != want {
 		t.Errorf("queue.Get() = %v, want %v", got, want)
 	}
 }
 
 func TestUpdateReplicaSetOrphanWithNewLabels(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -844,7 +808,7 @@ func TestUpdateReplicaSetOrphanWithNewLabels(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -854,15 +818,13 @@ func TestUpdateReplicaSetOrphanWithNewLabels(t *testing.T) {
 	prev.Labels = map[string]string{"foo": "notbar"}
 	next := *rs
 	bumpResourceVersion(&next)
-	dc.updateReplicaSet(logger, &prev, &next)
+	dc.updateReplicaSet(&prev, &next)
 	if got, want := dc.queue.Len(), 2; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 }
 
 func TestUpdateReplicaSetChangeControllerRef(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -876,7 +838,7 @@ func TestUpdateReplicaSetChangeControllerRef(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -886,15 +848,13 @@ func TestUpdateReplicaSetChangeControllerRef(t *testing.T) {
 	prev.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(d2, controllerKind)}
 	next := *rs
 	bumpResourceVersion(&next)
-	dc.updateReplicaSet(logger, &prev, &next)
+	dc.updateReplicaSet(&prev, &next)
 	if got, want := dc.queue.Len(), 2; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 }
 
 func TestUpdateReplicaSetRelease(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -908,7 +868,7 @@ func TestUpdateReplicaSetRelease(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
@@ -918,15 +878,13 @@ func TestUpdateReplicaSetRelease(t *testing.T) {
 	next := *rs
 	next.OwnerReferences = nil
 	bumpResourceVersion(&next)
-	dc.updateReplicaSet(logger, &prev, &next)
+	dc.updateReplicaSet(&prev, &next)
 	if got, want := dc.queue.Len(), 2; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 }
 
 func TestDeleteReplicaSet(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -943,41 +901,39 @@ func TestDeleteReplicaSet(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
 
-	dc.deleteReplicaSet(logger, rs1)
+	dc.deleteReplicaSet(rs1)
 	if got, want := dc.queue.Len(), 1; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 	key, done := dc.queue.Get()
-	if key == "" || done {
+	if key == nil || done {
 		t.Fatalf("failed to enqueue controller for rs %v", rs1.Name)
 	}
 	expectedKey, _ := controller.KeyFunc(d1)
-	if got, want := key, expectedKey; got != want {
+	if got, want := key.(string), expectedKey; got != want {
 		t.Errorf("queue.Get() = %v, want %v", got, want)
 	}
 
-	dc.deleteReplicaSet(logger, rs2)
+	dc.deleteReplicaSet(rs2)
 	if got, want := dc.queue.Len(), 1; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 	key, done = dc.queue.Get()
-	if key == "" || done {
+	if key == nil || done {
 		t.Fatalf("failed to enqueue controller for rs %v", rs2.Name)
 	}
 	expectedKey, _ = controller.KeyFunc(d2)
-	if got, want := key, expectedKey; got != want {
+	if got, want := key.(string), expectedKey; got != want {
 		t.Errorf("queue.Get() = %v, want %v", got, want)
 	}
 }
 
 func TestDeleteReplicaSetOrphan(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-
 	f := newFixture(t)
 
 	d1 := newDeployment("d1", 1, nil, nil, nil, map[string]string{"foo": "bar"})
@@ -993,86 +949,59 @@ func TestDeleteReplicaSetOrphan(t *testing.T) {
 
 	// Create the fixture but don't start it,
 	// so nothing happens in the background.
-	dc, _, err := f.newController(ctx)
+	dc, _, err := f.newController()
 	if err != nil {
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
 
-	dc.deleteReplicaSet(logger, rs)
+	dc.deleteReplicaSet(rs)
 	if got, want := dc.queue.Len(), 0; got != want {
 		t.Fatalf("queue.Len() = %v, want %v", got, want)
 	}
 }
 
 func BenchmarkGetPodMapForDeployment(b *testing.B) {
-	cases := []struct {
-		name      string
-		numPods   int
-		extraPods int // Pods in namespace not owned by this deployment
-	}{
-		{name: "10-Pods-No-Noise", numPods: 10, extraPods: 0},
-		{name: "10-Pods-With-Noise", numPods: 10, extraPods: 100},
-		{name: "10000-Pods-No-Noise", numPods: 10000, extraPods: 0},
-		{name: "10000-Pods-With-Noise", numPods: 10000, extraPods: 100000},
+	f := newFixture(b)
+
+	d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
+
+	rs1 := newReplicaSet(d, "rs1", 1)
+	rs2 := newReplicaSet(d, "rs2", 1)
+
+	var pods []*v1.Pod
+	var objects []runtime.Object
+	for i := 0; i < 100; i++ {
+		p1, p2 := generatePodFromRS(rs1), generatePodFromRS(rs2)
+		p1.Name, p2.Name = p1.Name+fmt.Sprintf("-%d", i), p2.Name+fmt.Sprintf("-%d", i)
+		pods = append(pods, p1, p2)
+		objects = append(objects, p1, p2)
 	}
 
-	for _, tc := range cases {
-		b.Run(tc.name, func(b *testing.B) {
-			_, ctx := ktesting.NewTestContext(b)
+	f.dLister = append(f.dLister, d)
+	f.rsLister = append(f.rsLister, rs1, rs2)
+	f.podLister = append(f.podLister, pods...)
+	f.objects = append(f.objects, d, rs1, rs2)
+	f.objects = append(f.objects, objects...)
 
-			f := newFixture(b)
+	// Start the fixture.
+	c, informers, err := f.newController()
+	if err != nil {
+		b.Fatalf("error creating Deployment controller: %v", err)
+	}
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	informers.Start(stopCh)
 
-			d := newDeployment("foo", 1, nil, nil, nil, map[string]string{"foo": "bar"})
-
-			rs1 := newReplicaSet(d, "rs1", 1)
-			rs2 := newReplicaSet(d, "rs2", 1)
-
-			var pods []*v1.Pod
-			var objects []runtime.Object
-			for i := 0; i < tc.numPods; i++ {
-				p1, p2 := generatePodFromRS(rs1), generatePodFromRS(rs2)
-				p1.Name, p2.Name = p1.Name+fmt.Sprintf("-%d", i), p2.Name+fmt.Sprintf("-%d", i)
-				pods = append(pods, p1, p2)
-				objects = append(objects, p1, p2)
-			}
-
-			// Add extra pods that don't belong to the deployment
-			for i := 0; i < tc.extraPods; i++ {
-				p := generatePodFromRS(rs1)
-				p.Name = fmt.Sprintf("extra-pod-%d", i)
-				p.OwnerReferences = nil // Orphaned/unrelated
-				p.Labels = map[string]string{"foo": "notbar"}
-				pods = append(pods, p)
-				objects = append(objects, p)
-			}
-
-			f.dLister = append(f.dLister, d)
-			f.rsLister = append(f.rsLister, rs1, rs2)
-			f.podLister = append(f.podLister, pods...)
-			f.objects = append(f.objects, d, rs1, rs2)
-			f.objects = append(f.objects, objects...)
-
-			// Start the fixture.
-			c, informers, err := f.newController(ctx)
-			if err != nil {
-				b.Fatalf("error creating Deployment controller: %v", err)
-			}
-			stopCh := make(chan struct{})
-			defer close(stopCh)
-			informers.Start(stopCh)
-
-			b.ReportAllocs()
-			b.ResetTimer()
-			for n := 0; n < b.N; n++ {
-				m, err := c.getPodMapForDeployment(d, f.rsLister)
-				if err != nil {
-					b.Fatalf("getPodMapForDeployment() error: %v", err)
-				}
-				if len(m) != 2 {
-					b.Errorf("Invalid map size, expected 2, got: %d", len(m))
-				}
-			}
-		})
+	b.ReportAllocs()
+	b.ResetTimer()
+	for n := 0; n < b.N; n++ {
+		m, err := c.getPodMapForDeployment(d, f.rsLister)
+		if err != nil {
+			b.Fatalf("getPodMapForDeployment() error: %v", err)
+		}
+		if len(m) != 2 {
+			b.Errorf("Invalid map size, expected 2, got: %d", len(m))
+		}
 	}
 }
 

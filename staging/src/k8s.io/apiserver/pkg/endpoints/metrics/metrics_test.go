@@ -17,14 +17,11 @@ limitations under the License.
 package metrics
 
 import (
-	"context"
 	"net/http"
 	"net/url"
 	"strings"
 	"testing"
 
-	metainternalversion "k8s.io/apimachinery/pkg/apis/meta/internalversion"
-	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/apiserver/pkg/endpoints/responsewriter"
 	"k8s.io/component-base/metrics/legacyregistry"
@@ -37,7 +34,6 @@ func TestCleanVerb(t *testing.T) {
 		initialVerb   string
 		suggestedVerb string
 		request       *http.Request
-		requestInfo   *request.RequestInfo
 		expectedVerb  string
 	}{
 		{
@@ -48,186 +44,103 @@ func TestCleanVerb(t *testing.T) {
 		},
 		{
 			desc:         "LIST should normally map to LIST",
-			initialVerb:  request.MethodList,
+			initialVerb:  "LIST",
 			request:      nil,
-			expectedVerb: request.MethodList,
+			expectedVerb: "LIST",
 		},
 		{
 			desc:        "LIST should be transformed to WATCH if we have the right query param on the request",
-			initialVerb: request.MethodList,
+			initialVerb: "LIST",
 			request: &http.Request{
-				Method: request.MethodGet,
+				Method: "GET",
 				URL: &url.URL{
 					RawQuery: "watch=true",
 				},
 			},
-			expectedVerb: request.MethodWatch,
+			expectedVerb: "WATCH",
 		},
 		{
 			desc:        "LIST isn't transformed to WATCH if we have query params that do not include watch",
-			initialVerb: request.MethodList,
+			initialVerb: "LIST",
 			request: &http.Request{
-				Method: request.MethodGet,
+				Method: "GET",
 				URL: &url.URL{
 					RawQuery: "blah=asdf&something=else",
 				},
 			},
-			expectedVerb: request.MethodList,
+			expectedVerb: "LIST",
 		},
 		{
 			// The above may seem counter-intuitive, but it actually is needed for cases like
 			// watching a single item, e.g.:
 			//  /api/v1/namespaces/foo/pods/bar?fieldSelector=metadata.name=baz&watch=true
 			desc:        "GET is transformed to WATCH if we have the right query param on the request",
-			initialVerb: request.MethodGet,
+			initialVerb: "GET",
 			request: &http.Request{
-				Method: request.MethodGet,
+				Method: "GET",
 				URL: &url.URL{
 					RawQuery: "watch=true",
 				},
 			},
-			expectedVerb: request.MethodWatch,
+			expectedVerb: "WATCH",
 		},
 		{
 			desc:          "LIST is transformed to WATCH for the old pattern watch",
-			initialVerb:   request.MethodList,
-			suggestedVerb: request.MethodWatch,
+			initialVerb:   "LIST",
+			suggestedVerb: "WATCH",
 			request: &http.Request{
-				Method: request.MethodGet,
+				Method: "GET",
 				URL: &url.URL{
 					RawQuery: "/api/v1/watch/pods",
 				},
 			},
-			expectedVerb: request.MethodWatch,
+			expectedVerb: "WATCH",
 		},
 		{
 			desc:          "LIST is transformed to WATCH for the old pattern watchlist",
-			initialVerb:   request.MethodList,
-			suggestedVerb: request.MethodWatchList,
+			initialVerb:   "LIST",
+			suggestedVerb: "WATCHLIST",
 			request: &http.Request{
-				Method: request.MethodGet,
+				Method: "GET",
 				URL: &url.URL{
 					RawQuery: "/api/v1/watch/pods",
 				},
 			},
-			expectedVerb: request.MethodWatch,
+			expectedVerb: "WATCH",
 		},
 		{
 			desc:         "WATCHLIST should be transformed to WATCH",
-			initialVerb:  request.MethodWatchList,
+			initialVerb:  "WATCHLIST",
 			request:      nil,
-			expectedVerb: request.MethodWatch,
+			expectedVerb: "WATCH",
 		},
 		{
 			desc:        "PATCH should be transformed to APPLY with the right content type",
-			initialVerb: request.MethodPatch,
+			initialVerb: "PATCH",
 			request: &http.Request{
 				Header: http.Header{
 					"Content-Type": []string{"application/apply-patch+yaml"},
 				},
 			},
-			expectedVerb: request.MethodApply,
+			expectedVerb: "APPLY",
 		},
 		{
 			desc:         "PATCH shouldn't be transformed to APPLY without the right content type",
-			initialVerb:  request.MethodPatch,
+			initialVerb:  "PATCH",
 			request:      nil,
-			expectedVerb: request.MethodPatch,
+			expectedVerb: "PATCH",
 		},
 		{
 			desc:         "WATCHLIST should be transformed to WATCH",
-			initialVerb:  request.MethodWatchList,
+			initialVerb:  "WATCHLIST",
 			request:      nil,
-			expectedVerb: request.MethodWatch,
+			expectedVerb: "WATCH",
 		},
 		{
 			desc:         "unexpected verbs should be designated as unknown",
 			initialVerb:  "notValid",
 			request:      nil,
 			expectedVerb: "other",
-		},
-		{
-			desc:        "Pod logs should be transformed to CONNECT",
-			initialVerb: request.MethodGet,
-			request: &http.Request{
-				Method: request.MethodGet,
-				URL: &url.URL{
-					RawQuery: "/api/v1/namespaces/default/pods/test-pod/log",
-				},
-			},
-			requestInfo: &request.RequestInfo{
-				Verb:              request.MethodGet,
-				Resource:          "pods",
-				IsResourceRequest: true,
-				Subresource:       "log",
-			},
-			expectedVerb: request.MethodConnect,
-		},
-		{
-			desc:        "Pod exec should be transformed to CONNECT",
-			initialVerb: request.MethodPost,
-			request: &http.Request{
-				Method: request.MethodPost,
-				URL: &url.URL{
-					RawQuery: "/api/v1/namespaces/default/pods/test-pod/exec?command=sh",
-				},
-				Header: map[string][]string{
-					"Connection": {"Upgrade"},
-					"Upgrade":    {"SPDY/3.1"},
-					"X-Stream-Protocol-Version": {
-						"v4.channel.k8s.io", "v3.channel.k8s.io", "v2.channel.k8s.io", "channel.k8s.io",
-					},
-				},
-			},
-			requestInfo: &request.RequestInfo{
-				Verb:              request.MethodPost,
-				Resource:          "pods",
-				IsResourceRequest: true,
-				Subresource:       "exec",
-			},
-			expectedVerb: request.MethodConnect,
-		},
-		{
-			desc:        "Pod portforward should be transformed to CONNECT",
-			initialVerb: request.MethodPost,
-			request: &http.Request{
-				Method: request.MethodPost,
-				URL: &url.URL{
-					RawQuery: "/api/v1/namespaces/default/pods/test-pod/portforward",
-				},
-				Header: map[string][]string{
-					"Connection": {"Upgrade"},
-					"Upgrade":    {"SPDY/3.1"},
-					"X-Stream-Protocol-Version": {
-						"v4.channel.k8s.io", "v3.channel.k8s.io", "v2.channel.k8s.io", "channel.k8s.io",
-					},
-				},
-			},
-			requestInfo: &request.RequestInfo{
-				Verb:              request.MethodPost,
-				Resource:          "pods",
-				IsResourceRequest: true,
-				Subresource:       "portforward",
-			},
-			expectedVerb: request.MethodConnect,
-		},
-		{
-			desc:        "Deployment scale should not be transformed to CONNECT",
-			initialVerb: request.MethodPut,
-			request: &http.Request{
-				Method: request.MethodPut,
-				URL: &url.URL{
-					RawQuery: "/apis/apps/v1/namespaces/default/deployments/test-1/scale",
-				},
-				Header: map[string][]string{},
-			},
-			requestInfo: &request.RequestInfo{
-				Verb:              request.MethodPut,
-				Resource:          "deployments",
-				IsResourceRequest: true,
-				Subresource:       "scale",
-			},
-			expectedVerb: request.MethodPut,
 		},
 	}
 	for _, tt := range testCases {
@@ -236,7 +149,7 @@ func TestCleanVerb(t *testing.T) {
 			if tt.request != nil {
 				req = tt.request
 			}
-			cleansedVerb := cleanVerb(tt.initialVerb, tt.suggestedVerb, req, tt.requestInfo)
+			cleansedVerb := cleanVerb(tt.initialVerb, tt.suggestedVerb, req)
 			if cleansedVerb != tt.expectedVerb {
 				t.Errorf("Got %s, but expected %s", cleansedVerb, tt.expectedVerb)
 			}
@@ -382,7 +295,7 @@ func TestRecordDroppedRequests(t *testing.T) {
 		{
 			desc: "list pods",
 			request: &http.Request{
-				Method: request.MethodGet,
+				Method: "GET",
 				URL: &url.URL{
 					RawPath: "/api/v1/pods",
 				},
@@ -404,7 +317,7 @@ func TestRecordDroppedRequests(t *testing.T) {
 		{
 			desc: "post pods",
 			request: &http.Request{
-				Method: request.MethodPost,
+				Method: "POST",
 				URL: &url.URL{
 					RawPath: "/api/v1/namespaces/foo/pods",
 				},
@@ -426,7 +339,7 @@ func TestRecordDroppedRequests(t *testing.T) {
 		{
 			desc: "dry-run patch job status",
 			request: &http.Request{
-				Method: request.MethodPatch,
+				Method: "PATCH",
 				URL: &url.URL{
 					RawPath:  "/apis/batch/v1/namespaces/foo/jobs/bar/status",
 					RawQuery: "dryRun=All",
@@ -466,64 +379,6 @@ func TestRecordDroppedRequests(t *testing.T) {
 				t.Fatal(err)
 			}
 
-		})
-	}
-}
-
-func TestCleanListScope(t *testing.T) {
-	scenarios := []struct {
-		name          string
-		ctx           context.Context
-		opts          *metainternalversion.ListOptions
-		expectedScope string
-	}{
-		{
-			name: "empty scope",
-		},
-		{
-			name: "empty scope with empty request info",
-			ctx:  request.WithRequestInfo(context.TODO(), &request.RequestInfo{}),
-		},
-		{
-			name:          "namespace from ctx",
-			ctx:           request.WithNamespace(context.TODO(), "foo"),
-			expectedScope: "namespace",
-		},
-		{
-			name: "namespace from field selector",
-			opts: &metainternalversion.ListOptions{
-				FieldSelector: fields.ParseSelectorOrDie("metadata.namespace=foo"),
-			},
-			expectedScope: "namespace",
-		},
-		{
-			name:          "name from request info",
-			ctx:           request.WithRequestInfo(context.TODO(), &request.RequestInfo{Name: "bar"}),
-			expectedScope: "resource",
-		},
-		{
-			name: "name from field selector",
-			opts: &metainternalversion.ListOptions{
-				FieldSelector: fields.ParseSelectorOrDie("metadata.name=bar"),
-			},
-			expectedScope: "resource",
-		},
-		{
-			name:          "cluster scope request",
-			ctx:           request.WithRequestInfo(context.TODO(), &request.RequestInfo{IsResourceRequest: true}),
-			expectedScope: "cluster",
-		},
-	}
-
-	for _, scenario := range scenarios {
-		t.Run(scenario.name, func(t *testing.T) {
-			if scenario.ctx == nil {
-				scenario.ctx = context.TODO()
-			}
-			actualScope := CleanListScope(scenario.ctx, scenario.opts)
-			if actualScope != scenario.expectedScope {
-				t.Errorf("unexpected scope = %s, expected = %s", actualScope, scenario.expectedScope)
-			}
 		})
 	}
 }

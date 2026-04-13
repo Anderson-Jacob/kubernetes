@@ -108,10 +108,7 @@
       "kubeletVersion": "kubeletVersionValue",
       "kubeProxyVersion": "kubeProxyVersionValue",
       "operatingSystem": "operatingSystemValue",
-      "architecture": "architectureValue",
-      "swap": {
-        "capacity": 1
-      }
+      "architecture": "architectureValue"
     },
     "images": [
       {
@@ -159,21 +156,6 @@
         }
       },
       "error": "errorValue"
-    },
-    "runtimeHandlers": [
-      {
-        "name": "nameValue",
-        "features": {
-          "recursiveReadOnlyMounts": true,
-          "userNamespaces": true
-        }
-      }
-    ],
-    "features": {
-      "supplementalGroupsPolicy": true
-    },
-    "declaredFeatures": [
-      "declaredFeaturesValue"
-    ]
+    }
   }
 }

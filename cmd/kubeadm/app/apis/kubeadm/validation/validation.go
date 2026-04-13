@@ -17,7 +17,6 @@ limitations under the License.
 package validation
 
 import (
-	"encoding/hex"
 	"fmt"
 	"net"
 	"net/url"
@@ -25,10 +24,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/distribution/reference"
+	"github.com/docker/distribution/reference"
+	"github.com/pkg/errors"
 	"github.com/spf13/pflag"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/apimachinery/pkg/util/validation/field"
@@ -39,13 +38,12 @@ import (
 
 	bootstraptokenv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/bootstraptoken/v1"
 	"k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
-	kubeadmapiv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta4"
+	kubeadmapiv1 "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm/v1beta3"
 	kubeadmcmdoptions "k8s.io/kubernetes/cmd/kubeadm/app/cmd/options"
 	"k8s.io/kubernetes/cmd/kubeadm/app/componentconfigs"
 	"k8s.io/kubernetes/cmd/kubeadm/app/constants"
 	"k8s.io/kubernetes/cmd/kubeadm/app/features"
 	kubeadmutil "k8s.io/kubernetes/cmd/kubeadm/app/util"
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
 
 // ValidateInitConfiguration validates an InitConfiguration object and collects all encountered errors
@@ -56,7 +54,7 @@ func ValidateInitConfiguration(c *kubeadm.InitConfiguration) field.ErrorList {
 	allErrs = append(allErrs, ValidateClusterConfiguration(&c.ClusterConfiguration)...)
 	// TODO(Arvinderpal): update advertiseAddress validation for dual-stack once it's implemented.
 	allErrs = append(allErrs, ValidateAPIEndpoint(&c.LocalAPIEndpoint, field.NewPath("localAPIEndpoint"))...)
-	allErrs = append(allErrs, ValidateCertificateKey(c.CertificateKey, field.NewPath("certificateKey"))...)
+	// TODO: Maybe validate that .CertificateKey is a valid hex encoded AES key
 	return allErrs
 }
 
@@ -66,18 +64,12 @@ func ValidateClusterConfiguration(c *kubeadm.ClusterConfiguration) field.ErrorLi
 	allErrs = append(allErrs, ValidateDNS(&c.DNS, field.NewPath("dns"))...)
 	allErrs = append(allErrs, ValidateNetworking(c, field.NewPath("networking"))...)
 	allErrs = append(allErrs, ValidateAPIServer(&c.APIServer, field.NewPath("apiServer"))...)
-	allErrs = append(allErrs, ValidateControllerManager(&c.ControllerManager, field.NewPath("controllerManager"))...)
-	allErrs = append(allErrs, ValidateScheduler(&c.Scheduler, field.NewPath("scheduler"))...)
 	allErrs = append(allErrs, ValidateAbsolutePath(c.CertificatesDir, field.NewPath("certificatesDir"))...)
 	allErrs = append(allErrs, ValidateFeatureGates(c.FeatureGates, field.NewPath("featureGates"))...)
 	allErrs = append(allErrs, ValidateHostPort(c.ControlPlaneEndpoint, field.NewPath("controlPlaneEndpoint"))...)
 	allErrs = append(allErrs, ValidateImageRepository(c.ImageRepository, field.NewPath("imageRepository"))...)
 	allErrs = append(allErrs, ValidateEtcd(&c.Etcd, field.NewPath("etcd"))...)
-	allErrs = append(allErrs, ValidateEncryptionAlgorithm(c.EncryptionAlgorithm, field.NewPath("encryptionAlgorithm"))...)
 	allErrs = append(allErrs, componentconfigs.Validate(c)...)
-	for _, certError := range ValidateCertValidity(c) {
-		klog.Warningf("WARNING: %s", certError.Error())
-	}
 	return allErrs
 }
 
@@ -85,21 +77,6 @@ func ValidateClusterConfiguration(c *kubeadm.ClusterConfiguration) field.ErrorLi
 func ValidateAPIServer(a *kubeadm.APIServer, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
 	allErrs = append(allErrs, ValidateCertSANs(a.CertSANs, fldPath.Child("certSANs"))...)
-	allErrs = append(allErrs, ValidateExtraArgs(a.ExtraArgs, fldPath.Child("extraArgs"))...)
-	return allErrs
-}
-
-// ValidateControllerManager validates the controller manager object and collects all encountered errors
-func ValidateControllerManager(a *kubeadm.ControlPlaneComponent, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-	allErrs = append(allErrs, ValidateExtraArgs(a.ExtraArgs, fldPath.Child("extraArgs"))...)
-	return allErrs
-}
-
-// ValidateScheduler validates the scheduler object and collects all encountered errors
-func ValidateScheduler(a *kubeadm.ControlPlaneComponent, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-	allErrs = append(allErrs, ValidateExtraArgs(a.ExtraArgs, fldPath.Child("extraArgs"))...)
 	return allErrs
 }
 
@@ -121,7 +98,7 @@ func ValidateJoinControlPlane(c *kubeadm.JoinControlPlane, fldPath *field.Path) 
 	allErrs := field.ErrorList{}
 	if c != nil {
 		allErrs = append(allErrs, ValidateAPIEndpoint(&c.LocalAPIEndpoint, fldPath.Child("localAPIEndpoint"))...)
-		allErrs = append(allErrs, ValidateCertificateKey(c.CertificateKey, fldPath.Child("certificateKey"))...)
+		// TODO: Maybe validate that .CertificateKey is a valid hex encoded AES key
 	}
 	return allErrs
 }
@@ -138,8 +115,6 @@ func ValidateNodeRegistrationOptions(nro *kubeadm.NodeRegistrationOptions, fldPa
 		}
 	}
 	allErrs = append(allErrs, ValidateSocketPath(nro.CRISocket, fldPath.Child("criSocket"))...)
-	allErrs = append(allErrs, ValidateExtraArgs(nro.KubeletExtraArgs, fldPath.Child("kubeletExtraArgs"))...)
-	allErrs = append(allErrs, ValidateImagePullPolicy(nro.ImagePullPolicy, fldPath.Child("imagePullPolicy"))...)
 	// TODO: Maybe validate .Taints as well in the future using something like validateNodeTaints() in pkg/apis/core/validation
 	return allErrs
 }
@@ -263,7 +238,7 @@ func ValidateTokenGroups(usages []string, groups []string, fldPath *field.Path) 
 	allErrs := field.ErrorList{}
 
 	// adding groups only makes sense for authentication
-	usagesSet := sets.New(usages...)
+	usagesSet := sets.NewString(usages...)
 	usageAuthentication := strings.TrimPrefix(bootstrapapi.BootstrapTokenUsageAuthentication, bootstrapapi.BootstrapTokenUsagePrefix)
 	if len(groups) > 0 && !usagesSet.Has(usageAuthentication) {
 		allErrs = append(allErrs, field.Invalid(fldPath, groups, fmt.Sprintf("token groups cannot be specified unless --usages includes %q", usageAuthentication)))
@@ -312,7 +287,6 @@ func ValidateEtcd(e *kubeadm.Etcd, fldPath *field.Path) field.ErrorList {
 		if len(e.Local.ImageRepository) > 0 {
 			allErrs = append(allErrs, ValidateImageRepository(e.Local.ImageRepository, localPath.Child("imageRepository"))...)
 		}
-		allErrs = append(allErrs, ValidateExtraArgs(e.Local.ExtraArgs, localPath.Child("extraArgs"))...)
 	}
 	if e.External != nil {
 		requireHTTPS := true
@@ -329,14 +303,7 @@ func ValidateEtcd(e *kubeadm.Etcd, fldPath *field.Path) field.ErrorList {
 			allErrs = append(allErrs, field.Invalid(externalPath, "", "setting .Etcd.External.CertFile and .Etcd.External.KeyFile requires .Etcd.External.CAFile"))
 		}
 
-		if len(e.External.Endpoints) == 0 {
-			allErrs = append(allErrs, field.Invalid(externalPath.Child("endpoints"), "", "at least one endpoint must be specified"))
-		} else {
-			allErrs = append(allErrs, ValidateURLs(e.External.Endpoints, requireHTTPS, externalPath.Child("endpoints"))...)
-		}
-
-		allErrs = append(allErrs, ValidateURLs(e.External.HTTPEndpoints, false /* requireHTTPS */, externalPath.Child("httpEndpoints"))...)
-
+		allErrs = append(allErrs, ValidateURLs(e.External.Endpoints, requireHTTPS, externalPath.Child("endpoints"))...)
 		if e.External.CAFile != "" {
 			allErrs = append(allErrs, ValidateAbsolutePath(e.External.CAFile, externalPath.Child("caFile"))...)
 		}
@@ -346,23 +313,6 @@ func ValidateEtcd(e *kubeadm.Etcd, fldPath *field.Path) field.ErrorList {
 		if e.External.KeyFile != "" {
 			allErrs = append(allErrs, ValidateAbsolutePath(e.External.KeyFile, externalPath.Child("keyFile"))...)
 		}
-	}
-	return allErrs
-}
-
-// ValidateEncryptionAlgorithm validates the public key algorithm
-func ValidateEncryptionAlgorithm(algo kubeadm.EncryptionAlgorithmType, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-	knownAlgorithms := sets.New(
-		kubeadm.EncryptionAlgorithmECDSAP384,
-		kubeadm.EncryptionAlgorithmECDSAP256,
-		kubeadm.EncryptionAlgorithmRSA2048,
-		kubeadm.EncryptionAlgorithmRSA3072,
-		kubeadm.EncryptionAlgorithmRSA4096,
-	)
-	if !knownAlgorithms.Has(algo) {
-		msg := fmt.Sprintf("Invalid encryption algorithm %q. Must be one of %v", algo, sets.List(knownAlgorithms))
-		allErrs = append(allErrs, field.Invalid(fldPath, algo, msg))
 	}
 	return allErrs
 }
@@ -528,10 +478,9 @@ func getClusterNodeMask(c *kubeadm.ClusterConfiguration, isIPv6 bool) (int, erro
 		maskArg = "node-cidr-mask-size-ipv4"
 	}
 
-	maskValue, _ := kubeadm.GetArgValue(c.ControllerManager.ExtraArgs, maskArg, -1)
-	if len(maskValue) != 0 {
+	if v, ok := c.ControllerManager.ExtraArgs[maskArg]; ok && v != "" {
 		// assume it is an integer, if not it will fail later
-		maskSize, err = strconv.Atoi(maskValue)
+		maskSize, err = strconv.Atoi(v)
 		if err != nil {
 			return 0, errors.Wrapf(err, "could not parse the value of the kube-controller-manager flag %s as an integer", maskArg)
 		}
@@ -546,6 +495,12 @@ func getClusterNodeMask(c *kubeadm.ClusterConfiguration, isIPv6 bool) (int, erro
 // ValidateDNS validates the DNS object and collects all encountered errors
 func ValidateDNS(dns *kubeadm.DNS, fldPath *field.Path) field.ErrorList {
 	allErrs := field.ErrorList{}
+
+	// TODO: Remove with v1beta2 https://github.com/kubernetes/kubeadm/issues/2459
+	const kubeDNSType = "kube-dns"
+	if dns.Type == kubeDNSType {
+		allErrs = append(allErrs, field.Invalid(fldPath, dns.Type, fmt.Sprintf("DNS type %q is no longer supported", kubeDNSType)))
+	}
 
 	if len(dns.ImageRepository) > 0 {
 		allErrs = append(allErrs, ValidateImageRepository(dns.ImageRepository, fldPath.Child("imageRepository"))...)
@@ -569,8 +524,7 @@ func ValidateNetworking(c *kubeadm.ClusterConfiguration, fldPath *field.Path) fi
 	}
 	if len(c.Networking.PodSubnet) != 0 {
 		allErrs = append(allErrs, ValidateIPNetFromString(c.Networking.PodSubnet, constants.MinimumAddressesInPodSubnet, fldPath.Child("podSubnet"))...)
-		val, _ := kubeadm.GetArgValue(c.ControllerManager.ExtraArgs, "allocate-node-cidrs", -1)
-		if val != "false" {
+		if c.ControllerManager.ExtraArgs["allocate-node-cidrs"] != "false" {
 			// Pod subnet was already validated, we need to validate now against the node-mask
 			allErrs = append(allErrs, ValidatePodSubnetNodeMask(c.Networking.PodSubnet, c, fldPath.Child("podSubnet"))...)
 		}
@@ -610,16 +564,14 @@ func ValidateMixedArguments(flag *pflag.FlagSet) error {
 }
 
 func isAllowedFlag(flagName string) bool {
-	allowedFlags := sets.New(kubeadmcmdoptions.CfgPath,
+	allowedFlags := sets.NewString(kubeadmcmdoptions.CfgPath,
 		kubeadmcmdoptions.IgnorePreflightErrors,
 		kubeadmcmdoptions.DryRun,
 		kubeadmcmdoptions.KubeconfigPath,
 		kubeadmcmdoptions.NodeName,
 		kubeadmcmdoptions.KubeconfigDir,
 		kubeadmcmdoptions.UploadCerts,
-		kubeadmcmdoptions.PrintManifest,
-		"allow-missing-template-keys", "output", "show-managed-fields",
-		"print-join-command", "rootfs", "v", "log-file", "yes")
+		"print-join-command", "rootfs", "v", "log-file")
 	if allowedFlags.Has(flagName) {
 		return true
 	}
@@ -648,34 +600,22 @@ func ValidateAPIEndpoint(c *kubeadm.APIEndpoint, fldPath *field.Path) field.Erro
 	return allErrs
 }
 
-// ValidateCertificateKey validates the certificate key is a valid hex encoded AES key
-func ValidateCertificateKey(certificateKey string, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-
-	if len(certificateKey) > 0 {
-		decodedKey, err := hex.DecodeString(certificateKey)
-		if err != nil {
-			return append(allErrs, field.Invalid(fldPath, certificateKey, fmt.Sprintf("certificate key decoding error: %v", err)))
-		}
-
-		k := len(decodedKey)
-		if k != constants.CertificateKeySize {
-			allErrs = append(allErrs, field.Invalid(fldPath, certificateKey, fmt.Sprintf("invalid certificate key size %d, the key must be an AES key of size %d", k, constants.CertificateKeySize)))
-		}
-	}
-
-	return allErrs
-}
-
 // ValidateIgnorePreflightErrors validates duplicates in:
 // - ignore-preflight-errors flag and
 // - ignorePreflightErrors field in {Init,Join}Configuration files.
-func ValidateIgnorePreflightErrors(ignorePreflightErrorsFromCLI, ignorePreflightErrorsFromConfigFile []string) (sets.Set[string], error) {
-	ignoreErrors := sets.New[string]()
+func ValidateIgnorePreflightErrors(ignorePreflightErrorsFromCLI, ignorePreflightErrorsFromConfigFile []string) (sets.String, error) {
+	ignoreErrors := sets.NewString()
 	allErrs := field.ErrorList{}
 
 	for _, item := range ignorePreflightErrorsFromConfigFile {
 		ignoreErrors.Insert(strings.ToLower(item)) // parameters are case insensitive
+	}
+
+	if ignoreErrors.Has("all") {
+		// "all" is forbidden in config files. Administrators should use an
+		// explicit list of errors they want to ignore, as it can be risky to
+		// mask all errors in such a way. Hence, we return an error:
+		allErrs = append(allErrs, field.Invalid(field.NewPath("ignorePreflightErrors"), "all", "'all' cannot be used in configuration file"))
 	}
 
 	for _, item := range ignorePreflightErrorsFromCLI {
@@ -683,7 +623,7 @@ func ValidateIgnorePreflightErrors(ignorePreflightErrorsFromCLI, ignorePreflight
 	}
 
 	if ignoreErrors.Has("all") && ignoreErrors.Len() > 1 {
-		allErrs = append(allErrs, field.Invalid(field.NewPath("ignore-preflight-errors"), strings.Join(sets.List(ignoreErrors), ","), "don't specify individual checks if 'all' is used"))
+		allErrs = append(allErrs, field.Invalid(field.NewPath("ignore-preflight-errors"), strings.Join(ignoreErrors.List(), ","), "don't specify individual checks if 'all' is used"))
 	}
 
 	return ignoreErrors, allErrs.ToAggregate()
@@ -719,96 +659,5 @@ func ValidateImageRepository(imageRepository string, fldPath *field.Path) field.
 		return append(allErrs, field.Invalid(fldPath, imageRepository, "invalid image repository format"))
 	}
 
-	return allErrs
-}
-
-// ValidateResetConfiguration validates a ResetConfiguration object and collects all encountered errors
-func ValidateResetConfiguration(c *kubeadm.ResetConfiguration) field.ErrorList {
-	allErrs := field.ErrorList{}
-	allErrs = append(allErrs, ValidateSocketPath(c.CRISocket, field.NewPath("criSocket"))...)
-	allErrs = append(allErrs, ValidateAbsolutePath(c.CertificatesDir, field.NewPath("certificatesDir"))...)
-	allErrs = append(allErrs, ValidateUnmountFlags(c.UnmountFlags, field.NewPath("unmountFlags"))...)
-	return allErrs
-}
-
-// ValidateExtraArgs validates a set of arguments and collects all encountered errors
-func ValidateExtraArgs(args []kubeadm.Arg, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-
-	for idx, arg := range args {
-		if len(arg.Name) == 0 {
-			allErrs = append(allErrs, field.Invalid(fldPath, fmt.Sprintf("index %d", idx), "argument has no name"))
-		}
-	}
-
-	return allErrs
-}
-
-// ValidateUnmountFlags validates a set of unmount flags and collects all encountered errors
-func ValidateUnmountFlags(flags []string, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-
-	for idx, flag := range flags {
-		switch flag {
-		case kubeadm.UnmountFlagMNTForce, kubeadm.UnmountFlagMNTDetach, kubeadm.UnmountFlagMNTExpire, kubeadm.UnmountFlagUmountNoFollow:
-			continue
-		default:
-			allErrs = append(allErrs, field.Invalid(fldPath, fmt.Sprintf("index %d", idx), fmt.Sprintf("unknown unmount flag %s", flag)))
-		}
-	}
-
-	return allErrs
-}
-
-// ValidateImagePullPolicy validates if the user specified pull policy is correct
-func ValidateImagePullPolicy(policy corev1.PullPolicy, fldPath *field.Path) field.ErrorList {
-	allErrs := field.ErrorList{}
-	switch policy {
-	case "", corev1.PullAlways, corev1.PullIfNotPresent, corev1.PullNever:
-		return allErrs
-	default:
-		allErrs = append(allErrs, field.Invalid(fldPath, policy, "invalid pull policy"))
-		return allErrs
-	}
-}
-
-// ValidateUpgradeConfiguration validates a UpgradeConfiguration object and collects all encountered errors
-func ValidateUpgradeConfiguration(c *kubeadm.UpgradeConfiguration) field.ErrorList {
-	allErrs := field.ErrorList{}
-	if c.Apply.Patches != nil {
-		allErrs = append(allErrs, ValidateAbsolutePath(c.Apply.Patches.Directory,
-			field.NewPath("apply").Child("patches").Child("directory"))...)
-	}
-	if c.Node.Patches != nil {
-		allErrs = append(allErrs, ValidateAbsolutePath(c.Node.Patches.Directory,
-			field.NewPath("node").Child("patches").Child("directory"))...)
-	}
-	allErrs = append(allErrs, ValidateImagePullPolicy(c.Apply.ImagePullPolicy,
-		field.NewPath("apply").Child("imagePullPolicy"))...)
-	allErrs = append(allErrs, ValidateImagePullPolicy(c.Node.ImagePullPolicy,
-		field.NewPath("node").Child("imagePullPolicy"))...)
-	return allErrs
-}
-
-// ValidateCertValidity validates if the values for cert validity are too big or don't match
-func ValidateCertValidity(cfg *kubeadm.ClusterConfiguration) []error {
-	var allErrs []error
-	if cfg.CertificateValidityPeriod != nil && cfg.CertificateValidityPeriod.Duration > constants.CertificateValidityPeriod {
-		allErrs = append(allErrs,
-			errors.Errorf("certificateValidityPeriod: the value %v is more than the recommended default for certificate expiration: %v",
-				cfg.CertificateValidityPeriod.Duration, constants.CertificateValidityPeriod))
-	}
-	if cfg.CACertificateValidityPeriod != nil && cfg.CACertificateValidityPeriod.Duration > constants.CACertificateValidityPeriod {
-		allErrs = append(allErrs,
-			errors.Errorf("caCertificateValidityPeriod: the value %v is more than the recommended default for CA certificate expiration: %v",
-				cfg.CACertificateValidityPeriod.Duration, constants.CACertificateValidityPeriod))
-	}
-	if cfg.CertificateValidityPeriod != nil && cfg.CACertificateValidityPeriod != nil {
-		if cfg.CertificateValidityPeriod.Duration > cfg.CACertificateValidityPeriod.Duration {
-			allErrs = append(allErrs,
-				errors.Errorf("certificateValidityPeriod: the value %v is more than the caCertificateValidityPeriod: %v",
-					cfg.CertificateValidityPeriod.Duration, cfg.CACertificateValidityPeriod.Duration))
-		}
-	}
 	return allErrs
 }

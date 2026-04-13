@@ -1,13 +1,10 @@
 package outline
 
 import (
-	"bytes"
-	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/token"
-	"strconv"
 	"strings"
 
 	"golang.org/x/tools/go/ast/inspector"
@@ -87,36 +84,13 @@ func (o *outline) String() string {
 // StringIndent returns a CSV-formated outline, but every line is indented by
 // one 'width' of spaces for every level of nesting.
 func (o *outline) StringIndent(width int) string {
-	var b bytes.Buffer
-	b.WriteString("Name,Text,Start,End,Spec,Focused,Pending,Labels\n")
-
-	csvWriter := csv.NewWriter(&b)
+	var b strings.Builder
+	b.WriteString("Name,Text,Start,End,Spec,Focused,Pending\n")
 
 	currentIndent := 0
 	pre := func(n *ginkgoNode) {
 		b.WriteString(fmt.Sprintf("%*s", currentIndent, ""))
-		var labels string
-		if len(n.Labels) == 1 {
-			labels = n.Labels[0]
-		} else {
-			labels = strings.Join(n.Labels, ", ")
-		}
-
-		row := []string{
-			n.Name,
-			n.Text,
-			strconv.Itoa(n.Start),
-			strconv.Itoa(n.End),
-			strconv.FormatBool(n.Spec),
-			strconv.FormatBool(n.Focused),
-			strconv.FormatBool(n.Pending),
-			labels,
-		}
-		csvWriter.Write(row)
-
-		// Ensure we write to `b' before the next `b.WriteString()', which might be adding indentation
-		csvWriter.Flush()
-
+		b.WriteString(fmt.Sprintf("%s,%s,%d,%d,%t,%t,%t\n", n.Name, n.Text, n.Start, n.End, n.Spec, n.Focused, n.Pending))
 		currentIndent += width
 	}
 	post := func(n *ginkgoNode) {
@@ -125,6 +99,5 @@ func (o *outline) StringIndent(width int) string {
 	for _, n := range o.Nodes {
 		n.Walk(pre, post)
 	}
-
 	return b.String()
 }

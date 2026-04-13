@@ -41,11 +41,8 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/component-helpers/storage/volume"
 	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
-	_ "k8s.io/klog/v2/ktesting/init"
 	"k8s.io/kubernetes/pkg/controller"
 	pvtesting "k8s.io/kubernetes/pkg/controller/volume/persistentvolume/testing"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/feature"
 )
 
 var (
@@ -121,12 +118,11 @@ var (
 
 	// node topology for CSI migration
 	zone1Labels = map[string]string{v1.LabelFailureDomainBetaZone: "us-east-1", v1.LabelFailureDomainBetaRegion: "us-east-1a"}
-
-	// csiCapacity objects
-	networkAttachedCapacity = makeCapacity("net", waitClassWithProvisioner, nil, "1Gi", "")
-	node1Capacity           = makeCapacity("net", waitClassWithProvisioner, node1, "1Gi", "")
-	node2Capacity           = makeCapacity("net", waitClassWithProvisioner, node2, "1Gi", "")
 )
+
+func init() {
+	klog.InitFlags(nil)
+}
 
 type testEnv struct {
 	client                  clientset.Interface
@@ -136,16 +132,17 @@ type testEnv struct {
 	internalPodInformer     coreinformers.PodInformer
 	internalNodeInformer    coreinformers.NodeInformer
 	internalCSINodeInformer storageinformers.CSINodeInformer
+	internalPVCache         *assumeCache
+	internalPVCCache        *assumeCache
 
 	// For CSIStorageCapacity feature testing:
 	internalCSIDriverInformer          storageinformers.CSIDriverInformer
 	internalCSIStorageCapacityInformer storageinformers.CSIStorageCapacityInformer
 }
 
-func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
+func newTestBinder(t *testing.T, stopCh <-chan struct{}) *testEnv {
 	client := &fake.Clientset{}
-	logger := klog.FromContext(ctx)
-	reactor := pvtesting.NewVolumeReactor(ctx, client, nil, nil, nil)
+	reactor := pvtesting.NewVolumeReactor(client, nil, nil, nil)
 	// TODO refactor all tests to use real watch mechanism, see #72327
 	client.AddWatchReactor("*", func(action k8stesting.Action) (handled bool, ret watch.Interface, err error) {
 		gvr := action.GetResource()
@@ -169,10 +166,8 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 		CSIDriverInformer:          csiDriverInformer,
 		CSIStorageCapacityInformer: csiStorageCapacityInformer,
 	}
-	binder, err := NewVolumeBinder(
-		logger,
+	binder := NewVolumeBinder(
 		client,
-		feature.Features{},
 		podInformer,
 		nodeInformer,
 		csiNodeInformer,
@@ -181,15 +176,12 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 		classInformer,
 		capacityCheck,
 		10*time.Second)
-	if err != nil {
-		t.Fatalf("Failed to create VolumeBinder: %v", err)
-	}
 
 	// Wait for informers cache sync
-	informerFactory.Start(ctx.Done())
-	for v, synced := range informerFactory.WaitForCacheSync(ctx.Done()) {
+	informerFactory.Start(stopCh)
+	for v, synced := range informerFactory.WaitForCacheSync(stopCh) {
 		if !synced {
-			logger.Error(nil, "Error syncing informer", "informer", v)
+			klog.ErrorS(nil, "Error syncing informer", "informer", v)
 			os.Exit(1)
 		}
 	}
@@ -258,6 +250,18 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 		t.Fatalf("Failed to convert to internal binder")
 	}
 
+	pvCache := internalBinder.pvCache
+	internalPVCache, ok := pvCache.(*pvAssumeCache).AssumeCache.(*assumeCache)
+	if !ok {
+		t.Fatalf("Failed to convert to internal PV cache")
+	}
+
+	pvcCache := internalBinder.pvcCache
+	internalPVCCache, ok := pvcCache.(*pvcAssumeCache).AssumeCache.(*assumeCache)
+	if !ok {
+		t.Fatalf("Failed to convert to internal PVC cache")
+	}
+
 	return &testEnv{
 		client:                  client,
 		reactor:                 reactor,
@@ -266,6 +270,8 @@ func newTestBinder(t *testing.T, ctx context.Context) *testEnv {
 		internalPodInformer:     podInformer,
 		internalNodeInformer:    nodeInformer,
 		internalCSINodeInformer: csiNodeInformer,
+		internalPVCache:         internalPVCache,
+		internalPVCCache:        internalPVCCache,
 
 		internalCSIDriverInformer:          csiDriverInformer,
 		internalCSIStorageCapacityInformer: csiStorageCapacityInformer,
@@ -298,11 +304,10 @@ func (env *testEnv) addCSIStorageCapacities(capacities []*storagev1.CSIStorageCa
 	}
 }
 
-func (env *testEnv) initClaims(t *testing.T, cachedPVCs []*v1.PersistentVolumeClaim, apiPVCs []*v1.PersistentVolumeClaim) {
+func (env *testEnv) initClaims(cachedPVCs []*v1.PersistentVolumeClaim, apiPVCs []*v1.PersistentVolumeClaim) {
+	internalPVCCache := env.internalPVCCache
 	for _, pvc := range cachedPVCs {
-		if err := env.internalBinder.pvcCache.store.Add(pvc); err != nil {
-			t.Fatalf("error adding PVC %s/%s to cache: %v", pvc.Namespace, pvc.Name, err)
-		}
+		internalPVCCache.add(pvc)
 		if apiPVCs == nil {
 			env.reactor.AddClaim(pvc)
 		}
@@ -312,11 +317,10 @@ func (env *testEnv) initClaims(t *testing.T, cachedPVCs []*v1.PersistentVolumeCl
 	}
 }
 
-func (env *testEnv) initVolumes(t *testing.T, cachedPVs []*v1.PersistentVolume, apiPVs []*v1.PersistentVolume) {
+func (env *testEnv) initVolumes(cachedPVs []*v1.PersistentVolume, apiPVs []*v1.PersistentVolume) {
+	internalPVCache := env.internalPVCache
 	for _, pv := range cachedPVs {
-		if err := env.internalBinder.pvCache.store.Add(pv); err != nil {
-			t.Fatalf("error adding PV %s to cache: %v", pv.Name, err)
-		}
+		internalPVCache.add(pv)
 		if apiPVs == nil {
 			env.reactor.AddVolume(pv)
 		}
@@ -324,6 +328,7 @@ func (env *testEnv) initVolumes(t *testing.T, cachedPVs []*v1.PersistentVolume, 
 	for _, pv := range apiPVs {
 		env.reactor.AddVolume(pv)
 	}
+
 }
 
 func (env *testEnv) updateVolumes(ctx context.Context, pvs []*v1.PersistentVolume) error {
@@ -334,11 +339,15 @@ func (env *testEnv) updateVolumes(ctx context.Context, pvs []*v1.PersistentVolum
 		}
 		pvs[i] = newPv
 	}
-	return wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 3*time.Second, false, func(ctx context.Context) (bool, error) {
+	return wait.Poll(100*time.Millisecond, 3*time.Second, func() (bool, error) {
 		for _, pv := range pvs {
-			pvInCache, err := env.internalBinder.pvCache.GetAPIObj(pv.Name)
-			if pvInCache == nil || err != nil {
+			obj, err := env.internalPVCache.GetAPIObj(pv.Name)
+			if obj == nil || err != nil {
 				return false, nil
+			}
+			pvInCache, ok := obj.(*v1.PersistentVolume)
+			if !ok {
+				return false, fmt.Errorf("PV %s invalid object", pvInCache.Name)
 			}
 			if versioner.CompareResourceVersion(pvInCache, pv) != 0 {
 				return false, nil
@@ -356,11 +365,15 @@ func (env *testEnv) updateClaims(ctx context.Context, pvcs []*v1.PersistentVolum
 		}
 		pvcs[i] = newPvc
 	}
-	return wait.PollUntilContextTimeout(ctx, 100*time.Millisecond, 3*time.Second, false, func(ctx context.Context) (bool, error) {
+	return wait.Poll(100*time.Millisecond, 3*time.Second, func() (bool, error) {
 		for _, pvc := range pvcs {
-			pvcInCache, err := env.internalBinder.pvcCache.GetAPIObj(getPVCName(pvc))
-			if pvcInCache == nil || err != nil {
+			obj, err := env.internalPVCCache.GetAPIObj(getPVCName(pvc))
+			if obj == nil || err != nil {
 				return false, nil
+			}
+			pvcInCache, ok := obj.(*v1.PersistentVolumeClaim)
+			if !ok {
+				return false, fmt.Errorf("PVC %s invalid object", pvcInCache.Name)
 			}
 			if versioner.CompareResourceVersion(pvcInCache, pvc) != 0 {
 				return false, nil
@@ -370,19 +383,15 @@ func (env *testEnv) updateClaims(ctx context.Context, pvcs []*v1.PersistentVolum
 	})
 }
 
-func (env *testEnv) deleteVolumes(t *testing.T, pvs []*v1.PersistentVolume) {
+func (env *testEnv) deleteVolumes(pvs []*v1.PersistentVolume) {
 	for _, pv := range pvs {
-		if err := env.internalBinder.pvCache.store.Delete(pv); err != nil {
-			t.Fatalf("Error deleting PV %s: %v", pv.Name, err)
-		}
+		env.internalPVCache.delete(pv)
 	}
 }
 
-func (env *testEnv) deleteClaims(t *testing.T, pvcs []*v1.PersistentVolumeClaim) {
+func (env *testEnv) deleteClaims(pvcs []*v1.PersistentVolumeClaim) {
 	for _, pvc := range pvcs {
-		if err := env.internalBinder.pvcCache.store.Delete(pvc); err != nil {
-			t.Fatalf("Error deleting PVC %s/%s: %v", pvc.Namespace, pvc.Name, err)
-		}
+		env.internalPVCCache.delete(pvc)
 	}
 }
 
@@ -402,14 +411,14 @@ func (env *testEnv) assumeVolumes(t *testing.T, node string, pod *v1.Pod, bindin
 	}
 }
 
-func (env *testEnv) validatePodCache(t *testing.T, node string, pod *v1.Pod, podVolumes *PodVolumes, expectedBindings []*BindingInfo, expectedProvisionings []*DynamicProvision) {
+func (env *testEnv) validatePodCache(t *testing.T, node string, pod *v1.Pod, podVolumes *PodVolumes, expectedBindings []*BindingInfo, expectedProvisionings []*v1.PersistentVolumeClaim) {
 	var (
 		bindings          []*BindingInfo
-		dynamicProvisions []*DynamicProvision
+		provisionedClaims []*v1.PersistentVolumeClaim
 	)
 	if podVolumes != nil {
 		bindings = podVolumes.StaticBindings
-		dynamicProvisions = podVolumes.DynamicProvisions
+		provisionedClaims = podVolumes.DynamicProvisions
 	}
 	if aLen, eLen := len(bindings), len(expectedBindings); aLen != eLen {
 		t.Errorf("expected %v bindings, got %v", eLen, aLen)
@@ -433,17 +442,17 @@ func (env *testEnv) validatePodCache(t *testing.T, node string, pod *v1.Pod, pod
 		}
 	}
 
-	if aLen, eLen := len(dynamicProvisions), len(expectedProvisionings); aLen != eLen {
+	if aLen, eLen := len(provisionedClaims), len(expectedProvisionings); aLen != eLen {
 		t.Errorf("expected %v provisioned claims, got %v", eLen, aLen)
-	} else if expectedProvisionings == nil && dynamicProvisions != nil {
+	} else if expectedProvisionings == nil && provisionedClaims != nil {
 		// nil and empty are different
 		t.Error("expected nil provisionings, got empty")
-	} else if expectedProvisionings != nil && dynamicProvisions == nil {
+	} else if expectedProvisionings != nil && provisionedClaims == nil {
 		// nil and empty are different
 		t.Error("expected empty provisionings, got nil")
 	} else {
 		for i := 0; i < aLen; i++ {
-			if diff := cmp.Diff(expectedProvisionings[i], dynamicProvisions[i]); diff != "" {
+			if diff := cmp.Diff(expectedProvisionings[i], provisionedClaims[i]); diff != "" {
 				t.Errorf("provisioned claims doesn't match (-want, +got):\n%s", diff)
 			}
 		}
@@ -454,9 +463,9 @@ func (env *testEnv) validateAssume(t *testing.T, pod *v1.Pod, bindings []*Bindin
 	// Check pv cache
 	pvCache := env.internalBinder.pvCache
 	for _, b := range bindings {
-		pv, err := pvCache.Get(b.pv.Name)
+		pv, err := pvCache.GetPV(b.pv.Name)
 		if err != nil {
-			t.Errorf("Get PV %q returned error: %v", b.pv.Name, err)
+			t.Errorf("GetPV %q returned error: %v", b.pv.Name, err)
 			continue
 		}
 		if pv.Spec.ClaimRef == nil {
@@ -475,9 +484,9 @@ func (env *testEnv) validateAssume(t *testing.T, pod *v1.Pod, bindings []*Bindin
 	pvcCache := env.internalBinder.pvcCache
 	for _, p := range provisionings {
 		pvcKey := getPVCName(p)
-		pvc, err := pvcCache.Get(pvcKey)
+		pvc, err := pvcCache.GetPVC(pvcKey)
 		if err != nil {
-			t.Errorf("Get PVC %q returned error: %v", pvcKey, err)
+			t.Errorf("GetPVC %q returned error: %v", pvcKey, err)
 			continue
 		}
 		if pvc.Annotations[volume.AnnSelectedNode] != nodeLabelValue {
@@ -490,8 +499,8 @@ func (env *testEnv) validateCacheRestored(t *testing.T, pod *v1.Pod, bindings []
 	// All PVs have been unmodified in cache
 	pvCache := env.internalBinder.pvCache
 	for _, b := range bindings {
-		pv, _ := pvCache.Get(b.pv.Name)
-		apiPV, _ := pvCache.GetAPIObj(b.pv.Name)
+		pv, _ := pvCache.GetPV(b.pv.Name)
+		apiPV, _ := pvCache.GetAPIPV(b.pv.Name)
 		// PV could be nil if it's missing from cache
 		if pv != nil && pv != apiPV {
 			t.Errorf("PV %q was modified in cache", b.pv.Name)
@@ -502,9 +511,9 @@ func (env *testEnv) validateCacheRestored(t *testing.T, pod *v1.Pod, bindings []
 	pvcCache := env.internalBinder.pvcCache
 	for _, p := range provisionings {
 		pvcKey := getPVCName(p)
-		pvc, err := pvcCache.Get(pvcKey)
+		pvc, err := pvcCache.GetPVC(pvcKey)
 		if err != nil {
-			t.Errorf("Get PVC %q returned error: %v", pvcKey, err)
+			t.Errorf("GetPVC %q returned error: %v", pvcKey, err)
 			continue
 		}
 		if pvc.Annotations[volume.AnnSelectedNode] != "" {
@@ -522,9 +531,9 @@ func (env *testEnv) validateBind(
 	// Check pv cache
 	pvCache := env.internalBinder.pvCache
 	for _, pv := range expectedPVs {
-		cachedPV, err := pvCache.Get(pv.Name)
+		cachedPV, err := pvCache.GetPV(pv.Name)
 		if err != nil {
-			t.Errorf("Get PV %q returned error: %v", pv.Name, err)
+			t.Errorf("GetPV %q returned error: %v", pv.Name, err)
 		}
 		// Cache may be overridden by API object with higher version, compare but ignore resource version.
 		newCachedPV := cachedPV.DeepCopy()
@@ -549,9 +558,9 @@ func (env *testEnv) validateProvision(
 	// Check pvc cache
 	pvcCache := env.internalBinder.pvcCache
 	for _, pvc := range expectedPVCs {
-		cachedPVC, err := pvcCache.Get(getPVCName(pvc))
+		cachedPVC, err := pvcCache.GetPVC(getPVCName(pvc))
 		if err != nil {
-			t.Errorf("Get PVC %q returned error: %v", getPVCName(pvc), err)
+			t.Errorf("GetPVC %q returned error: %v", getPVCName(pvc), err)
 		}
 		// Cache may be overridden by API object with higher version, compare but ignore resource version.
 		newCachedPVC := cachedPVC.DeepCopy()
@@ -608,7 +617,7 @@ func makeTestPVC(name, size, node string, pvcBoundState int, pvName, resourceVer
 			ResourceVersion: resourceVersion,
 		},
 		Spec: v1.PersistentVolumeClaimSpec{
-			Resources: v1.VolumeResourceRequirements{
+			Resources: v1.ResourceRequirements{
 				Requests: v1.ResourceList{
 					v1.ResourceName(v1.ResourceStorage): resource.MustParse(size),
 				},
@@ -821,15 +830,15 @@ func checkReasons(t *testing.T, actual, expected ConflictReasons) {
 }
 
 // findPodVolumes gets and finds volumes for given pod and node
-func findPodVolumes(logger klog.Logger, binder SchedulerVolumeBinder, pod *v1.Pod, node *v1.Node) (*PodVolumes, ConflictReasons, error) {
-	podVolumeClaims, err := binder.GetPodVolumeClaims(logger, pod)
+func findPodVolumes(binder SchedulerVolumeBinder, pod *v1.Pod, node *v1.Node) (*PodVolumes, ConflictReasons, error) {
+	boundClaims, claimsToBind, unboundClaimsImmediate, err := binder.GetPodVolumes(pod)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(podVolumeClaims.unboundClaimsImmediate) > 0 {
+	if len(unboundClaimsImmediate) > 0 {
 		return nil, nil, fmt.Errorf("pod has unbound immediate PersistentVolumeClaims")
 	}
-	return binder.FindPodVolumes(logger, pod, podVolumeClaims, node)
+	return binder.FindPodVolumes(pod, boundClaims, claimsToBind, node)
 }
 
 func TestFindPodVolumesWithoutProvisioning(t *testing.T) {
@@ -981,13 +990,12 @@ func TestFindPodVolumesWithoutProvisioning(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType, csiDriver *storagev1.CSIDriver) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup
-		testEnv := newTestBinder(t, ctx)
-		testEnv.initVolumes(t, scenario.pvs, scenario.pvs)
+		testEnv := newTestBinder(t, ctx.Done())
+		testEnv.initVolumes(scenario.pvs, scenario.pvs)
 		if csiDriver != nil {
 			testEnv.addCSIDriver(csiDriver)
 		}
@@ -996,7 +1004,7 @@ func TestFindPodVolumesWithoutProvisioning(t *testing.T) {
 		if scenario.cachePVCs == nil {
 			scenario.cachePVCs = scenario.podPVCs
 		}
-		testEnv.initClaims(t, scenario.cachePVCs, scenario.cachePVCs)
+		testEnv.initClaims(scenario.cachePVCs, scenario.cachePVCs)
 
 		// b. Generate pod with given claims
 		if scenario.pod == nil {
@@ -1007,7 +1015,7 @@ func TestFindPodVolumesWithoutProvisioning(t *testing.T) {
 		}
 
 		// Execute
-		podVolumes, reasons, err := findPodVolumes(logger, testEnv.binder, scenario.pod, testNode)
+		podVolumes, reasons, err := findPodVolumes(testEnv.binder, scenario.pod, testNode)
 
 		// Validate
 		if !scenario.shouldFail && err != nil {
@@ -1047,7 +1055,7 @@ func TestFindPodVolumesWithProvisioning(t *testing.T) {
 
 		// Expected podBindingCache fields
 		expectedBindings   []*BindingInfo
-		expectedProvisions []*DynamicProvision
+		expectedProvisions []*v1.PersistentVolumeClaim
 
 		// Expected return values
 		reasons       ConflictReasons
@@ -1057,26 +1065,26 @@ func TestFindPodVolumesWithProvisioning(t *testing.T) {
 	scenarios := map[string]scenarioType{
 		"one-provisioned": {
 			podPVCs:            []*v1.PersistentVolumeClaim{provisionedPVC},
-			expectedProvisions: []*DynamicProvision{{PVC: provisionedPVC}},
+			expectedProvisions: []*v1.PersistentVolumeClaim{provisionedPVC},
 			needsCapacity:      true,
 		},
 		"two-unbound-pvcs,one-matched,one-provisioned": {
 			podPVCs:            []*v1.PersistentVolumeClaim{unboundPVC, provisionedPVC},
 			pvs:                []*v1.PersistentVolume{pvNode1a},
 			expectedBindings:   []*BindingInfo{makeBinding(unboundPVC, pvNode1a)},
-			expectedProvisions: []*DynamicProvision{{PVC: provisionedPVC}},
+			expectedProvisions: []*v1.PersistentVolumeClaim{provisionedPVC},
 			needsCapacity:      true,
 		},
 		"one-bound,one-provisioned": {
 			podPVCs:            []*v1.PersistentVolumeClaim{boundPVC, provisionedPVC},
 			pvs:                []*v1.PersistentVolume{pvBound},
-			expectedProvisions: []*DynamicProvision{{PVC: provisionedPVC}},
+			expectedProvisions: []*v1.PersistentVolumeClaim{provisionedPVC},
 			needsCapacity:      true,
 		},
 		"one-binding,one-selected-node": {
 			podPVCs:            []*v1.PersistentVolumeClaim{boundPVC, selectedNodePVC},
 			pvs:                []*v1.PersistentVolume{pvBound},
-			expectedProvisions: []*DynamicProvision{{PVC: selectedNodePVC}},
+			expectedProvisions: []*v1.PersistentVolumeClaim{selectedNodePVC},
 			needsCapacity:      true,
 		},
 		"immediate-unbound-pvc": {
@@ -1086,7 +1094,7 @@ func TestFindPodVolumesWithProvisioning(t *testing.T) {
 		"one-immediate-bound,one-provisioned": {
 			podPVCs:            []*v1.PersistentVolumeClaim{immediateBoundPVC, provisionedPVC},
 			pvs:                []*v1.PersistentVolume{pvBoundImmediate},
-			expectedProvisions: []*DynamicProvision{{PVC: provisionedPVC}},
+			expectedProvisions: []*v1.PersistentVolumeClaim{provisionedPVC},
 			needsCapacity:      true,
 		},
 		"invalid-provisioner": {
@@ -1109,13 +1117,12 @@ func TestFindPodVolumesWithProvisioning(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType, csiDriver *storagev1.CSIDriver) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup
-		testEnv := newTestBinder(t, ctx)
-		testEnv.initVolumes(t, scenario.pvs, scenario.pvs)
+		testEnv := newTestBinder(t, ctx.Done())
+		testEnv.initVolumes(scenario.pvs, scenario.pvs)
 		if csiDriver != nil {
 			testEnv.addCSIDriver(csiDriver)
 		}
@@ -1124,7 +1131,7 @@ func TestFindPodVolumesWithProvisioning(t *testing.T) {
 		if scenario.cachePVCs == nil {
 			scenario.cachePVCs = scenario.podPVCs
 		}
-		testEnv.initClaims(t, scenario.cachePVCs, scenario.cachePVCs)
+		testEnv.initClaims(scenario.cachePVCs, scenario.cachePVCs)
 
 		// b. Generate pod with given claims
 		if scenario.pod == nil {
@@ -1135,7 +1142,7 @@ func TestFindPodVolumesWithProvisioning(t *testing.T) {
 		}
 
 		// Execute
-		podVolumes, reasons, err := findPodVolumes(logger, testEnv.binder, scenario.pod, testNode)
+		podVolumes, reasons, err := findPodVolumes(testEnv.binder, scenario.pod, testNode)
 
 		// Validate
 		if !scenario.shouldFail && err != nil {
@@ -1217,13 +1224,12 @@ func TestFindPodVolumesWithCSIMigration(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup
-		testEnv := newTestBinder(t, ctx)
-		testEnv.initVolumes(t, scenario.pvs, scenario.pvs)
+		testEnv := newTestBinder(t, ctx.Done())
+		testEnv.initVolumes(scenario.pvs, scenario.pvs)
 
 		var node *v1.Node
 		if len(scenario.initNodes) > 0 {
@@ -1241,7 +1247,7 @@ func TestFindPodVolumesWithCSIMigration(t *testing.T) {
 		if scenario.cachePVCs == nil {
 			scenario.cachePVCs = scenario.podPVCs
 		}
-		testEnv.initClaims(t, scenario.cachePVCs, scenario.cachePVCs)
+		testEnv.initClaims(scenario.cachePVCs, scenario.cachePVCs)
 
 		// b. Generate pod with given claims
 		if scenario.pod == nil {
@@ -1252,7 +1258,7 @@ func TestFindPodVolumesWithCSIMigration(t *testing.T) {
 		}
 
 		// Execute
-		_, reasons, err := findPodVolumes(logger, testEnv.binder, scenario.pod, node)
+		_, reasons, err := findPodVolumes(testEnv.binder, scenario.pod, node)
 
 		// Validate
 		if !scenario.shouldFail && err != nil {
@@ -1272,17 +1278,17 @@ func TestFindPodVolumesWithCSIMigration(t *testing.T) {
 func TestAssumePodVolumes(t *testing.T) {
 	type scenarioType struct {
 		// Inputs
-		podPVCs           []*v1.PersistentVolumeClaim
-		pvs               []*v1.PersistentVolume
-		bindings          []*BindingInfo
-		dynamicProvisions []*DynamicProvision
+		podPVCs         []*v1.PersistentVolumeClaim
+		pvs             []*v1.PersistentVolume
+		bindings        []*BindingInfo
+		provisionedPVCs []*v1.PersistentVolumeClaim
 
 		// Expected return values
 		shouldFail       bool
 		expectedAllBound bool
 
 		expectedBindings      []*BindingInfo
-		expectedProvisionings []*DynamicProvision
+		expectedProvisionings []*v1.PersistentVolumeClaim
 	}
 	scenarios := map[string]scenarioType{
 		"all-bound": {
@@ -1295,21 +1301,21 @@ func TestAssumePodVolumes(t *testing.T) {
 			bindings:              []*BindingInfo{makeBinding(unboundPVC, pvNode1a)},
 			pvs:                   []*v1.PersistentVolume{pvNode1a},
 			expectedBindings:      []*BindingInfo{makeBinding(unboundPVC, pvNode1aBound)},
-			expectedProvisionings: []*DynamicProvision{},
+			expectedProvisionings: []*v1.PersistentVolumeClaim{},
 		},
 		"two-bindings": {
 			podPVCs:               []*v1.PersistentVolumeClaim{unboundPVC, unboundPVC2},
 			bindings:              []*BindingInfo{makeBinding(unboundPVC, pvNode1a), makeBinding(unboundPVC2, pvNode1b)},
 			pvs:                   []*v1.PersistentVolume{pvNode1a, pvNode1b},
 			expectedBindings:      []*BindingInfo{makeBinding(unboundPVC, pvNode1aBound), makeBinding(unboundPVC2, pvNode1bBound)},
-			expectedProvisionings: []*DynamicProvision{},
+			expectedProvisionings: []*v1.PersistentVolumeClaim{},
 		},
 		"pv-already-bound": {
 			podPVCs:               []*v1.PersistentVolumeClaim{unboundPVC},
 			bindings:              []*BindingInfo{makeBinding(unboundPVC, pvNode1aBound)},
 			pvs:                   []*v1.PersistentVolume{pvNode1aBound},
 			expectedBindings:      []*BindingInfo{makeBinding(unboundPVC, pvNode1aBound)},
-			expectedProvisionings: []*DynamicProvision{},
+			expectedProvisionings: []*v1.PersistentVolumeClaim{},
 		},
 		"tmpupdate-failed": {
 			podPVCs:    []*v1.PersistentVolumeClaim{unboundPVC},
@@ -1321,39 +1327,38 @@ func TestAssumePodVolumes(t *testing.T) {
 			podPVCs:               []*v1.PersistentVolumeClaim{unboundPVC, provisionedPVC},
 			bindings:              []*BindingInfo{makeBinding(unboundPVC, pvNode1a)},
 			pvs:                   []*v1.PersistentVolume{pvNode1a},
-			dynamicProvisions:     []*DynamicProvision{{PVC: provisionedPVC}},
+			provisionedPVCs:       []*v1.PersistentVolumeClaim{provisionedPVC},
 			expectedBindings:      []*BindingInfo{makeBinding(unboundPVC, pvNode1aBound)},
-			expectedProvisionings: []*DynamicProvision{{PVC: selectedNodePVC}},
+			expectedProvisionings: []*v1.PersistentVolumeClaim{selectedNodePVC},
 		},
 		"one-binding, one-provision-tmpupdate-failed": {
-			podPVCs:           []*v1.PersistentVolumeClaim{unboundPVC, provisionedPVCHigherVersion},
-			bindings:          []*BindingInfo{makeBinding(unboundPVC, pvNode1a)},
-			pvs:               []*v1.PersistentVolume{pvNode1a},
-			dynamicProvisions: []*DynamicProvision{{PVC: provisionedPVC2}},
-			shouldFail:        true,
+			podPVCs:         []*v1.PersistentVolumeClaim{unboundPVC, provisionedPVCHigherVersion},
+			bindings:        []*BindingInfo{makeBinding(unboundPVC, pvNode1a)},
+			pvs:             []*v1.PersistentVolume{pvNode1a},
+			provisionedPVCs: []*v1.PersistentVolumeClaim{provisionedPVC2},
+			shouldFail:      true,
 		},
 	}
 
 	run := func(t *testing.T, scenario scenarioType) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup
-		testEnv := newTestBinder(t, ctx)
-		testEnv.initClaims(t, scenario.podPVCs, scenario.podPVCs)
+		testEnv := newTestBinder(t, ctx.Done())
+		testEnv.initClaims(scenario.podPVCs, scenario.podPVCs)
 		pod := makePod("test-pod").
 			withNamespace("testns").
 			withNodeName("node1").
 			withPVCSVolume(scenario.podPVCs).Pod
 		podVolumes := &PodVolumes{
 			StaticBindings:    scenario.bindings,
-			DynamicProvisions: scenario.dynamicProvisions,
+			DynamicProvisions: scenario.provisionedPVCs,
 		}
-		testEnv.initVolumes(t, scenario.pvs, scenario.pvs)
+		testEnv.initVolumes(scenario.pvs, scenario.pvs)
 
 		// Execute
-		allBound, err := testEnv.binder.AssumePodVolumes(logger, pod, "node1", podVolumes)
+		allBound, err := testEnv.binder.AssumePodVolumes(pod, "node1", podVolumes)
 
 		// Validate
 		if !scenario.shouldFail && err != nil {
@@ -1369,14 +1374,12 @@ func TestAssumePodVolumes(t *testing.T) {
 			scenario.expectedBindings = scenario.bindings
 		}
 		if scenario.expectedProvisionings == nil {
-			scenario.expectedProvisionings = scenario.dynamicProvisions
+			scenario.expectedProvisionings = scenario.provisionedPVCs
 		}
 		if scenario.shouldFail {
-			pvcs := convertDynamicProvisionsToPVCs(scenario.dynamicProvisions)
-			testEnv.validateCacheRestored(t, pod, scenario.bindings, pvcs)
+			testEnv.validateCacheRestored(t, pod, scenario.bindings, scenario.provisionedPVCs)
 		} else {
-			pvcs := convertDynamicProvisionsToPVCs(scenario.expectedProvisionings)
-			testEnv.validateAssume(t, pod, scenario.expectedBindings, pvcs)
+			testEnv.validateAssume(t, pod, scenario.expectedBindings, scenario.expectedProvisionings)
 		}
 		testEnv.validatePodCache(t, pod.Spec.NodeName, pod, podVolumes, scenario.expectedBindings, scenario.expectedProvisionings)
 	}
@@ -1387,39 +1390,37 @@ func TestAssumePodVolumes(t *testing.T) {
 }
 
 func TestRevertAssumedPodVolumes(t *testing.T) {
-	logger, ctx := ktesting.NewTestContext(t)
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	podPVCs := []*v1.PersistentVolumeClaim{unboundPVC, provisionedPVC}
 	bindings := []*BindingInfo{makeBinding(unboundPVC, pvNode1a)}
 	pvs := []*v1.PersistentVolume{pvNode1a}
-	dynamicProvisions := []*DynamicProvision{{PVC: provisionedPVC}}
+	provisionedPVCs := []*v1.PersistentVolumeClaim{provisionedPVC}
 	expectedBindings := []*BindingInfo{makeBinding(unboundPVC, pvNode1aBound)}
 	expectedProvisionings := []*v1.PersistentVolumeClaim{selectedNodePVC}
 
 	// Setup
-	testEnv := newTestBinder(t, ctx)
-	testEnv.initClaims(t, podPVCs, podPVCs)
+	testEnv := newTestBinder(t, ctx.Done())
+	testEnv.initClaims(podPVCs, podPVCs)
 	pod := makePod("test-pod").
 		withNamespace("testns").
 		withNodeName("node1").
 		withPVCSVolume(podPVCs).Pod
 	podVolumes := &PodVolumes{
 		StaticBindings:    bindings,
-		DynamicProvisions: dynamicProvisions,
+		DynamicProvisions: provisionedPVCs,
 	}
-	testEnv.initVolumes(t, pvs, pvs)
+	testEnv.initVolumes(pvs, pvs)
 
-	allbound, err := testEnv.binder.AssumePodVolumes(logger, pod, "node1", podVolumes)
+	allbound, err := testEnv.binder.AssumePodVolumes(pod, "node1", podVolumes)
 	if allbound || err != nil {
 		t.Errorf("No volumes are assumed")
 	}
 	testEnv.validateAssume(t, pod, expectedBindings, expectedProvisionings)
 
-	claims := convertDynamicProvisionsToPVCs(dynamicProvisions)
 	testEnv.binder.RevertAssumedPodVolumes(podVolumes)
-	testEnv.validateCacheRestored(t, pod, bindings, claims)
+	testEnv.validateCacheRestored(t, pod, bindings, provisionedPVCs)
 }
 
 func TestBindAPIUpdate(t *testing.T) {
@@ -1517,12 +1518,11 @@ func TestBindAPIUpdate(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType) {
-		_, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup
-		testEnv := newTestBinder(t, ctx)
+		testEnv := newTestBinder(t, ctx.Done())
 		pod := makePod("test-pod").
 			withNamespace("testns").
 			withNodeName("node1").Pod
@@ -1532,8 +1532,8 @@ func TestBindAPIUpdate(t *testing.T) {
 		if scenario.apiPVCs == nil {
 			scenario.apiPVCs = scenario.cachedPVCs
 		}
-		testEnv.initVolumes(t, scenario.cachedPVs, scenario.apiPVs)
-		testEnv.initClaims(t, scenario.cachedPVCs, scenario.apiPVCs)
+		testEnv.initVolumes(scenario.cachedPVs, scenario.apiPVs)
+		testEnv.initClaims(scenario.cachedPVCs, scenario.apiPVCs)
 		testEnv.assumeVolumes(t, "node1", pod, scenario.bindings, scenario.provisionedPVCs)
 
 		// Execute
@@ -1716,30 +1716,29 @@ func TestCheckBindings(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// Setup
 		pod := makePod("test-pod").
 			withNamespace("testns").
 			withNodeName("node1").Pod
-		testEnv := newTestBinder(t, ctx)
+		testEnv := newTestBinder(t, ctx.Done())
 		testEnv.internalPodInformer.Informer().GetIndexer().Add(pod)
 		testEnv.initNodes([]*v1.Node{node1})
-		testEnv.initVolumes(t, scenario.initPVs, nil)
-		testEnv.initClaims(t, scenario.initPVCs, nil)
+		testEnv.initVolumes(scenario.initPVs, nil)
+		testEnv.initClaims(scenario.initPVCs, nil)
 		testEnv.assumeVolumes(t, "node1", pod, scenario.bindings, scenario.provisionedPVCs)
 
 		// Before execute
 		if scenario.deletePVs {
-			testEnv.deleteVolumes(t, scenario.initPVs)
+			testEnv.deleteVolumes(scenario.initPVs)
 		} else {
 			if err := testEnv.updateVolumes(ctx, scenario.apiPVs); err != nil {
 				t.Errorf("Failed to update PVs: %v", err)
 			}
 		}
 		if scenario.deletePVCs {
-			testEnv.deleteClaims(t, scenario.initPVCs)
+			testEnv.deleteClaims(scenario.initPVCs)
 		} else {
 			if err := testEnv.updateClaims(ctx, scenario.apiPVCs); err != nil {
 				t.Errorf("Failed to update PVCs: %v", err)
@@ -1747,7 +1746,7 @@ func TestCheckBindings(t *testing.T) {
 		}
 
 		// Execute
-		allBound, err := testEnv.internalBinder.checkBindings(logger, pod, scenario.bindings, scenario.provisionedPVCs)
+		allBound, err := testEnv.internalBinder.checkBindings(pod, scenario.bindings, scenario.provisionedPVCs)
 
 		// Validate
 		if !scenario.shouldFail && err != nil {
@@ -1842,20 +1841,19 @@ func TestCheckBindingsWithCSIMigration(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup
 		pod := makePod("test-pod").
 			withNamespace("testns").
 			withNodeName("node1").Pod
-		testEnv := newTestBinder(t, ctx)
+		testEnv := newTestBinder(t, ctx.Done())
 		testEnv.internalPodInformer.Informer().GetIndexer().Add(pod)
 		testEnv.initNodes(scenario.initNodes)
 		testEnv.initCSINodes(scenario.initCSINodes)
-		testEnv.initVolumes(t, scenario.initPVs, nil)
-		testEnv.initClaims(t, scenario.initPVCs, nil)
+		testEnv.initVolumes(scenario.initPVs, nil)
+		testEnv.initClaims(scenario.initPVCs, nil)
 		testEnv.assumeVolumes(t, "node1", pod, scenario.bindings, scenario.provisionedPVCs)
 
 		// Before execute
@@ -1867,7 +1865,7 @@ func TestCheckBindingsWithCSIMigration(t *testing.T) {
 		}
 
 		// Execute
-		allBound, err := testEnv.internalBinder.checkBindings(logger, pod, scenario.bindings, scenario.provisionedPVCs)
+		allBound, err := testEnv.internalBinder.checkBindings(pod, scenario.bindings, scenario.provisionedPVCs)
 
 		// Validate
 		if !scenario.shouldFail && err != nil {
@@ -2033,14 +2031,13 @@ func TestBindPodVolumes(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		// Setup
 		pod := makePod("test-pod").
 			withNamespace("testns").
 			withNodeName("node1").Pod
-		testEnv := newTestBinder(t, ctx)
+		testEnv := newTestBinder(t, ctx.Done())
 		testEnv.internalPodInformer.Informer().GetIndexer().Add(pod)
 		if scenario.nodes == nil {
 			scenario.nodes = []*v1.Node{node1}
@@ -2055,8 +2052,8 @@ func TestBindPodVolumes(t *testing.T) {
 				claimsToProvision = []*v1.PersistentVolumeClaim{scenario.claimToProvision}
 			}
 			testEnv.initNodes(scenario.nodes)
-			testEnv.initVolumes(t, scenario.initPVs, scenario.initPVs)
-			testEnv.initClaims(t, scenario.initPVCs, scenario.initPVCs)
+			testEnv.initVolumes(scenario.initPVs, scenario.initPVs)
+			testEnv.initClaims(scenario.initPVCs, scenario.initPVCs)
 			testEnv.assumeVolumes(t, "node1", pod, bindings, claimsToProvision)
 		}
 
@@ -2078,19 +2075,15 @@ func TestBindPodVolumes(t *testing.T) {
 			go func(scenario scenarioType) {
 				time.Sleep(5 * time.Second)
 				// Sleep a while to run after bindAPIUpdate in BindPodVolumes
-				logger.V(5).Info("Running delay function")
+				klog.V(5).InfoS("Running delay function")
 				scenario.delayFunc(t, ctx, testEnv, pod, scenario.initPVs, scenario.initPVCs)
 			}(scenario)
 		}
 
 		// Execute
-		dynamicProvisions := []*DynamicProvision{}
-		for _, claim := range claimsToProvision {
-			dynamicProvisions = append(dynamicProvisions, &DynamicProvision{PVC: claim})
-		}
 		podVolumes := &PodVolumes{
 			StaticBindings:    bindings,
-			DynamicProvisions: dynamicProvisions,
+			DynamicProvisions: claimsToProvision,
 		}
 		err := testEnv.binder.BindPodVolumes(ctx, pod, podVolumes)
 
@@ -2104,6 +2097,7 @@ func TestBindPodVolumes(t *testing.T) {
 	}
 
 	for name, scenario := range scenarios {
+		scenario := scenario
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			run(t, scenario)
@@ -2117,12 +2111,11 @@ func TestFindAssumeVolumes(t *testing.T) {
 	pvs := []*v1.PersistentVolume{pvNode2, pvNode1a, pvNode1c}
 
 	// Setup
-	logger, ctx := ktesting.NewTestContext(t)
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	testEnv := newTestBinder(t, ctx)
-	testEnv.initVolumes(t, pvs, pvs)
-	testEnv.initClaims(t, podPVCs, podPVCs)
+	testEnv := newTestBinder(t, ctx.Done())
+	testEnv.initVolumes(pvs, pvs)
+	testEnv.initClaims(podPVCs, podPVCs)
 	pod := makePod("test-pod").
 		withNamespace("testns").
 		withNodeName("node1").
@@ -2139,22 +2132,22 @@ func TestFindAssumeVolumes(t *testing.T) {
 
 	// Execute
 	// 1. Find matching PVs
-	podVolumes, reasons, err := findPodVolumes(logger, testEnv.binder, pod, testNode)
+	podVolumes, reasons, err := findPodVolumes(testEnv.binder, pod, testNode)
 	if err != nil {
-		t.Fatalf("Test failed: FindPodVolumes returned error: %v", err)
+		t.Errorf("Test failed: FindPodVolumes returned error: %v", err)
 	}
 	if len(reasons) > 0 {
-		t.Fatalf("Test failed: couldn't find PVs for all PVCs: %v", reasons)
+		t.Errorf("Test failed: couldn't find PVs for all PVCs: %v", reasons)
 	}
 	expectedBindings := podVolumes.StaticBindings
 
 	// 2. Assume matches
-	allBound, err := testEnv.binder.AssumePodVolumes(logger, pod, testNode.Name, podVolumes)
+	allBound, err := testEnv.binder.AssumePodVolumes(pod, testNode.Name, podVolumes)
 	if err != nil {
-		t.Fatalf("Test failed: AssumePodVolumes returned error: %v", err)
+		t.Errorf("Test failed: AssumePodVolumes returned error: %v", err)
 	}
 	if allBound {
-		t.Fatalf("Test failed: detected unbound volumes as bound")
+		t.Errorf("Test failed: detected unbound volumes as bound")
 	}
 	testEnv.validateAssume(t, pod, expectedBindings, nil)
 
@@ -2165,12 +2158,12 @@ func TestFindAssumeVolumes(t *testing.T) {
 	// This should always return the original chosen pv
 	// Run this many times in case sorting returns different orders for the two PVs.
 	for i := 0; i < 50; i++ {
-		podVolumes, reasons, err := findPodVolumes(logger, testEnv.binder, pod, testNode)
+		podVolumes, reasons, err := findPodVolumes(testEnv.binder, pod, testNode)
 		if err != nil {
-			t.Fatalf("Test failed: FindPodVolumes returned error: %v", err)
+			t.Errorf("Test failed: FindPodVolumes returned error: %v", err)
 		}
 		if len(reasons) > 0 {
-			t.Fatalf("Test failed: couldn't find PVs for all PVCs: %v", reasons)
+			t.Errorf("Test failed: couldn't find PVs for all PVCs: %v", reasons)
 		}
 		testEnv.validatePodCache(t, testNode.Name, pod, podVolumes, expectedBindings, nil)
 	}
@@ -2185,42 +2178,29 @@ func TestCapacity(t *testing.T) {
 		capacities []*storagev1.CSIStorageCapacity
 
 		// Expected return values
-		expectedProvisions []*DynamicProvision
-		reasons            ConflictReasons
-		shouldFail         bool
+		reasons    ConflictReasons
+		shouldFail bool
 	}
 	scenarios := map[string]scenarioType{
 		"network-attached": {
 			pvcs: []*v1.PersistentVolumeClaim{provisionedPVC},
 			capacities: []*storagev1.CSIStorageCapacity{
-				networkAttachedCapacity,
+				makeCapacity("net", waitClassWithProvisioner, nil, "1Gi", ""),
 			},
-			expectedProvisions: []*DynamicProvision{{
-				PVC:          provisionedPVC,
-				NodeCapacity: networkAttachedCapacity,
-			}},
 		},
 		"local-storage": {
 			pvcs: []*v1.PersistentVolumeClaim{provisionedPVC},
 			capacities: []*storagev1.CSIStorageCapacity{
-				node1Capacity,
+				makeCapacity("net", waitClassWithProvisioner, node1, "1Gi", ""),
 			},
-			expectedProvisions: []*DynamicProvision{{
-				PVC:          provisionedPVC,
-				NodeCapacity: node1Capacity,
-			}},
 		},
 		"multiple": {
 			pvcs: []*v1.PersistentVolumeClaim{provisionedPVC},
 			capacities: []*storagev1.CSIStorageCapacity{
-				networkAttachedCapacity,
-				node2Capacity,
-				node1Capacity,
+				makeCapacity("net", waitClassWithProvisioner, nil, "1Gi", ""),
+				makeCapacity("net", waitClassWithProvisioner, node2, "1Gi", ""),
+				makeCapacity("net", waitClassWithProvisioner, node1, "1Gi", ""),
 			},
-			expectedProvisions: []*DynamicProvision{{
-				PVC:          provisionedPVC,
-				NodeCapacity: node1Capacity,
-			}},
 		},
 		"no-storage": {
 			pvcs:    []*v1.PersistentVolumeClaim{provisionedPVC},
@@ -2287,17 +2267,16 @@ func TestCapacity(t *testing.T) {
 	}
 
 	run := func(t *testing.T, scenario scenarioType, optIn bool) {
-		logger, ctx := ktesting.NewTestContext(t)
-		ctx, cancel := context.WithCancel(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		// Setup: the driver has the feature enabled, but the scheduler might not.
-		testEnv := newTestBinder(t, ctx)
+		testEnv := newTestBinder(t, ctx.Done())
 		testEnv.addCSIDriver(makeCSIDriver(provisioner, optIn))
 		testEnv.addCSIStorageCapacities(scenario.capacities)
 
 		// a. Init pvc cache
-		testEnv.initClaims(t, scenario.pvcs, scenario.pvcs)
+		testEnv.initClaims(scenario.pvcs, scenario.pvcs)
 
 		// b. Generate pod with given claims
 		pod := makePod("test-pod").
@@ -2306,7 +2285,7 @@ func TestCapacity(t *testing.T) {
 			withPVCSVolume(scenario.pvcs).Pod
 
 		// Execute
-		podVolumes, reasons, err := findPodVolumes(logger, testEnv.binder, pod, testNode)
+		podVolumes, reasons, err := findPodVolumes(testEnv.binder, pod, testNode)
 
 		// Validate
 		shouldFail := scenario.shouldFail
@@ -2322,16 +2301,11 @@ func TestCapacity(t *testing.T) {
 			t.Error("returned success but expected error")
 		}
 		checkReasons(t, reasons, expectedReasons)
-		expectedProvisions := scenario.expectedProvisions
-		if !optIn {
-			for i := 0; i < len(expectedProvisions); i++ {
-				expectedProvisions[i].NodeCapacity = nil
-			}
+		provisions := scenario.pvcs
+		if len(reasons) > 0 {
+			provisions = nil
 		}
-		if len(scenario.reasons) > 0 {
-			expectedProvisions = podVolumes.DynamicProvisions
-		}
-		testEnv.validatePodCache(t, pod.Spec.NodeName, pod, podVolumes, nil, expectedProvisions)
+		testEnv.validatePodCache(t, pod.Spec.NodeName, pod, podVolumes, nil, provisions)
 	}
 
 	yesNo := []bool{true, false}

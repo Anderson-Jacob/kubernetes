@@ -71,15 +71,15 @@ func TestMultiIndexKeys(t *testing.T) {
 	index.Add(pod2)
 	index.Add(pod3)
 
-	expected := map[string]sets.Set[string]{}
-	expected["ernie"] = sets.New("one", "tre")
-	expected["bert"] = sets.New("one", "two")
-	expected["elmo"] = sets.New("tre")
-	expected["oscar"] = sets.New("two")
-	expected["elmo1"] = sets.Set[string]{}
+	expected := map[string]sets.String{}
+	expected["ernie"] = sets.NewString("one", "tre")
+	expected["bert"] = sets.NewString("one", "two")
+	expected["elmo"] = sets.NewString("tre")
+	expected["oscar"] = sets.NewString("two")
+	expected["elmo1"] = sets.NewString()
 	{
 		for k, v := range expected {
-			found := sets.Set[string]{}
+			found := sets.String{}
 			indexResults, err := index.ByIndex("byUser", k)
 			if err != nil {
 				t.Errorf("Unexpected error %v", err)
@@ -88,7 +88,7 @@ func TestMultiIndexKeys(t *testing.T) {
 				found.Insert(item.(*v1.Pod).Name)
 			}
 			if !found.Equal(v) {
-				t.Errorf("missing items, index %s, expected %v but found %v", k, sets.List(v), sets.List(found))
+				t.Errorf("missing items, index %s, expected %v but found %v", k, v.List(), found.List())
 			}
 		}
 	}

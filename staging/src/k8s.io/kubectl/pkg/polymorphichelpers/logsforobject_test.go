@@ -22,7 +22,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
 	appsv1 "k8s.io/api/apps/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/diff"
 	fakeexternal "k8s.io/client-go/kubernetes/fake"
 	testclient "k8s.io/client-go/testing"
 	"k8s.io/kubectl/pkg/cmd/util/podcmd"
@@ -46,7 +46,6 @@ func TestLogsForObject(t *testing.T) {
 		obj           runtime.Object
 		opts          *corev1.PodLogOptions
 		allContainers bool
-		allPods       bool
 		clientsetPods []runtime.Object
 		actions       []testclient.Action
 
@@ -74,7 +73,6 @@ func TestLogsForObject(t *testing.T) {
 			obj:           testPodWithTwoContainersAndTwoInitAndOneEphemeralContainers(),
 			opts:          &corev1.PodLogOptions{},
 			allContainers: true,
-			allPods:       false,
 			actions: []testclient.Action{
 				getLogsAction("test", &corev1.PodLogOptions{Container: "foo-2-and-2-and-1-initc1"}),
 				getLogsAction("test", &corev1.PodLogOptions{Container: "foo-2-and-2-and-1-initc2"}),
@@ -223,7 +221,6 @@ func TestLogsForObject(t *testing.T) {
 			},
 			opts:          &corev1.PodLogOptions{},
 			allContainers: true,
-			allPods:       false,
 			actions: []testclient.Action{
 				getLogsAction("test", &corev1.PodLogOptions{Container: "foo-2-and-2-initc1"}),
 				getLogsAction("test", &corev1.PodLogOptions{Container: "foo-2-and-2-initc2"}),
@@ -384,17 +381,11 @@ func TestLogsForObject(t *testing.T) {
 				FieldPath:  fmt.Sprintf("spec.containers{%s}", testPodWithOneContainers().Spec.Containers[0].Name),
 			}},
 		},
-		{
-			name:        "pod logs: invalid container name",
-			obj:         testPodWithTwoContainers(),
-			opts:        &corev1.PodLogOptions{Container: "nonexistent"},
-			expectedErr: "container nonexistent is not valid for pod foo-two-containers out of: foo-2-c1, foo-2-c2",
-		},
 	}
 
 	for _, test := range tests {
 		fakeClientset := fakeexternal.NewSimpleClientset(test.clientsetPods...)
-		responses, err := logsForObjectWithClient(fakeClientset.CoreV1(), test.obj, test.opts, 20*time.Second, test.allContainers, test.allPods)
+		responses, err := logsForObjectWithClient(fakeClientset.CoreV1(), test.obj, test.opts, 20*time.Second, test.allContainers)
 		if test.expectedErr == "" && err != nil {
 			t.Errorf("%s: unexpected error: %v", test.name, err)
 			continue
@@ -431,7 +422,7 @@ func TestLogsForObject(t *testing.T) {
 			got := fakeClientset.Actions()[i]
 			want := test.actions[i]
 			if !reflect.DeepEqual(got, want) {
-				t.Errorf("%s: unexpected diff for action: %s", test.name, cmp.Diff(got, want))
+				t.Errorf("%s: unexpected diff for action: %s", test.name, diff.ObjectDiff(got, want))
 			}
 		}
 		for i++; i < len(fakeClientset.Actions()); i++ {
@@ -513,7 +504,6 @@ func TestLogsForObjectWithClient(t *testing.T) {
 		podLogOptions     *corev1.PodLogOptions
 		expectedFieldPath string
 		allContainers     bool
-		allPods           bool
 		expectedError     string
 	}{
 		{
@@ -562,7 +552,6 @@ func TestLogsForObjectWithClient(t *testing.T) {
 				return pod
 			},
 			allContainers:     true,
-			allPods:           false,
 			podLogOptions:     &corev1.PodLogOptions{},
 			expectedFieldPath: `spec.containers{foo-2-c2}`,
 		},
@@ -572,7 +561,7 @@ func TestLogsForObjectWithClient(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := tc.podFn()
 			fakeClientset := fakeexternal.NewSimpleClientset(pod)
-			responses, err := logsForObjectWithClient(fakeClientset.CoreV1(), pod, tc.podLogOptions, 20*time.Second, tc.allContainers, tc.allPods)
+			responses, err := logsForObjectWithClient(fakeClientset.CoreV1(), pod, tc.podLogOptions, 20*time.Second, tc.allContainers)
 			if err != nil {
 				if len(tc.expectedError) > 0 {
 					if err.Error() == tc.expectedError {

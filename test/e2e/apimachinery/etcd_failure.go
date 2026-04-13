@@ -34,24 +34,23 @@ import (
 	admissionapi "k8s.io/pod-security-admission/api"
 
 	"github.com/onsi/ginkgo/v2"
-	"github.com/onsi/gomega"
 )
 
-var _ = SIGDescribe("Etcd failure", framework.WithDisruptive(), func() {
+var _ = SIGDescribe("Etcd failure [Disruptive]", func() {
 
 	f := framework.NewDefaultFramework("etcd-failure")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 
-	ginkgo.BeforeEach(func(ctx context.Context) {
+	ginkgo.BeforeEach(func() {
 		// This test requires:
 		// - SSH
 		// - master access
 		// ... so the provider check should be identical to the intersection of
 		// providers that provide those capabilities.
-		e2eskipper.SkipUnlessProviderIs("gce", "aws")
+		e2eskipper.SkipUnlessProviderIs("gce")
 		e2eskipper.SkipUnlessSSHKeyPresent()
 
-		err := e2erc.RunRC(ctx, testutils.RCConfig{
+		err := e2erc.RunRC(testutils.RCConfig{
 			Client:    f.ClientSet,
 			Name:      "baz",
 			Namespace: f.Namespace.Name,
@@ -61,31 +60,29 @@ var _ = SIGDescribe("Etcd failure", framework.WithDisruptive(), func() {
 		framework.ExpectNoError(err)
 	})
 
-	ginkgo.It("should recover from network partition with master", func(ctx context.Context) {
+	ginkgo.It("should recover from network partition with master", func() {
 		etcdFailTest(
-			ctx,
 			f,
 			"sudo iptables -A INPUT -p tcp --destination-port 2379 -j DROP",
 			"sudo iptables -D INPUT -p tcp --destination-port 2379 -j DROP",
 		)
 	})
 
-	ginkgo.It("should recover from SIGKILL", func(ctx context.Context) {
+	ginkgo.It("should recover from SIGKILL", func() {
 		etcdFailTest(
-			ctx,
 			f,
-			"pgrep etcd | grep -v etcd-manager | xargs -I {} sudo kill -9 {}",
+			"pgrep etcd | xargs -I {} sudo kill -9 {}",
 			"echo 'do nothing. monit should restart etcd.'",
 		)
 	})
 })
 
-func etcdFailTest(ctx context.Context, f *framework.Framework, failCommand, fixCommand string) {
-	doEtcdFailure(ctx, f, failCommand, fixCommand)
+func etcdFailTest(f *framework.Framework, failCommand, fixCommand string) {
+	doEtcdFailure(failCommand, fixCommand)
 
-	checkExistingRCRecovers(ctx, f)
+	checkExistingRCRecovers(f)
 
-	apps.TestReplicationControllerServeImageOrFail(ctx, f, "basic", imageutils.GetE2EImage(imageutils.Agnhost))
+	apps.TestReplicationControllerServeImageOrFail(f, "basic", framework.ServeHostnameImage)
 }
 
 // For this duration, etcd will be failed by executing a failCommand on the master.
@@ -95,26 +92,17 @@ func etcdFailTest(ctx context.Context, f *framework.Framework, failCommand, fixC
 // master and go on to assert that etcd and kubernetes components recover.
 const etcdFailureDuration = 20 * time.Second
 
-func doEtcdFailure(ctx context.Context, f *framework.Framework, failCommand, fixCommand string) {
+func doEtcdFailure(failCommand, fixCommand string) {
 	ginkgo.By("failing etcd")
 
-	masterExec(ctx, f, failCommand)
+	masterExec(failCommand)
 	time.Sleep(etcdFailureDuration)
-	masterExec(ctx, f, fixCommand)
+	masterExec(fixCommand)
 }
 
-func masterExec(ctx context.Context, f *framework.Framework, cmd string) {
-	nodes := framework.GetControlPlaneNodes(ctx, f.ClientSet)
-	// checks if there is at least one control-plane node
-
-	gomega.Expect(nodes.Items).NotTo(gomega.BeEmpty(),
-		"at least one node with label %s should exist.", framework.ControlPlaneLabel)
-
-	ips := framework.GetNodeExternalIPs(&nodes.Items[0])
-	gomega.Expect(ips).NotTo(gomega.BeEmpty(), "at least one external ip should exist.")
-
-	host := ips[0] + ":22"
-	result, err := e2essh.SSH(ctx, cmd, host, framework.TestContext.Provider)
+func masterExec(cmd string) {
+	host := framework.APIAddress() + ":22"
+	result, err := e2essh.SSH(cmd, host, framework.TestContext.Provider)
 	framework.ExpectNoError(err, "failed to SSH to host %s on provider %s and run command: %q", host, framework.TestContext.Provider, cmd)
 	if result.Code != 0 {
 		e2essh.LogResult(result)
@@ -122,15 +110,15 @@ func masterExec(ctx context.Context, f *framework.Framework, cmd string) {
 	}
 }
 
-func checkExistingRCRecovers(ctx context.Context, f *framework.Framework) {
+func checkExistingRCRecovers(f *framework.Framework) {
 	ginkgo.By("assert that the pre-existing replication controller recovers")
 	podClient := f.ClientSet.CoreV1().Pods(f.Namespace.Name)
 	rcSelector := labels.Set{"name": "baz"}.AsSelector()
 
 	ginkgo.By("deleting pods from existing replication controller")
-	framework.ExpectNoError(wait.PollUntilContextTimeout(ctx, time.Millisecond*500, time.Second*60, false, func(ctx context.Context) (bool, error) {
+	framework.ExpectNoError(wait.Poll(time.Millisecond*500, time.Second*60, func() (bool, error) {
 		options := metav1.ListOptions{LabelSelector: rcSelector.String()}
-		pods, err := podClient.List(ctx, options)
+		pods, err := podClient.List(context.TODO(), options)
 		if err != nil {
 			framework.Logf("apiserver returned error, as expected before recovery: %v", err)
 			return false, nil
@@ -139,7 +127,7 @@ func checkExistingRCRecovers(ctx context.Context, f *framework.Framework) {
 			return false, nil
 		}
 		for _, pod := range pods.Items {
-			err = podClient.Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+			err = podClient.Delete(context.TODO(), pod.Name, *metav1.NewDeleteOptions(0))
 			framework.ExpectNoError(err, "failed to delete pod %s in namespace: %s", pod.Name, f.Namespace.Name)
 		}
 		framework.Logf("apiserver has recovered")
@@ -147,9 +135,9 @@ func checkExistingRCRecovers(ctx context.Context, f *framework.Framework) {
 	}))
 
 	ginkgo.By("waiting for replication controller to recover")
-	framework.ExpectNoError(wait.PollUntilContextTimeout(ctx, time.Millisecond*500, time.Second*60, false, func(ctx context.Context) (bool, error) {
+	framework.ExpectNoError(wait.Poll(time.Millisecond*500, time.Second*60, func() (bool, error) {
 		options := metav1.ListOptions{LabelSelector: rcSelector.String()}
-		pods, err := podClient.List(ctx, options)
+		pods, err := podClient.List(context.TODO(), options)
 		framework.ExpectNoError(err, "failed to list pods in namespace: %s, that match label selector: %s", f.Namespace.Name, rcSelector.String())
 		for _, pod := range pods.Items {
 			if pod.DeletionTimestamp == nil && podutil.IsPodReady(&pod) {

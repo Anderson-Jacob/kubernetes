@@ -29,17 +29,16 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	corev1apply "k8s.io/client-go/applyconfigurations/core/v1"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
-	apipod "k8s.io/kubernetes/pkg/api/v1/pod"
-	"k8s.io/kubernetes/pkg/controller/podgc/metrics"
-	"k8s.io/kubernetes/pkg/kubelet/eviction"
+	"k8s.io/kubernetes/pkg/features"
 	nodeutil "k8s.io/kubernetes/pkg/util/node"
-	utilpod "k8s.io/kubernetes/pkg/util/pod"
 	"k8s.io/kubernetes/pkg/util/taints"
 )
 
@@ -49,6 +48,9 @@ const (
 	// quarantineTime defines how long Orphaned GC waits for nodes to show up
 	// in an informer before issuing a GET call to check if they are truly gone
 	quarantineTime = 40 * time.Second
+
+	// field manager used to add pod failure condition and change the pod phase
+	fieldManager = "PodGC"
 )
 
 type PodGCController struct {
@@ -59,11 +61,16 @@ type PodGCController struct {
 	nodeLister       corelisters.NodeLister
 	nodeListerSynced cache.InformerSynced
 
-	nodeQueue workqueue.TypedDelayingInterface[string]
+	nodeQueue workqueue.DelayingInterface
 
 	terminatedPodThreshold int
 	gcCheckPeriod          time.Duration
 	quarantineTime         time.Duration
+}
+
+func init() {
+	// Register prometheus metrics
+	RegisterMetrics()
 }
 
 func NewPodGC(ctx context.Context, kubeClient clientset.Interface, podInformer coreinformers.PodInformer,
@@ -81,54 +88,47 @@ func NewPodGCInternal(ctx context.Context, kubeClient clientset.Interface, podIn
 		podListerSynced:        podInformer.Informer().HasSynced,
 		nodeLister:             nodeInformer.Lister(),
 		nodeListerSynced:       nodeInformer.Informer().HasSynced,
-		nodeQueue:              workqueue.NewTypedDelayingQueueWithConfig(workqueue.TypedDelayingQueueConfig[string]{Name: "orphaned_pods_nodes"}),
+		nodeQueue:              workqueue.NewNamedDelayingQueue("orphaned_pods_nodes"),
 		gcCheckPeriod:          gcCheckPeriod,
 		quarantineTime:         quarantineTime,
 	}
 
-	// Register prometheus metrics
-	metrics.RegisterMetrics()
 	return gcc
 }
 
 func (gcc *PodGCController) Run(ctx context.Context) {
-	defer utilruntime.HandleCrashWithContext(ctx)
+	defer utilruntime.HandleCrash()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting GC controller")
+	klog.Infof("Starting GC controller")
+	defer gcc.nodeQueue.ShutDown()
+	defer klog.Infof("Shutting down GC controller")
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down GC controller")
-		gcc.nodeQueue.ShutDown()
-		wg.Wait()
-	}()
-
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, gcc.podListerSynced, gcc.nodeListerSynced) {
+	if !cache.WaitForNamedCacheSync("GC", ctx.Done(), gcc.podListerSynced, gcc.nodeListerSynced) {
 		return
 	}
 
-	wg.Go(func() {
-		wait.UntilWithContext(ctx, gcc.gc, gcc.gcCheckPeriod)
-	})
+	go wait.UntilWithContext(ctx, gcc.gc, gcc.gcCheckPeriod)
+
 	<-ctx.Done()
 }
 
 func (gcc *PodGCController) gc(ctx context.Context) {
 	pods, err := gcc.podLister.List(labels.Everything())
 	if err != nil {
-		klog.FromContext(ctx).Error(err, "Error while listing all pods")
+		klog.Errorf("Error while listing all pods: %v", err)
 		return
 	}
 	nodes, err := gcc.nodeLister.List(labels.Everything())
 	if err != nil {
-		klog.FromContext(ctx).Error(err, "Error while listing all nodes")
+		klog.Errorf("Error while listing all nodes: %v", err)
 		return
 	}
 	if gcc.terminatedPodThreshold > 0 {
 		gcc.gcTerminated(ctx, pods)
 	}
-	gcc.gcTerminating(ctx, pods)
+	if utilfeature.DefaultFeatureGate.Enabled(features.NodeOutOfServiceVolumeDetach) {
+		gcc.gcTerminating(ctx, pods)
+	}
 	gcc.gcOrphaned(ctx, pods, nodes)
 	gcc.gcUnscheduledTerminating(ctx, pods)
 }
@@ -146,21 +146,20 @@ func isPodTerminating(pod *v1.Pod) bool {
 }
 
 func (gcc *PodGCController) gcTerminating(ctx context.Context, pods []*v1.Pod) {
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("GC'ing terminating pods that are on out-of-service nodes")
+	klog.V(4).Info("GC'ing terminating pods that are on out-of-service nodes")
 	terminatingPods := []*v1.Pod{}
 	for _, pod := range pods {
 		if isPodTerminating(pod) {
 			node, err := gcc.nodeLister.Get(pod.Spec.NodeName)
 			if err != nil {
-				logger.Error(err, "Failed to get node", "node", klog.KRef("", pod.Spec.NodeName))
+				klog.Errorf("failed to get node %s : %s", pod.Spec.NodeName, err)
 				continue
 			}
 			// Add this pod to terminatingPods list only if the following conditions are met:
 			// 1. Node is not ready.
 			// 2. Node has `node.kubernetes.io/out-of-service` taint.
 			if !nodeutil.IsNodeReady(node) && taints.TaintKeyExists(node.Spec.Taints, v1.TaintNodeOutOfService) {
-				logger.V(4).Info("Garbage collecting pod that is terminating", "pod", klog.KObj(pod), "phase", pod.Status.Phase)
+				klog.V(4).Infof("garbage collecting pod %s that is terminating. Phase [%v]", pod.Name, pod.Status.Phase)
 				terminatingPods = append(terminatingPods, pod)
 			}
 		}
@@ -171,19 +170,19 @@ func (gcc *PodGCController) gcTerminating(ctx context.Context, pods []*v1.Pod) {
 		return
 	}
 
-	logger.V(4).Info("Garbage collecting pods that are terminating on node tainted with node.kubernetes.io/out-of-service", "numPods", deleteCount)
+	klog.V(4).Infof("Garbage collecting %v pods that are terminating on node tainted with node.kubernetes.io/out-of-service", deleteCount)
 	// sort only when necessary
-	sort.Sort(byEvictionAndCreationTimestamp(terminatingPods))
+	sort.Sort(byCreationTimestamp(terminatingPods))
 	var wait sync.WaitGroup
 	for i := 0; i < deleteCount; i++ {
 		wait.Add(1)
 		go func(pod *v1.Pod) {
 			defer wait.Done()
-			metrics.DeletingPodsTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonTerminatingOutOfService).Inc()
+			deletingPodsTotal.WithLabelValues().Inc()
 			if err := gcc.markFailedAndDeletePod(ctx, pod); err != nil {
 				// ignore not founds
-				utilruntime.HandleErrorWithContext(ctx, err, "Failed to delete terminating pod on out-of-service node", "pod", klog.KObj(pod))
-				metrics.DeletingPodsErrorTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonTerminatingOutOfService).Inc()
+				utilruntime.HandleError(err)
+				deletingPodsErrorTotal.WithLabelValues().Inc()
 			}
 		}(terminatingPods[i])
 	}
@@ -205,10 +204,9 @@ func (gcc *PodGCController) gcTerminated(ctx context.Context, pods []*v1.Pod) {
 		return
 	}
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Garbage collecting pods", "numPods", deleteCount)
+	klog.InfoS("Garbage collecting pods", "numPods", deleteCount)
 	// sort only when necessary
-	sort.Sort(byEvictionAndCreationTimestamp(terminatedPods))
+	sort.Sort(byCreationTimestamp(terminatedPods))
 	var wait sync.WaitGroup
 	for i := 0; i < deleteCount; i++ {
 		wait.Add(1)
@@ -216,10 +214,8 @@ func (gcc *PodGCController) gcTerminated(ctx context.Context, pods []*v1.Pod) {
 			defer wait.Done()
 			if err := gcc.markFailedAndDeletePod(ctx, pod); err != nil {
 				// ignore not founds
-				defer utilruntime.HandleErrorWithContext(ctx, err, "Failed to delete terminated pod", "pod", klog.KObj(pod))
-				metrics.DeletingPodsErrorTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonTerminated).Inc()
+				defer utilruntime.HandleError(err)
 			}
-			metrics.DeletingPodsTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonTerminated).Inc()
 		}(terminatedPods[i])
 	}
 	wait.Wait()
@@ -227,8 +223,7 @@ func (gcc *PodGCController) gcTerminated(ctx context.Context, pods []*v1.Pod) {
 
 // gcOrphaned deletes pods that are bound to nodes that don't exist.
 func (gcc *PodGCController) gcOrphaned(ctx context.Context, pods []*v1.Pod, nodes []*v1.Node) {
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("GC'ing orphaned")
+	klog.V(4).Infof("GC'ing orphaned")
 	existingNodeNames := sets.NewString()
 	for _, node := range nodes {
 		existingNodeNames.Insert(node.Name)
@@ -249,21 +244,19 @@ func (gcc *PodGCController) gcOrphaned(ctx context.Context, pods []*v1.Pod, node
 		if !deletedNodesNames.Has(pod.Spec.NodeName) {
 			continue
 		}
-		logger.V(2).Info("Found orphaned Pod assigned to the Node, deleting", "pod", klog.KObj(pod), "node", klog.KRef("", pod.Spec.NodeName))
-		condition := &v1.PodCondition{
-			Type:               v1.DisruptionTarget,
-			ObservedGeneration: apipod.CalculatePodConditionObservedGeneration(&pod.Status, pod.Generation, v1.DisruptionTarget),
-			Status:             v1.ConditionTrue,
-			Reason:             "DeletionByPodGC",
-			Message:            "PodGC: node no longer exists",
-		}
+		klog.V(2).InfoS("Found orphaned Pod assigned to the Node, deleting.", "pod", klog.KObj(pod), "node", pod.Spec.NodeName)
+		condition := corev1apply.PodCondition().
+			WithType(v1.AlphaNoCompatGuaranteeDisruptionTarget).
+			WithStatus(v1.ConditionTrue).
+			WithReason("DeletionByPodGC").
+			WithMessage("PodGC: node no longer exists").
+			WithLastTransitionTime(metav1.Now())
+
 		if err := gcc.markFailedAndDeletePodWithCondition(ctx, pod, condition); err != nil {
-			utilruntime.HandleErrorWithContext(ctx, err, "Failed to delete orphaned pod", "pod", klog.KObj(pod))
-			metrics.DeletingPodsErrorTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonOrphaned).Inc()
+			utilruntime.HandleError(err)
 		} else {
-			logger.Info("Forced deletion of orphaned Pod succeeded", "pod", klog.KObj(pod))
+			klog.InfoS("Forced deletion of orphaned Pod succeeded", "pod", klog.KObj(pod))
 		}
-		metrics.DeletingPodsTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonOrphaned).Inc()
 	}
 }
 
@@ -274,12 +267,12 @@ func (gcc *PodGCController) discoverDeletedNodes(ctx context.Context, existingNo
 		if quit {
 			return nil, true
 		}
-		nodeName := item
+		nodeName := item.(string)
 		if !existingNodeNames.Has(nodeName) {
 			exists, err := gcc.checkIfNodeExists(ctx, nodeName)
 			switch {
 			case err != nil:
-				klog.FromContext(ctx).Error(err, "Error while getting node", "node", klog.KRef("", nodeName))
+				klog.ErrorS(err, "Error while getting node", "node", klog.KRef("", nodeName))
 				// Node will be added back to the queue in the subsequent loop if still needed
 			case !exists:
 				deletedNodesNames.Insert(nodeName)
@@ -300,39 +293,29 @@ func (gcc *PodGCController) checkIfNodeExists(ctx context.Context, name string) 
 
 // gcUnscheduledTerminating deletes pods that are terminating and haven't been scheduled to a particular node.
 func (gcc *PodGCController) gcUnscheduledTerminating(ctx context.Context, pods []*v1.Pod) {
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("GC'ing unscheduled pods which are terminating")
+	klog.V(4).Infof("GC'ing unscheduled pods which are terminating.")
 
 	for _, pod := range pods {
 		if pod.DeletionTimestamp == nil || len(pod.Spec.NodeName) > 0 {
 			continue
 		}
 
-		logger.V(2).Info("Found unscheduled terminating Pod not assigned to any Node, deleting", "pod", klog.KObj(pod))
+		klog.V(2).InfoS("Found unscheduled terminating Pod not assigned to any Node, deleting.", "pod", klog.KObj(pod))
 		if err := gcc.markFailedAndDeletePod(ctx, pod); err != nil {
-			utilruntime.HandleErrorWithContext(ctx, err, "Failed to delete unscheduled terminating pod", "pod", klog.KObj(pod))
-			metrics.DeletingPodsErrorTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonTerminatingUnscheduled).Inc()
+			utilruntime.HandleError(err)
 		} else {
-			logger.Info("Forced deletion of unscheduled terminating Pod succeeded", "pod", klog.KObj(pod))
+			klog.InfoS("Forced deletion of unscheduled terminating Pod succeeded", "pod", klog.KObj(pod))
 		}
-		metrics.DeletingPodsTotal.WithLabelValues(pod.Namespace, metrics.PodGCReasonTerminatingUnscheduled).Inc()
 	}
 }
 
-// byEvictionAndCreationTimestamp sorts a list by Evicted status and then creation timestamp,
-// using their names as a tie breaker.
-// Evicted pods will be deleted first to avoid impact on terminated pods created by controllers.
-type byEvictionAndCreationTimestamp []*v1.Pod
+// byCreationTimestamp sorts a list by creation timestamp, using their names as a tie breaker.
+type byCreationTimestamp []*v1.Pod
 
-func (o byEvictionAndCreationTimestamp) Len() int      { return len(o) }
-func (o byEvictionAndCreationTimestamp) Swap(i, j int) { o[i], o[j] = o[j], o[i] }
+func (o byCreationTimestamp) Len() int      { return len(o) }
+func (o byCreationTimestamp) Swap(i, j int) { o[i], o[j] = o[j], o[i] }
 
-func (o byEvictionAndCreationTimestamp) Less(i, j int) bool {
-	iEvicted, jEvicted := eviction.PodIsEvicted(o[i].Status), eviction.PodIsEvicted(o[j].Status)
-	// Evicted pod is smaller
-	if iEvicted != jEvicted {
-		return iEvicted
-	}
+func (o byCreationTimestamp) Less(i, j int) bool {
 	if o[i].CreationTimestamp.Equal(&o[j].CreationTimestamp) {
 		return o[i].Name < o[j].Name
 	}
@@ -343,24 +326,57 @@ func (gcc *PodGCController) markFailedAndDeletePod(ctx context.Context, pod *v1.
 	return gcc.markFailedAndDeletePodWithCondition(ctx, pod, nil)
 }
 
-func (gcc *PodGCController) markFailedAndDeletePodWithCondition(ctx context.Context, pod *v1.Pod, condition *v1.PodCondition) error {
-	logger := klog.FromContext(ctx)
-	logger.Info("PodGC is force deleting Pod", "pod", klog.KObj(pod))
-	// Patch the pod to make sure it is transitioned to the Failed phase before deletion.
-	//
-	// Mark the pod as failed - this is especially important in case the pod
-	// is orphaned, in which case the pod would remain in the Running phase
-	// forever as there is no kubelet running to change the phase.
-	if pod.Status.Phase != v1.PodSucceeded && pod.Status.Phase != v1.PodFailed {
-		newStatus := pod.Status.DeepCopy()
-		newStatus.Phase = v1.PodFailed
-		newStatus.ObservedGeneration = apipod.CalculatePodStatusObservedGeneration(pod)
-		if condition != nil {
-			apipod.UpdatePodCondition(newStatus, condition)
+func (gcc *PodGCController) markFailedAndDeletePodWithCondition(ctx context.Context, pod *v1.Pod, condition *corev1apply.PodConditionApplyConfiguration) error {
+	klog.InfoS("PodGC is force deleting Pod", "pod", klog.KRef(pod.Namespace, pod.Name))
+	if utilfeature.DefaultFeatureGate.Enabled(features.PodDisruptionConditions) {
+
+		// Extact the pod status as PodGC may or may not own the pod phase, if
+		// it owns the phase then we need to send the field back if the condition
+		// is added.
+		podApply, err := corev1apply.ExtractPodStatus(pod, fieldManager)
+		if err != nil {
+			return nil
 		}
-		if _, _, _, err := utilpod.PatchPodStatus(ctx, gcc.kubeClient, pod.Namespace, pod.Name, pod.UID, pod.Status, *newStatus); err != nil {
-			return err
+
+		// Set the status in case PodGC does not own any status fields yet
+		if podApply.Status == nil {
+			podApply.WithStatus(corev1apply.PodStatus())
+		}
+
+		updated := false
+		if condition != nil {
+			updatePodCondition(podApply.Status, condition)
+			updated = true
+		}
+		// Mark the pod as failed - this is especially important in case the pod
+		// is orphaned, in which case the pod would remain in the Running phase
+		// forever as there is no kubelet running to change the phase.
+		if pod.Status.Phase != v1.PodSucceeded && pod.Status.Phase != v1.PodFailed {
+			podApply.Status.WithPhase(v1.PodFailed)
+			updated = true
+		}
+		if updated {
+			if _, err := gcc.kubeClient.CoreV1().Pods(pod.Namespace).ApplyStatus(ctx, podApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true}); err != nil {
+				return err
+			}
 		}
 	}
 	return gcc.kubeClient.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, *metav1.NewDeleteOptions(0))
+}
+
+func updatePodCondition(podStatusApply *corev1apply.PodStatusApplyConfiguration, condition *corev1apply.PodConditionApplyConfiguration) {
+	if conditionIndex, _ := findPodConditionApplyByType(podStatusApply.Conditions, *condition.Type); conditionIndex < 0 {
+		podStatusApply.WithConditions(condition)
+	} else {
+		podStatusApply.Conditions[conditionIndex] = *condition
+	}
+}
+
+func findPodConditionApplyByType(conditionApplyList []corev1apply.PodConditionApplyConfiguration, cType v1.PodConditionType) (int, *corev1apply.PodConditionApplyConfiguration) {
+	for index, conditionApply := range conditionApplyList {
+		if *conditionApply.Type == cType {
+			return index, &conditionApply
+		}
+	}
+	return -1, nil
 }

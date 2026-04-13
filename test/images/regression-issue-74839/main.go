@@ -100,18 +100,17 @@ func probe(ip string) {
 
 		log.Printf("tcp packet: %+v, flag: %v, data: %v, addr: %v", pkt, pkt.FlagString(), data, addr)
 
-		ipPort := fmt.Sprintf("%s:%d", addr.String(), pkt.DestPort)
 		if pkt.Flags&SYN != 0 {
-			pending[ipPort] = pkt.Seq + 1
+			pending[addr.String()] = pkt.Seq + 1
 			continue
 		}
 		if pkt.Flags&RST != 0 {
 			log.Println("ERROR: RST received")
 		}
 		if pkt.Flags&ACK != 0 {
-			if seq, ok := pending[ipPort]; ok {
+			if seq, ok := pending[addr.String()]; ok {
 				log.Println("connection established")
-				delete(pending, ipPort)
+				delete(pending, addr.String())
 
 				badPkt := &tcpPacket{
 					SrcPort:    pkt.DestPort,

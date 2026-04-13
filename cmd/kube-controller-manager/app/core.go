@@ -27,19 +27,23 @@ import (
 	"strings"
 	"time"
 
+	"k8s.io/client-go/informers/networking/v1alpha1"
+	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/features"
+
 	v1 "k8s.io/api/core/v1"
-	genericfeatures "k8s.io/apiserver/pkg/features"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/quota/v1/generic"
-	"k8s.io/client-go/discovery"
+	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/metadata"
 	restclient "k8s.io/client-go/rest"
-	cpnames "k8s.io/cloud-provider/names"
-	"k8s.io/component-base/featuregate"
+	cloudnodelifecyclecontroller "k8s.io/cloud-provider/controllers/nodelifecycle"
+	routecontroller "k8s.io/cloud-provider/controllers/route"
+	servicecontroller "k8s.io/cloud-provider/controllers/service"
 	"k8s.io/controller-manager/controller"
 	csitrans "k8s.io/csi-translation-lib"
-	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
+	"k8s.io/kubernetes/cmd/kube-controller-manager/app/options"
 	pkgcontroller "k8s.io/kubernetes/pkg/controller"
 	endpointcontroller "k8s.io/kubernetes/pkg/controller/endpoint"
 	"k8s.io/kubernetes/pkg/controller/garbagecollector"
@@ -53,7 +57,6 @@ import (
 	resourcequotacontroller "k8s.io/kubernetes/pkg/controller/resourcequota"
 	serviceaccountcontroller "k8s.io/kubernetes/pkg/controller/serviceaccount"
 	"k8s.io/kubernetes/pkg/controller/storageversiongc"
-	"k8s.io/kubernetes/pkg/controller/tainteviction"
 	ttlcontroller "k8s.io/kubernetes/pkg/controller/ttl"
 	"k8s.io/kubernetes/pkg/controller/ttlafterfinished"
 	"k8s.io/kubernetes/pkg/controller/volume/attachdetach"
@@ -62,12 +65,8 @@ import (
 	persistentvolumecontroller "k8s.io/kubernetes/pkg/controller/volume/persistentvolume"
 	"k8s.io/kubernetes/pkg/controller/volume/pvcprotection"
 	"k8s.io/kubernetes/pkg/controller/volume/pvprotection"
-	"k8s.io/kubernetes/pkg/controller/volume/selinuxwarning"
-	"k8s.io/kubernetes/pkg/controller/volume/vacprotection"
-	"k8s.io/kubernetes/pkg/features"
 	quotainstall "k8s.io/kubernetes/pkg/quota/v1/install"
 	"k8s.io/kubernetes/pkg/volume/csimigration"
-	"k8s.io/utils/clock"
 	netutils "k8s.io/utils/net"
 )
 
@@ -78,56 +77,50 @@ const (
 	defaultNodeMaskCIDRIPv6 = 64
 )
 
-func newServiceLBControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:    cpnames.ServiceLBController,
-		aliases: []string{"service"},
-		constructor: func(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-			logger := klog.FromContext(ctx)
-			logger.Info("Warning: service-controller is set, but no cloud provider functionality is available in kube-controller-manger (KEP-2395). Will not configure service controller.")
-			return nil, nil
-		},
-		isCloudProviderController: true,
+func startServiceController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	serviceController, err := servicecontroller.New(
+		controllerContext.Cloud,
+		controllerContext.ClientBuilder.ClientOrDie("service-controller"),
+		controllerContext.InformerFactory.Core().V1().Services(),
+		controllerContext.InformerFactory.Core().V1().Nodes(),
+		controllerContext.ComponentConfig.KubeCloudShared.ClusterName,
+		utilfeature.DefaultFeatureGate,
+	)
+	if err != nil {
+		// This error shouldn't fail. It lives like this as a legacy.
+		klog.Errorf("Failed to start service controller: %v", err)
+		return nil, false, nil
 	}
+	go serviceController.Run(ctx, int(controllerContext.ComponentConfig.ServiceController.ConcurrentServiceSyncs), controllerContext.ControllerManagerMetrics)
+	return nil, true, nil
 }
 
-func newNodeIpamControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.NodeIpamController,
-		aliases:     []string{"nodeipam"},
-		constructor: newNodeIpamController,
-	}
-}
+func startNodeIpamController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	var serviceCIDR *net.IPNet
+	var secondaryServiceCIDR *net.IPNet
 
-func newNodeIpamController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
+	// should we start nodeIPAM
 	if !controllerContext.ComponentConfig.KubeCloudShared.AllocateNodeCIDRs {
-		return nil, nil
-	}
-	if controllerContext.ComponentConfig.KubeCloudShared.CIDRAllocatorType == string(ipam.CloudAllocatorType) {
-		// Cannot run cloud ipam controller if cloud provider is nil (--cloud-provider not set or set to 'external')
-		return nil, errors.New("--cidr-allocator-type is set to 'CloudAllocator' but cloud provider is not configured")
+		return nil, false, nil
 	}
 
 	clusterCIDRs, err := validateCIDRs(controllerContext.ComponentConfig.KubeCloudShared.ClusterCIDR)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	// service cidr processing
-	var serviceCIDR *net.IPNet
-	var secondaryServiceCIDR *net.IPNet
-	logger := klog.FromContext(ctx)
 	if len(strings.TrimSpace(controllerContext.ComponentConfig.NodeIPAMController.ServiceCIDR)) != 0 {
 		_, serviceCIDR, err = netutils.ParseCIDRSloppy(controllerContext.ComponentConfig.NodeIPAMController.ServiceCIDR)
 		if err != nil {
-			logger.Info("Warning: unsuccessful parsing of service CIDR", "CIDR", controllerContext.ComponentConfig.NodeIPAMController.ServiceCIDR, "err", err)
+			klog.Warningf("Unsuccessful parsing of service CIDR %v: %v", controllerContext.ComponentConfig.NodeIPAMController.ServiceCIDR, err)
 		}
 	}
 
 	if len(strings.TrimSpace(controllerContext.ComponentConfig.NodeIPAMController.SecondaryServiceCIDR)) != 0 {
 		_, secondaryServiceCIDR, err = netutils.ParseCIDRSloppy(controllerContext.ComponentConfig.NodeIPAMController.SecondaryServiceCIDR)
 		if err != nil {
-			logger.Info("Warning: unsuccessful parsing of service CIDR", "CIDR", controllerContext.ComponentConfig.NodeIPAMController.SecondaryServiceCIDR, "err", err)
+			klog.Warningf("Unsuccessful parsing of service CIDR %v: %v", controllerContext.ComponentConfig.NodeIPAMController.SecondaryServiceCIDR, err)
 		}
 	}
 
@@ -136,10 +129,10 @@ func newNodeIpamController(ctx context.Context, controllerContext ControllerCont
 		// should be dual stack (from different IPFamilies)
 		dualstackServiceCIDR, err := netutils.IsDualStackCIDRs([]*net.IPNet{serviceCIDR, secondaryServiceCIDR})
 		if err != nil {
-			return nil, fmt.Errorf("failed to perform dualstack check on serviceCIDR and secondaryServiceCIDR error: %w", err)
+			return nil, false, fmt.Errorf("failed to perform dualstack check on serviceCIDR and secondaryServiceCIDR error:%v", err)
 		}
 		if !dualstackServiceCIDR {
-			return nil, fmt.Errorf("serviceCIDR and secondaryServiceCIDR are not dualstack (from different IPfamiles)")
+			return nil, false, fmt.Errorf("serviceCIDR and secondaryServiceCIDR are not dualstack (from different IPfamiles)")
 		}
 	}
 
@@ -147,19 +140,19 @@ func newNodeIpamController(ctx context.Context, controllerContext ControllerCont
 	// --node-cidr-mask-size flag is incompatible with dual stack clusters.
 	nodeCIDRMaskSizes, err := setNodeCIDRMaskSizes(controllerContext.ComponentConfig.NodeIPAMController, clusterCIDRs)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	client, err := controllerContext.NewClient("node-controller")
-	if err != nil {
-		return nil, err
+	var clusterCIDRInformer v1alpha1.ClusterCIDRInformer
+	if utilfeature.DefaultFeatureGate.Enabled(features.MultiCIDRRangeAllocator) {
+		clusterCIDRInformer = controllerContext.InformerFactory.Networking().V1alpha1().ClusterCIDRs()
 	}
 
 	nodeIpamController, err := nodeipamcontroller.NewNodeIpamController(
-		ctx,
 		controllerContext.InformerFactory.Core().V1().Nodes(),
-		nil, // no cloud provider on kube-controller-manager since v1.31 (KEP-2395)
-		client,
+		clusterCIDRInformer,
+		controllerContext.Cloud,
+		controllerContext.ClientBuilder.ClientOrDie("node-controller"),
 		clusterCIDRs,
 		serviceCIDR,
 		secondaryServiceCIDR,
@@ -167,364 +160,241 @@ func newNodeIpamController(ctx context.Context, controllerContext ControllerCont
 		ipam.CIDRAllocatorType(controllerContext.ComponentConfig.KubeCloudShared.CIDRAllocatorType),
 	)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		nodeIpamController.RunWithMetrics(ctx, controllerContext.ControllerManagerMetrics)
-	}, controllerName), nil
+	go nodeIpamController.RunWithMetrics(ctx.Done(), controllerContext.ControllerManagerMetrics)
+	return nil, true, nil
 }
 
-func newNodeLifecycleControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.NodeLifecycleController,
-		aliases:     []string{"nodelifecycle"},
-		constructor: newNodeLifecycleController,
-	}
-}
-
-func newNodeLifecycleController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("node-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	nlc, err := lifecyclecontroller.NewNodeLifecycleController(
+func startNodeLifecycleController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	lifecycleController, err := lifecyclecontroller.NewNodeLifecycleController(
 		ctx,
 		controllerContext.InformerFactory.Coordination().V1().Leases(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Core().V1().Nodes(),
 		controllerContext.InformerFactory.Apps().V1().DaemonSets(),
 		// node lifecycle controller uses existing cluster role from node-controller
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("node-controller"),
 		controllerContext.ComponentConfig.KubeCloudShared.NodeMonitorPeriod.Duration,
 		controllerContext.ComponentConfig.NodeLifecycleController.NodeStartupGracePeriod.Duration,
 		controllerContext.ComponentConfig.NodeLifecycleController.NodeMonitorGracePeriod.Duration,
+		controllerContext.ComponentConfig.NodeLifecycleController.PodEvictionTimeout.Duration,
 		controllerContext.ComponentConfig.NodeLifecycleController.NodeEvictionRate,
 		controllerContext.ComponentConfig.NodeLifecycleController.SecondaryNodeEvictionRate,
 		controllerContext.ComponentConfig.NodeLifecycleController.LargeClusterSizeThreshold,
 		controllerContext.ComponentConfig.NodeLifecycleController.UnhealthyZoneThreshold,
+		controllerContext.ComponentConfig.NodeLifecycleController.EnableTaintManager,
 	)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		nlc.Run(ctx)
-	}, controllerName), nil
+	go lifecycleController.Run(ctx)
+	return nil, true, nil
 }
 
-func newTaintEvictionControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.TaintEvictionController,
-		constructor: newTaintEvictionController,
-		requiredFeatureGates: []featuregate.Feature{
-			features.SeparateTaintEvictionController,
-		},
-	}
-}
-
-func newTaintEvictionController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	// taint-manager uses existing cluster role from node-controller
-	client, err := controllerContext.NewClient("node-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	tec, err := tainteviction.New(
-		ctx,
-		client,
-		controllerContext.InformerFactory.Core().V1().Pods(),
+func startCloudNodeLifecycleController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	cloudNodeLifecycleController, err := cloudnodelifecyclecontroller.NewCloudNodeLifecycleController(
 		controllerContext.InformerFactory.Core().V1().Nodes(),
-		controllerName,
+		// cloud node lifecycle controller uses existing cluster role from node-controller
+		controllerContext.ClientBuilder.ClientOrDie("node-controller"),
+		controllerContext.Cloud,
+		controllerContext.ComponentConfig.KubeCloudShared.NodeMonitorPeriod.Duration,
 	)
 	if err != nil {
-		return nil, err
+		// the controller manager should continue to run if the "Instances" interface is not
+		// supported, though it's unlikely for a cloud provider to not support it
+		klog.Errorf("failed to start cloud node lifecycle controller: %v", err)
+		return nil, false, nil
 	}
 
-	return newControllerLoop(tec.Run, controllerName), nil
+	go cloudNodeLifecycleController.Run(ctx, controllerContext.ControllerManagerMetrics)
+	return nil, true, nil
 }
 
-func newCloudNodeLifecycleControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:    cpnames.CloudNodeLifecycleController,
-		aliases: []string{"cloud-node-lifecycle"},
-		constructor: func(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-			logger := klog.FromContext(ctx)
-			logger.Info("Warning: node-controller is set, but no cloud provider functionality is available in kube-controller-manger (KEP-2395). Will not configure node lifecyle controller.")
-			return nil, nil
-		},
-		isCloudProviderController: true,
+func startRouteController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	if !controllerContext.ComponentConfig.KubeCloudShared.AllocateNodeCIDRs || !controllerContext.ComponentConfig.KubeCloudShared.ConfigureCloudRoutes {
+		klog.Infof("Will not configure cloud provider routes for allocate-node-cidrs: %v, configure-cloud-routes: %v.", controllerContext.ComponentConfig.KubeCloudShared.AllocateNodeCIDRs, controllerContext.ComponentConfig.KubeCloudShared.ConfigureCloudRoutes)
+		return nil, false, nil
 	}
-}
-
-func newNodeRouteControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:    cpnames.NodeRouteController,
-		aliases: []string{"route"},
-		constructor: func(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-			logger := klog.FromContext(ctx)
-			logger.Info("Warning: configure-cloud-routes is set, but no cloud provider functionality is available in kube-controller-manger (KEP-2395). Will not configure cloud provider routes.")
-			return nil, nil
-		},
-		isCloudProviderController: true,
+	if controllerContext.Cloud == nil {
+		klog.Warning("configure-cloud-routes is set, but no cloud provider specified. Will not configure cloud provider routes.")
+		return nil, false, nil
 	}
-}
-
-func newPersistentVolumeBinderControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.PersistentVolumeBinderController,
-		aliases:     []string{"persistentvolume-binder"},
-		constructor: newPersistentVolumeBinderController,
+	routes, ok := controllerContext.Cloud.Routes()
+	if !ok {
+		klog.Warning("configure-cloud-routes is set, but cloud provider does not support routes. Will not configure cloud provider routes.")
+		return nil, false, nil
 	}
-}
 
-func newPersistentVolumeBinderController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	logger := klog.FromContext(ctx)
-	plugins, err := ProbeProvisionableRecyclableVolumePlugins(logger, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
+	clusterCIDRs, err := validateCIDRs(controllerContext.ComponentConfig.KubeCloudShared.ClusterCIDR)
 	if err != nil {
-		return nil, fmt.Errorf("failed to probe volume plugins when starting persistentvolume controller: %w", err)
+		return nil, false, err
 	}
 
-	client, err := controllerContext.NewClient("persistent-volume-binder")
+	routeController := routecontroller.New(routes,
+		controllerContext.ClientBuilder.ClientOrDie("route-controller"),
+		controllerContext.InformerFactory.Core().V1().Nodes(),
+		controllerContext.ComponentConfig.KubeCloudShared.ClusterName,
+		clusterCIDRs)
+	go routeController.Run(ctx, controllerContext.ComponentConfig.KubeCloudShared.RouteReconciliationPeriod.Duration, controllerContext.ControllerManagerMetrics)
+	return nil, true, nil
+}
+
+func startPersistentVolumeBinderController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	plugins, err := ProbeControllerVolumePlugins(controllerContext.Cloud, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
 	if err != nil {
-		return nil, err
+		return nil, true, fmt.Errorf("failed to probe volume plugins when starting persistentvolume controller: %v", err)
 	}
-
+	filteredDialOptions, err := options.ParseVolumeHostFilters(
+		controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeHostCIDRDenylist,
+		controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeHostAllowLocalLoopback)
+	if err != nil {
+		return nil, true, err
+	}
 	params := persistentvolumecontroller.ControllerParameters{
-		KubeClient:                client,
+		KubeClient:                controllerContext.ClientBuilder.ClientOrDie("persistent-volume-binder"),
 		SyncPeriod:                controllerContext.ComponentConfig.PersistentVolumeBinderController.PVClaimBinderSyncPeriod.Duration,
 		VolumePlugins:             plugins,
+		Cloud:                     controllerContext.Cloud,
+		ClusterName:               controllerContext.ComponentConfig.KubeCloudShared.ClusterName,
 		VolumeInformer:            controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
 		ClaimInformer:             controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
 		ClassInformer:             controllerContext.InformerFactory.Storage().V1().StorageClasses(),
 		PodInformer:               controllerContext.InformerFactory.Core().V1().Pods(),
 		NodeInformer:              controllerContext.InformerFactory.Core().V1().Nodes(),
 		EnableDynamicProvisioning: controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration.EnableDynamicProvisioning,
+		FilteredDialOptions:       filteredDialOptions,
 	}
-	volumeController, err := persistentvolumecontroller.NewController(ctx, params)
-	if err != nil {
-		return nil, fmt.Errorf("failed to construct persistentvolume controller: %w", err)
+	volumeController, volumeControllerErr := persistentvolumecontroller.NewController(params)
+	if volumeControllerErr != nil {
+		return nil, true, fmt.Errorf("failed to construct persistentvolume controller: %v", volumeControllerErr)
 	}
-
-	return newControllerLoop(volumeController.Run, controllerName), nil
+	go volumeController.Run(ctx)
+	return nil, true, nil
 }
 
-func newPersistentVolumeAttachDetachControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.PersistentVolumeAttachDetachController,
-		aliases:     []string{"attachdetach"},
-		constructor: newPersistentVolumeAttachDetachController,
-	}
-}
-
-func newPersistentVolumeAttachDetachController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	logger := klog.FromContext(ctx)
+func startAttachDetachController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	csiNodeInformer := controllerContext.InformerFactory.Storage().V1().CSINodes()
 	csiDriverInformer := controllerContext.InformerFactory.Storage().V1().CSIDrivers()
 
-	plugins, err := ProbeAttachableVolumePlugins(logger, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
+	plugins, err := ProbeAttachableVolumePlugins()
 	if err != nil {
-		return nil, fmt.Errorf("failed to probe volume plugins when starting attach/detach controller: %w", err)
+		return nil, true, fmt.Errorf("failed to probe volume plugins when starting attach/detach controller: %v", err)
 	}
 
-	client, err := controllerContext.NewClient("attachdetach-controller")
+	filteredDialOptions, err := options.ParseVolumeHostFilters(
+		controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeHostCIDRDenylist,
+		controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeHostAllowLocalLoopback)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
-	ctx = klog.NewContext(ctx, logger)
-	attachDetachController, err := attachdetach.NewAttachDetachController(
-		ctx,
-		client,
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		controllerContext.InformerFactory.Core().V1().Nodes(),
-		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
-		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
-		csiNodeInformer,
-		csiDriverInformer,
-		controllerContext.InformerFactory.Storage().V1().VolumeAttachments(),
-		plugins,
-		GetDynamicPluginProber(ctx, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
-		controllerContext.ComponentConfig.AttachDetachController.DisableAttachDetachReconcilerSync,
-		controllerContext.ComponentConfig.AttachDetachController.ReconcilerSyncLoopPeriod.Duration,
-		controllerContext.ComponentConfig.AttachDetachController.DisableForceDetachOnTimeout,
-		attachdetach.DefaultTimerConfig,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start attach/detach controller: %w", err)
+	attachDetachController, attachDetachControllerErr :=
+		attachdetach.NewAttachDetachController(
+			controllerContext.ClientBuilder.ClientOrDie("attachdetach-controller"),
+			controllerContext.InformerFactory.Core().V1().Pods(),
+			controllerContext.InformerFactory.Core().V1().Nodes(),
+			controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
+			controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
+			csiNodeInformer,
+			csiDriverInformer,
+			controllerContext.InformerFactory.Storage().V1().VolumeAttachments(),
+			controllerContext.Cloud,
+			plugins,
+			GetDynamicPluginProber(controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
+			controllerContext.ComponentConfig.AttachDetachController.DisableAttachDetachReconcilerSync,
+			controllerContext.ComponentConfig.AttachDetachController.ReconcilerSyncLoopPeriod.Duration,
+			attachdetach.DefaultTimerConfig,
+			filteredDialOptions,
+		)
+	if attachDetachControllerErr != nil {
+		return nil, true, fmt.Errorf("failed to start attach/detach controller: %v", attachDetachControllerErr)
 	}
-
-	return newControllerLoop(attachDetachController.Run, controllerName), nil
+	go attachDetachController.Run(ctx.Done())
+	return nil, true, nil
 }
 
-func newPersistentVolumeExpanderControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.PersistentVolumeExpanderController,
-		aliases:     []string{"persistentvolume-expander"},
-		constructor: newPersistentVolumeExpanderController,
-	}
-}
-
-func newPersistentVolumeExpanderController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	logger := klog.FromContext(ctx)
-	plugins, err := ProbeExpandableVolumePlugins(logger, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
+func startVolumeExpandController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	plugins, err := ProbeExpandableVolumePlugins(controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
 	if err != nil {
-		return nil, fmt.Errorf("failed to probe volume plugins when starting volume expand controller: %w", err)
+		return nil, true, fmt.Errorf("failed to probe volume plugins when starting volume expand controller: %v", err)
 	}
 	csiTranslator := csitrans.New()
-
-	client, err := controllerContext.NewClient("expand-controller")
+	filteredDialOptions, err := options.ParseVolumeHostFilters(
+		controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeHostCIDRDenylist,
+		controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeHostAllowLocalLoopback)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
-
-	expandController, err := expand.NewExpandController(
-		ctx,
-		client,
+	expandController, expandControllerErr := expand.NewExpandController(
+		controllerContext.ClientBuilder.ClientOrDie("expand-controller"),
 		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
+		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
+		controllerContext.Cloud,
 		plugins,
 		csiTranslator,
-		csimigration.NewPluginManager(csiTranslator),
+		csimigration.NewPluginManager(csiTranslator, utilfeature.DefaultFeatureGate),
+		filteredDialOptions,
 	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init volume expand controller: %w", err)
-	}
 
-	return newControllerLoop(expandController.Run, controllerName), nil
+	if expandControllerErr != nil {
+		return nil, true, fmt.Errorf("failed to start volume expand controller: %v", expandControllerErr)
+	}
+	go expandController.Run(ctx)
+	return nil, true, nil
+
 }
 
-func newEphemeralVolumeControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.EphemeralVolumeController,
-		aliases:     []string{"ephemeral-volume"},
-		constructor: newEphemeralVolumeController,
-	}
-}
-
-func newEphemeralVolumeController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("ephemeral-volume-controller")
-	if err != nil {
-		return nil, err
-	}
-
+func startEphemeralVolumeController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	ephemeralController, err := ephemeral.NewController(
-		ctx,
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("ephemeral-volume-controller"),
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims())
 	if err != nil {
-		return nil, fmt.Errorf("failed to init ephemeral volume controller: %w", err)
+		return nil, true, fmt.Errorf("failed to start ephemeral volume controller: %v", err)
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		ephemeralController.Run(ctx, int(controllerContext.ComponentConfig.EphemeralVolumeController.ConcurrentEphemeralVolumeSyncs))
-	}, controllerName), nil
+	go ephemeralController.Run(ctx, int(controllerContext.ComponentConfig.EphemeralVolumeController.ConcurrentEphemeralVolumeSyncs))
+	return nil, true, nil
 }
 
-func newEndpointsControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.EndpointsController,
-		aliases:     []string{"endpoint"},
-		constructor: newEndpointsController,
-	}
+func startEndpointController(ctx context.Context, controllerCtx ControllerContext) (controller.Interface, bool, error) {
+	go endpointcontroller.NewEndpointController(
+		controllerCtx.InformerFactory.Core().V1().Pods(),
+		controllerCtx.InformerFactory.Core().V1().Services(),
+		controllerCtx.InformerFactory.Core().V1().Endpoints(),
+		controllerCtx.ClientBuilder.ClientOrDie("endpoint-controller"),
+		controllerCtx.ComponentConfig.EndpointController.EndpointUpdatesBatchPeriod.Duration,
+	).Run(ctx, int(controllerCtx.ComponentConfig.EndpointController.ConcurrentEndpointSyncs))
+	return nil, true, nil
 }
 
-func newEndpointsController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("endpoint-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	ec := endpointcontroller.NewEndpointController(
-		ctx,
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		controllerContext.InformerFactory.Core().V1().Services(),
-		controllerContext.InformerFactory.Core().V1().Endpoints(),
-		client,
-		controllerContext.ComponentConfig.EndpointController.EndpointUpdatesBatchPeriod.Duration,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		ec.Run(ctx, int(controllerContext.ComponentConfig.EndpointController.ConcurrentEndpointSyncs))
-	}, controllerName), nil
-}
-
-func newReplicationControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.ReplicationControllerController,
-		aliases:     []string{"replicationcontroller"},
-		constructor: newReplicationController,
-	}
-}
-
-func newReplicationController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("replication-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	rc := replicationcontroller.NewReplicationManager(
-		ctx,
+func startReplicationController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go replicationcontroller.NewReplicationManager(
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Core().V1().ReplicationControllers(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("replication-controller"),
 		replicationcontroller.BurstReplicas,
-	)
-
-	return newControllerLoop(func(ctx context.Context) {
-		rc.Run(ctx, int(controllerContext.ComponentConfig.ReplicationController.ConcurrentRCSyncs))
-	}, controllerName), nil
+	).Run(ctx, int(controllerContext.ComponentConfig.ReplicationController.ConcurrentRCSyncs))
+	return nil, true, nil
 }
 
-func newPodGarbageCollectorControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.PodGarbageCollectorController,
-		aliases:     []string{"podgc"},
-		constructor: newPodGarbageCollectorController,
-	}
-}
-
-func newPodGarbageCollectorController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("pod-garbage-collector")
-	if err != nil {
-		return nil, err
-	}
-
-	pgcc := podgc.NewPodGC(
+func startPodGCController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go podgc.NewPodGC(
 		ctx,
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("pod-garbage-collector"),
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Core().V1().Nodes(),
 		int(controllerContext.ComponentConfig.PodGCController.TerminatedPodGCThreshold),
-	)
-	return newControllerLoop(pgcc.Run, controllerName), nil
+	).Run(ctx)
+	return nil, true, nil
 }
 
-func newResourceQuotaControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.ResourceQuotaController,
-		aliases:     []string{"resourcequota"},
-		constructor: newResourceQuotaController,
-	}
-}
-
-func newResourceQuotaController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	resourceQuotaControllerClient, err := controllerContext.NewClient("resourcequota-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	resourceQuotaControllerDiscoveryClient, err := controllerContext.ClientBuilder.DiscoveryClient("resourcequota-controller")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create the discovery client: %w", err)
-	}
-
+func startResourceQuotaController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	resourceQuotaControllerClient := controllerContext.ClientBuilder.ClientOrDie("resourcequota-controller")
+	resourceQuotaControllerDiscoveryClient := controllerContext.ClientBuilder.DiscoveryClientOrDie("resourcequota-controller")
 	discoveryFunc := resourceQuotaControllerDiscoveryClient.ServerPreferredNamespacedResources
 	listerFuncForResource := generic.ListerFuncForResourceFunc(controllerContext.InformerFactory.ForResource)
-	quotaConfiguration, err := quotainstall.NewQuotaConfigurationForControllers(listerFuncForResource, controllerContext.InformerFactory)
-	if err != nil {
-		return nil, err
-	}
+	quotaConfiguration := quotainstall.NewQuotaConfigurationForControllers(listerFuncForResource)
 
 	resourceQuotaControllerOptions := &resourcequotacontroller.ControllerOptions{
 		QuotaClient:               resourceQuotaControllerClient.CoreV1(),
@@ -538,62 +408,39 @@ func newResourceQuotaController(ctx context.Context, controllerContext Controlle
 		Registry:                  generic.NewRegistry(quotaConfiguration.Evaluators()),
 		UpdateFilter:              quotainstall.DefaultUpdateFilter(),
 	}
-	resourceQuotaController, err := resourcequotacontroller.NewController(ctx, resourceQuotaControllerOptions)
+	resourceQuotaController, err := resourcequotacontroller.NewController(resourceQuotaControllerOptions)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	go resourceQuotaController.Run(ctx, int(controllerContext.ComponentConfig.ResourceQuotaController.ConcurrentResourceQuotaSyncs))
 
-	return newControllerLoop(concurrentRun(
-		func(ctx context.Context) {
-			resourceQuotaController.Run(ctx, int(controllerContext.ComponentConfig.ResourceQuotaController.ConcurrentResourceQuotaSyncs))
-		},
-		func(ctx context.Context) {
-			resourceQuotaController.Sync(ctx, discoveryFunc, 30*time.Second)
-		},
-	), controllerName), nil
+	// Periodically the quota controller to detect new resource types
+	go resourceQuotaController.Sync(discoveryFunc, 30*time.Second, ctx.Done())
+
+	return nil, true, nil
 }
 
-func newNamespaceControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.NamespaceController,
-		aliases:     []string{"namespace"},
-		constructor: newNamespaceController,
-	}
-}
-
-func newNamespaceController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
+func startNamespaceController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	// the namespace cleanup controller is very chatty.  It makes lots of discovery calls and then it makes lots of delete calls
 	// the ratelimiter negatively affects its speed.  Deleting 100 total items in a namespace (that's only a few of each resource
 	// including events), takes ~10 seconds by default.
-	nsKubeconfig, err := controllerContext.NewClientConfig("namespace-controller")
-	if err != nil {
-		return nil, err
-	}
-
+	nsKubeconfig := controllerContext.ClientBuilder.ConfigOrDie("namespace-controller")
 	nsKubeconfig.QPS *= 20
 	nsKubeconfig.Burst *= 100
-
-	namespaceKubeClient, err := clientset.NewForConfig(nsKubeconfig)
-	if err != nil {
-		return nil, err
-	}
-
-	return newModifiedNamespaceController(ctx, controllerContext, controllerName, namespaceKubeClient, nsKubeconfig)
+	namespaceKubeClient := clientset.NewForConfigOrDie(nsKubeconfig)
+	return startModifiedNamespaceController(ctx, controllerContext, namespaceKubeClient, nsKubeconfig)
 }
 
-func newModifiedNamespaceController(
-	ctx context.Context, controllerContext ControllerContext, controllerName string,
-	namespaceKubeClient clientset.Interface, nsKubeconfig *restclient.Config,
-) (Controller, error) {
+func startModifiedNamespaceController(ctx context.Context, controllerContext ControllerContext, namespaceKubeClient clientset.Interface, nsKubeconfig *restclient.Config) (controller.Interface, bool, error) {
+
 	metadataClient, err := metadata.NewForConfig(nsKubeconfig)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
 	discoverResourcesFn := namespaceKubeClient.Discovery().ServerPreferredNamespacedResources
 
 	namespaceController := namespacecontroller.NewNamespaceController(
-		ctx,
 		namespaceKubeClient,
 		metadataClient,
 		discoverResourcesFn,
@@ -601,291 +448,104 @@ func newModifiedNamespaceController(
 		controllerContext.ComponentConfig.NamespaceController.NamespaceSyncPeriod.Duration,
 		v1.FinalizerKubernetes,
 	)
-	return newControllerLoop(func(ctx context.Context) {
-		namespaceController.Run(ctx, int(controllerContext.ComponentConfig.NamespaceController.ConcurrentNamespaceSyncs))
-	}, controllerName), nil
+	go namespaceController.Run(int(controllerContext.ComponentConfig.NamespaceController.ConcurrentNamespaceSyncs), ctx.Done())
+
+	return nil, true, nil
 }
 
-func newServiceAccountControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.ServiceAccountController,
-		aliases:     []string{"serviceaccount"},
-		constructor: newServiceAccountController,
-	}
-}
-
-func newServiceAccountController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("service-account-controller")
-	if err != nil {
-		return nil, err
-	}
-	logger := klog.FromContext(ctx)
-
+func startServiceAccountController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	sac, err := serviceaccountcontroller.NewServiceAccountsController(
-		logger,
 		controllerContext.InformerFactory.Core().V1().ServiceAccounts(),
 		controllerContext.InformerFactory.Core().V1().Namespaces(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("service-account-controller"),
 		serviceaccountcontroller.DefaultServiceAccountsControllerOptions(),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("error creating ServiceAccount controller: %w", err)
+		return nil, true, fmt.Errorf("error creating ServiceAccount controller: %v", err)
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		sac.Run(ctx, 1)
-	}, controllerName), nil
+	go sac.Run(ctx, 1)
+	return nil, true, nil
 }
 
-func newTTLControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.TTLController,
-		aliases:     []string{"ttl"},
-		constructor: newTTLController,
-	}
-}
-
-func newTTLController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("ttl-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	ttlc := ttlcontroller.NewTTLController(
-		ctx,
+func startTTLController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go ttlcontroller.NewTTLController(
 		controllerContext.InformerFactory.Core().V1().Nodes(),
-		client,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		ttlc.Run(ctx, 5)
-	}, controllerName), nil
+		controllerContext.ClientBuilder.ClientOrDie("ttl-controller"),
+	).Run(ctx, 5)
+	return nil, true, nil
 }
 
-func newGarbageCollectorControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.GarbageCollectorController,
-		aliases:     []string{"garbagecollector"},
-		constructor: newGarbageCollectorController,
-	}
-}
-
-type garbageCollectorController struct {
-	*garbagecollector.GarbageCollector
-	controllerContext ControllerContext
-	controllerName    string
-	discoveryClient   discovery.DiscoveryInterface
-}
-
-// Make sure we are propagating properly.
-var _ controller.Debuggable = (*garbageCollectorController)(nil)
-
-func newGarbageCollectorController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
+func startGarbageCollectorController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	if !controllerContext.ComponentConfig.GarbageCollectorController.EnableGarbageCollector {
-		return nil, nil
+		return nil, false, nil
 	}
 
-	client, err := controllerContext.NewClient("generic-garbage-collector")
-	if err != nil {
-		return nil, err
-	}
+	gcClientset := controllerContext.ClientBuilder.ClientOrDie("generic-garbage-collector")
+	discoveryClient := controllerContext.ClientBuilder.DiscoveryClientOrDie("generic-garbage-collector")
 
-	discoveryClient, err := controllerContext.ClientBuilder.DiscoveryClient("generic-garbage-collector")
-	if err != nil {
-		return nil, fmt.Errorf("failed to create the discovery client: %w", err)
-	}
-
-	config, err := controllerContext.NewClientConfig("generic-garbage-collector")
-	if err != nil {
-		return nil, err
-	}
-
+	config := controllerContext.ClientBuilder.ConfigOrDie("generic-garbage-collector")
 	// Increase garbage collector controller's throughput: each object deletion takes two API calls,
 	// so to get |config.QPS| deletion rate we need to allow 2x more requests for this controller.
 	config.QPS *= 2
 	metadataClient, err := metadata.NewForConfig(config)
 	if err != nil {
-		return nil, err
+		return nil, true, err
 	}
 
-	garbageCollector, err := garbagecollector.NewComposedGarbageCollector(
-		ctx,
-		client,
+	ignoredResources := make(map[schema.GroupResource]struct{})
+	for _, r := range controllerContext.ComponentConfig.GarbageCollectorController.GCIgnoredResources {
+		ignoredResources[schema.GroupResource{Group: r.Group, Resource: r.Resource}] = struct{}{}
+	}
+	garbageCollector, err := garbagecollector.NewGarbageCollector(
+		gcClientset,
 		metadataClient,
 		controllerContext.RESTMapper,
-		controllerContext.GraphBuilder,
+		ignoredResources,
+		controllerContext.ObjectOrMetadataInformerFactory,
+		controllerContext.InformersStarted,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to init the generic garbage collector: %w", err)
+		return nil, true, fmt.Errorf("failed to start the generic garbage collector: %v", err)
 	}
 
-	return &garbageCollectorController{
-		GarbageCollector:  garbageCollector,
-		controllerName:    controllerName,
-		controllerContext: controllerContext,
-		discoveryClient:   discoveryClient,
-	}, nil
+	// Start the garbage collector.
+	workers := int(controllerContext.ComponentConfig.GarbageCollectorController.ConcurrentGCSyncs)
+	go garbageCollector.Run(ctx, workers)
+
+	// Periodically refresh the RESTMapper with new discovery information and sync
+	// the garbage collector.
+	go garbageCollector.Sync(discoveryClient, 30*time.Second, ctx.Done())
+
+	return garbageCollector, true, nil
 }
 
-// Name must be implemented explicitly as it collides with the embedded controller.
-func (c *garbageCollectorController) Name() string {
-	return c.controllerName
-}
-
-func (c *garbageCollectorController) Run(ctx context.Context) {
-	workers := int(c.controllerContext.ComponentConfig.GarbageCollectorController.ConcurrentGCSyncs)
-	const syncPeriod = 30 * time.Second
-
-	concurrentRun(
-		func(ctx context.Context) {
-			c.GarbageCollector.Run(ctx, workers, syncPeriod)
-		},
-		func(ctx context.Context) {
-			// Periodically refresh the RESTMapper with new discovery information and sync the garbage collector.
-			c.Sync(ctx, c.discoveryClient, syncPeriod)
-		},
-	)(ctx)
-}
-
-func newPersistentVolumeClaimProtectionControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.PersistentVolumeClaimProtectionController,
-		aliases:     []string{"pvc-protection"},
-		constructor: newPersistentVolumeClaimProtectionController,
-	}
-}
-
-func newPersistentVolumeClaimProtectionController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("pvc-protection-controller")
-	if err != nil {
-		return nil, err
-	}
-
+func startPVCProtectionController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	pvcProtectionController, err := pvcprotection.NewPVCProtectionController(
-		klog.FromContext(ctx),
 		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("pvc-protection-controller"),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to init the pvc protection controller: %w", err)
+		return nil, true, fmt.Errorf("failed to start the pvc protection controller: %v", err)
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		pvcProtectionController.Run(ctx, 1)
-	}, controllerName), nil
+	go pvcProtectionController.Run(ctx, 1)
+	return nil, true, nil
 }
 
-func newPersistentVolumeProtectionControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.PersistentVolumeProtectionController,
-		aliases:     []string{"pv-protection"},
-		constructor: newPersistentVolumeProtectionController,
-	}
-}
-
-func newPersistentVolumeProtectionController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("pv-protection-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	pvpc := pvprotection.NewPVProtectionController(
-		klog.FromContext(ctx),
+func startPVProtectionController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go pvprotection.NewPVProtectionController(
 		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
-		client,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		pvpc.Run(ctx, 1)
-	}, controllerName), nil
+		controllerContext.ClientBuilder.ClientOrDie("pv-protection-controller"),
+	).Run(ctx, 1)
+	return nil, true, nil
 }
 
-func newVolumeAttributesClassProtectionControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.VolumeAttributesClassProtectionController,
-		constructor: newVolumeAttributesClassProtectionController,
-		requiredFeatureGates: []featuregate.Feature{
-			features.VolumeAttributesClass,
-		},
-	}
-}
-
-func newVolumeAttributesClassProtectionController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("volumeattributesclass-protection-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	vacProtectionController, err := vacprotection.NewVACProtectionController(
-		klog.FromContext(ctx),
-		client,
-		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
-		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
-		controllerContext.InformerFactory.Storage().V1().VolumeAttributesClasses(),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init the vac protection controller: %w", err)
-	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		vacProtectionController.Run(ctx, 1)
-	}, controllerName), nil
-}
-
-func newTTLAfterFinishedControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.TTLAfterFinishedController,
-		aliases:     []string{"ttl-after-finished"},
-		constructor: newTTLAfterFinishedController,
-	}
-}
-
-func newTTLAfterFinishedController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("ttl-after-finished-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	ttlc := ttlafterfinished.New(
-		ctx,
+func startTTLAfterFinishedController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go ttlafterfinished.New(
 		controllerContext.InformerFactory.Batch().V1().Jobs(),
-		client,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		ttlc.Run(ctx, int(controllerContext.ComponentConfig.TTLAfterFinishedController.ConcurrentTTLSyncs))
-	}, controllerName), nil
-}
-
-func newLegacyServiceAccountTokenCleanerControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.LegacyServiceAccountTokenCleanerController,
-		aliases:     []string{"legacy-service-account-token-cleaner"},
-		constructor: newLegacyServiceAccountTokenCleanerController,
-	}
-}
-
-func newLegacyServiceAccountTokenCleanerController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("legacy-service-account-token-cleaner")
-	if err != nil {
-		return nil, err
-	}
-
-	cleanUpPeriod := controllerContext.ComponentConfig.LegacySATokenCleaner.CleanUpPeriod.Duration
-	legacySATokenCleaner, err := serviceaccountcontroller.NewLegacySATokenCleaner(
-		controllerContext.InformerFactory.Core().V1().ServiceAccounts(),
-		controllerContext.InformerFactory.Core().V1().Secrets(),
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		client,
-		clock.RealClock{},
-		serviceaccountcontroller.LegacySATokenCleanerOptions{
-			CleanUpPeriod: cleanUpPeriod,
-			SyncInterval:  serviceaccountcontroller.DefaultCleanerSyncInterval,
-		},
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to init the legacy service account token cleaner: %w", err)
-	}
-
-	return newControllerLoop(legacySATokenCleaner.Run, controllerName), nil
+		controllerContext.ClientBuilder.ClientOrDie("ttl-after-finished-controller"),
+	).Run(ctx, int(controllerContext.ComponentConfig.TTLAfterFinishedController.ConcurrentTTLSyncs))
+	return nil, true, nil
 }
 
 // processCIDRs is a helper function that works on a comma separated cidrs and returns
@@ -1004,72 +664,11 @@ func setNodeCIDRMaskSizes(cfg nodeipamconfig.NodeIPAMControllerConfiguration, cl
 	return sortedSizes(ipv4Mask, ipv6Mask), nil
 }
 
-func newStorageVersionGarbageCollectorControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.StorageVersionGarbageCollectorController,
-		aliases:     []string{"storage-version-gc"},
-		constructor: newStorageVersionGarbageCollectorController,
-		requiredFeatureGates: []featuregate.Feature{
-			genericfeatures.APIServerIdentity,
-			genericfeatures.StorageVersionAPI,
-		},
-	}
-}
-
-func newStorageVersionGarbageCollectorController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("storage-version-garbage-collector")
-	if err != nil {
-		return nil, err
-	}
-
-	svgcc := storageversiongc.NewStorageVersionGC(
-		ctx,
-		client,
+func startStorageVersionGCController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go storageversiongc.NewStorageVersionGC(
+		controllerContext.ClientBuilder.ClientOrDie("storage-version-garbage-collector"),
 		controllerContext.InformerFactory.Coordination().V1().Leases(),
 		controllerContext.InformerFactory.Internal().V1alpha1().StorageVersions(),
-	)
-	return newControllerLoop(svgcc.Run, controllerName), nil
-}
-
-func newSELinuxWarningControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:                names.SELinuxWarningController,
-		constructor:         newSELinuxWarningController,
-		isDisabledByDefault: true,
-		requiredFeatureGates: []featuregate.Feature{
-			features.SELinuxChangePolicy,
-		},
-	}
-}
-
-func newSELinuxWarningController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient(controllerName)
-	if err != nil {
-		return nil, err
-	}
-
-	logger := klog.FromContext(ctx)
-	csiDriverInformer := controllerContext.InformerFactory.Storage().V1().CSIDrivers()
-	plugins, err := ProbePersistentVolumePlugins(logger, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration)
-	if err != nil {
-		return nil, fmt.Errorf("failed to probe volume plugins when starting SELinux warning controller: %w", err)
-	}
-
-	seLinuxController, err := selinuxwarning.NewController(
-		ctx,
-		client,
-		controllerContext.InformerFactory.Core().V1().Pods(),
-		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
-		controllerContext.InformerFactory.Core().V1().PersistentVolumes(),
-		csiDriverInformer,
-		plugins,
-		GetDynamicPluginProber(ctx, controllerContext.ComponentConfig.PersistentVolumeBinderController.VolumeConfiguration),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start SELinux warning controller: %w", err)
-	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		seLinuxController.Run(ctx, 1)
-	}, controllerName), nil
+	).Run(ctx)
+	return nil, true, nil
 }

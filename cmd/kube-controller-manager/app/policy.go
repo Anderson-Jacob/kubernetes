@@ -21,39 +21,23 @@ package app
 
 import (
 	"context"
+
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/scale"
-	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
+	"k8s.io/controller-manager/controller"
 	"k8s.io/kubernetes/pkg/controller/disruption"
 )
 
-func newDisruptionControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.DisruptionController,
-		aliases:     []string{"disruption"},
-		constructor: newDisruptionController,
-	}
-}
-
-func newDisruptionController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("disruption-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	config, err := controllerContext.NewClientConfig("disruption-controller")
-	if err != nil {
-		return nil, err
-	}
-
+func startDisruptionController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	client := controllerContext.ClientBuilder.ClientOrDie("disruption-controller")
+	config := controllerContext.ClientBuilder.ConfigOrDie("disruption-controller")
 	scaleKindResolver := scale.NewDiscoveryScaleKindResolver(client.Discovery())
 	scaleClient, err := scale.NewForConfig(config, controllerContext.RESTMapper, dynamic.LegacyAPIPathResolverFunc, scaleKindResolver)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
-	dc := disruption.NewDisruptionController(
-		ctx,
+	go disruption.NewDisruptionController(
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Policy().V1().PodDisruptionBudgets(),
 		controllerContext.InformerFactory.Core().V1().ReplicationControllers(),
@@ -64,6 +48,6 @@ func newDisruptionController(ctx context.Context, controllerContext ControllerCo
 		controllerContext.RESTMapper,
 		scaleClient,
 		client.Discovery(),
-	)
-	return newControllerLoop(dc.Run, controllerName), nil
+	).Run(ctx)
+	return nil, true, nil
 }

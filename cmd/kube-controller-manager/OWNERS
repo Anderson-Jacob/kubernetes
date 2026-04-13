@@ -3,10 +3,10 @@
 approvers:
   - cheftako
   - deads2k
+  - lavalamp
   - mikedanese
   - soltysh
   - sttts
-  - jpbetz
 reviewers:
   - caesarxuchao
   - cheftako
@@ -20,6 +20,7 @@ reviewers:
   - jayunit100
   - jsafrane
   - justinsb
+  - lavalamp
   - liggitt
   - luxas
   - mikedanese
@@ -29,12 +30,9 @@ reviewers:
   - sjenning
   - smarterclayton
   - soltysh
+  - spiffxp
   - sttts
   - thockin
   - wojtek-t
-  - jpbetz
-  - jefftree
 labels:
   - sig/api-machinery
-emeritus_approvers:
-  - lavalamp

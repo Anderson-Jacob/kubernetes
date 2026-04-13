@@ -17,35 +17,35 @@ limitations under the License.
 package fuzzer
 
 import (
-	"sigs.k8s.io/randfill"
+	fuzz "github.com/google/gofuzz"
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	runtimeserializer "k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/kubernetes/pkg/apis/autoscaling"
 	api "k8s.io/kubernetes/pkg/apis/core"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 // Funcs returns the fuzzer functions for the autoscaling api group.
 var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 	return []interface{}{
-		func(s *autoscaling.ScaleStatus, c randfill.Continue) {
-			c.FillNoCustom(s) // fuzz self without calling this function again
+		func(s *autoscaling.ScaleStatus, c fuzz.Continue) {
+			c.FuzzNoCustom(s) // fuzz self without calling this function again
 
 			// ensure we have a valid selector
 			metaSelector := &metav1.LabelSelector{}
-			c.Fill(metaSelector)
+			c.Fuzz(metaSelector)
 			labelSelector, _ := metav1.LabelSelectorAsSelector(metaSelector)
 			s.Selector = labelSelector.String()
 		},
-		func(s *autoscaling.HorizontalPodAutoscalerSpec, c randfill.Continue) {
-			c.FillNoCustom(s) // fuzz self without calling this function again
-			s.MinReplicas = ptr.To[int32](c.Rand.Int31())
+		func(s *autoscaling.HorizontalPodAutoscalerSpec, c fuzz.Continue) {
+			c.FuzzNoCustom(s) // fuzz self without calling this function again
+			s.MinReplicas = pointer.Int32(c.Rand.Int31())
 
 			randomQuantity := func() resource.Quantity {
 				var q resource.Quantity
-				c.Fill(&q)
+				c.Fuzz(&q)
 				// precalc the string for benchmarking purposes
 				_ = q.String()
 				return q
@@ -53,10 +53,10 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 
 			var podMetricID autoscaling.MetricIdentifier
 			var objMetricID autoscaling.MetricIdentifier
-			c.Fill(&podMetricID)
-			c.Fill(&objMetricID)
+			c.Fuzz(&podMetricID)
+			c.Fuzz(&objMetricID)
 
-			targetUtilization := int32(c.Uint64())
+			targetUtilization := int32(c.RandUint64())
 			averageValue := randomQuantity()
 			s.Metrics = []autoscaling.MetricSpec{
 				{
@@ -90,7 +90,7 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 					},
 				},
 			}
-			stabilizationWindow := int32(c.Uint64())
+			stabilizationWindow := int32(c.RandUint64())
 			maxPolicy := autoscaling.MaxPolicySelect
 			minPolicy := autoscaling.MinPolicySelect
 			s.Behavior = &autoscaling.HorizontalPodAutoscalerBehavior{
@@ -100,13 +100,13 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 					Policies: []autoscaling.HPAScalingPolicy{
 						{
 							Type:          autoscaling.PodsScalingPolicy,
-							Value:         int32(c.Uint64()),
-							PeriodSeconds: int32(c.Uint64()),
+							Value:         int32(c.RandUint64()),
+							PeriodSeconds: int32(c.RandUint64()),
 						},
 						{
 							Type:          autoscaling.PercentScalingPolicy,
-							Value:         int32(c.Uint64()),
-							PeriodSeconds: int32(c.Uint64()),
+							Value:         int32(c.RandUint64()),
+							PeriodSeconds: int32(c.RandUint64()),
 						},
 					},
 				},
@@ -116,35 +116,35 @@ var Funcs = func(codecs runtimeserializer.CodecFactory) []interface{} {
 					Policies: []autoscaling.HPAScalingPolicy{
 						{
 							Type:          autoscaling.PodsScalingPolicy,
-							Value:         int32(c.Uint64()),
-							PeriodSeconds: int32(c.Uint64()),
+							Value:         int32(c.RandUint64()),
+							PeriodSeconds: int32(c.RandUint64()),
 						},
 						{
 							Type:          autoscaling.PercentScalingPolicy,
-							Value:         int32(c.Uint64()),
-							PeriodSeconds: int32(c.Uint64()),
+							Value:         int32(c.RandUint64()),
+							PeriodSeconds: int32(c.RandUint64()),
 						},
 					},
 				},
 			}
 		},
-		func(s *autoscaling.HorizontalPodAutoscalerStatus, c randfill.Continue) {
-			c.FillNoCustom(s) // fuzz self without calling this function again
+		func(s *autoscaling.HorizontalPodAutoscalerStatus, c fuzz.Continue) {
+			c.FuzzNoCustom(s) // fuzz self without calling this function again
 			randomQuantity := func() resource.Quantity {
 				var q resource.Quantity
-				c.Fill(&q)
+				c.Fuzz(&q)
 				// precalc the string for benchmarking purposes
 				_ = q.String()
 				return q
 			}
 			averageValue := randomQuantity()
-			currentUtilization := int32(c.Uint64())
+			currentUtilization := int32(c.RandUint64())
 			s.CurrentMetrics = []autoscaling.MetricStatus{
 				{
 					Type: autoscaling.PodsMetricSourceType,
 					Pods: &autoscaling.PodsMetricStatus{
 						Metric: autoscaling.MetricIdentifier{
-							Name: c.String(0),
+							Name: c.RandString(),
 						},
 						Current: autoscaling.MetricValueStatus{
 							AverageValue: &averageValue,

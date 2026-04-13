@@ -21,7 +21,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	"github.com/pkg/errors"
 )
 
 // CreateRandBytes returns a cryptographically secure slice of random bytes with a given size

@@ -17,60 +17,39 @@ limitations under the License.
 package images
 
 import (
-	"context"
 	"time"
 
+	"k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-	"k8s.io/kubernetes/pkg/credentialprovider"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 )
 
 type pullResult struct {
-	imageRef        string
-	imageSize       uint64
-	err             error
-	pullDuration    time.Duration
-	credentialsUsed *credentialprovider.TrackedAuthConfig
+	imageRef string
+	err      error
 }
 
 type imagePuller interface {
-	pullImage(context.Context, kubecontainer.ImageSpec, []credentialprovider.TrackedAuthConfig, chan<- pullResult, *runtimeapi.PodSandboxConfig)
+	pullImage(kubecontainer.ImageSpec, []v1.Secret, chan<- pullResult, *runtimeapi.PodSandboxConfig)
 }
 
 var _, _ imagePuller = &parallelImagePuller{}, &serialImagePuller{}
 
 type parallelImagePuller struct {
 	imageService kubecontainer.ImageService
-	tokens       chan struct{}
 }
 
-func newParallelImagePuller(imageService kubecontainer.ImageService, maxParallelImagePulls *int32) imagePuller {
-	if maxParallelImagePulls == nil || *maxParallelImagePulls < 1 {
-		return &parallelImagePuller{imageService, nil}
-	}
-	return &parallelImagePuller{imageService, make(chan struct{}, *maxParallelImagePulls)}
+func newParallelImagePuller(imageService kubecontainer.ImageService) imagePuller {
+	return &parallelImagePuller{imageService}
 }
 
-func (pip *parallelImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
+func (pip *parallelImagePuller) pullImage(spec kubecontainer.ImageSpec, pullSecrets []v1.Secret, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
 	go func() {
-		if pip.tokens != nil {
-			pip.tokens <- struct{}{}
-			defer func() { <-pip.tokens }()
-		}
-		startTime := time.Now()
-		imageRef, creds, err := pip.imageService.PullImage(ctx, spec, credentials, podSandboxConfig)
-		var size uint64
-		if err == nil && imageRef != "" {
-			// Getting the image size with best effort, ignoring the error.
-			size, _ = pip.imageService.GetImageSize(ctx, spec)
-		}
+		imageRef, err := pip.imageService.PullImage(spec, pullSecrets, podSandboxConfig)
 		pullChan <- pullResult{
-			imageRef:        imageRef,
-			imageSize:       size,
-			err:             err,
-			pullDuration:    time.Since(startTime),
-			credentialsUsed: creds,
+			imageRef: imageRef,
+			err:      err,
 		}
 	}()
 }
@@ -90,18 +69,16 @@ func newSerialImagePuller(imageService kubecontainer.ImageService) imagePuller {
 }
 
 type imagePullRequest struct {
-	ctx              context.Context
 	spec             kubecontainer.ImageSpec
-	credentials      []credentialprovider.TrackedAuthConfig
+	pullSecrets      []v1.Secret
 	pullChan         chan<- pullResult
 	podSandboxConfig *runtimeapi.PodSandboxConfig
 }
 
-func (sip *serialImagePuller) pullImage(ctx context.Context, spec kubecontainer.ImageSpec, credentials []credentialprovider.TrackedAuthConfig, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
+func (sip *serialImagePuller) pullImage(spec kubecontainer.ImageSpec, pullSecrets []v1.Secret, pullChan chan<- pullResult, podSandboxConfig *runtimeapi.PodSandboxConfig) {
 	sip.pullRequests <- &imagePullRequest{
-		ctx:              ctx,
 		spec:             spec,
-		credentials:      credentials,
+		pullSecrets:      pullSecrets,
 		pullChan:         pullChan,
 		podSandboxConfig: podSandboxConfig,
 	}
@@ -109,20 +86,10 @@ func (sip *serialImagePuller) pullImage(ctx context.Context, spec kubecontainer.
 
 func (sip *serialImagePuller) processImagePullRequests() {
 	for pullRequest := range sip.pullRequests {
-		startTime := time.Now()
-		imageRef, creds, err := sip.imageService.PullImage(pullRequest.ctx, pullRequest.spec, pullRequest.credentials, pullRequest.podSandboxConfig)
-		var size uint64
-		if err == nil && imageRef != "" {
-			// Getting the image size with best effort, ignoring the error.
-			size, _ = sip.imageService.GetImageSize(pullRequest.ctx, pullRequest.spec)
-		}
+		imageRef, err := sip.imageService.PullImage(pullRequest.spec, pullRequest.pullSecrets, pullRequest.podSandboxConfig)
 		pullRequest.pullChan <- pullResult{
-			imageRef:  imageRef,
-			imageSize: size,
-			err:       err,
-			// Note: pullDuration includes getting the image size.
-			pullDuration:    time.Since(startTime),
-			credentialsUsed: creds,
+			imageRef: imageRef,
+			err:      err,
 		}
 	}
 }

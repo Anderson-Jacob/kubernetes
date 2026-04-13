@@ -24,8 +24,6 @@ import (
 
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/klog/v2"
-	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
@@ -37,18 +35,18 @@ type scoreMap map[string]map[string]int64
 // preScoreState computed at PreScore and used at Score.
 type preScoreState struct {
 	topologyScore scoreMap
-	podInfo       fwk.PodInfo
+	podInfo       *framework.PodInfo
 	// A copy of the incoming pod's namespace labels.
 	namespaceLabels labels.Set
 }
 
 // Clone implements the mandatory Clone interface. We don't really copy the data since
 // there is no need for that.
-func (s *preScoreState) Clone() fwk.StateData {
+func (s *preScoreState) Clone() framework.StateData {
 	return s
 }
 
-func (m scoreMap) processTerm(term *fwk.AffinityTerm, weight int32, pod *v1.Pod, nsLabels labels.Set, node *v1.Node, multiplier int32) {
+func (m scoreMap) processTerm(term *framework.AffinityTerm, weight int32, pod *v1.Pod, nsLabels labels.Set, node *v1.Node, multiplier int32) {
 	if term.Matches(pod, nsLabels) {
 		if tpValue, tpValueExist := node.Labels[term.TopologyKey]; tpValueExist {
 			if m[term.TopologyKey] == nil {
@@ -59,7 +57,7 @@ func (m scoreMap) processTerm(term *fwk.AffinityTerm, weight int32, pod *v1.Pod,
 	}
 }
 
-func (m scoreMap) processTerms(terms []fwk.WeightedAffinityTerm, pod *v1.Pod, nsLabels labels.Set, node *v1.Node, multiplier int32) {
+func (m scoreMap) processTerms(terms []framework.WeightedAffinityTerm, pod *v1.Pod, nsLabels labels.Set, node *v1.Node, multiplier int32) {
 	for _, term := range terms {
 		m.processTerm(&term.AffinityTerm, term.Weight, pod, nsLabels, node, multiplier)
 	}
@@ -80,8 +78,8 @@ func (m scoreMap) append(other scoreMap) {
 
 func (pl *InterPodAffinity) processExistingPod(
 	state *preScoreState,
-	existingPod fwk.PodInfo,
-	existingPodNodeInfo fwk.NodeInfo,
+	existingPod *framework.PodInfo,
+	existingPodNodeInfo *framework.NodeInfo,
 	incomingPod *v1.Pod,
 	topoScore scoreMap,
 ) {
@@ -95,20 +93,20 @@ func (pl *InterPodAffinity) processExistingPod(
 	// value as that of <existingPods>`s node by the term`s weight.
 	// Note that the incoming pod's terms have the namespaceSelector merged into the namespaces, and so
 	// here we don't lookup the existing pod's namespace labels, hence passing nil for nsLabels.
-	topoScore.processTerms(state.podInfo.GetPreferredAffinityTerms(), existingPod.GetPod(), nil, existingPodNode, 1)
+	topoScore.processTerms(state.podInfo.PreferredAffinityTerms, existingPod.Pod, nil, existingPodNode, 1)
 
 	// For every soft pod anti-affinity term of <pod>, if <existingPod> matches the term,
 	// decrement <p.counts> for every node in the cluster with the same <term.TopologyKey>
 	// value as that of <existingPod>`s node by the term`s weight.
 	// Note that the incoming pod's terms have the namespaceSelector merged into the namespaces, and so
 	// here we don't lookup the existing pod's namespace labels, hence passing nil for nsLabels.
-	topoScore.processTerms(state.podInfo.GetPreferredAntiAffinityTerms(), existingPod.GetPod(), nil, existingPodNode, -1)
+	topoScore.processTerms(state.podInfo.PreferredAntiAffinityTerms, existingPod.Pod, nil, existingPodNode, -1)
 
 	// For every hard pod affinity term of <existingPod>, if <pod> matches the term,
 	// increment <p.counts> for every node in the cluster with the same <term.TopologyKey>
 	// value as that of <existingPod>'s node by the constant <args.hardPodAffinityWeight>
 	if pl.args.HardPodAffinityWeight > 0 && len(existingPodNode.Labels) != 0 {
-		for _, t := range existingPod.GetRequiredAffinityTerms() {
+		for _, t := range existingPod.RequiredAffinityTerms {
 			topoScore.processTerm(&t, pl.args.HardPodAffinityWeight, incomingPod, state.namespaceLabels, existingPodNode, 1)
 		}
 	}
@@ -116,50 +114,47 @@ func (pl *InterPodAffinity) processExistingPod(
 	// For every soft pod affinity term of <existingPod>, if <pod> matches the term,
 	// increment <p.counts> for every node in the cluster with the same <term.TopologyKey>
 	// value as that of <existingPod>'s node by the term's weight.
-	topoScore.processTerms(existingPod.GetPreferredAffinityTerms(), incomingPod, state.namespaceLabels, existingPodNode, 1)
+	topoScore.processTerms(existingPod.PreferredAffinityTerms, incomingPod, state.namespaceLabels, existingPodNode, 1)
 
 	// For every soft pod anti-affinity term of <existingPod>, if <pod> matches the term,
 	// decrement <pm.counts> for every node in the cluster with the same <term.TopologyKey>
 	// value as that of <existingPod>'s node by the term's weight.
-	topoScore.processTerms(existingPod.GetPreferredAntiAffinityTerms(), incomingPod, state.namespaceLabels, existingPodNode, -1)
+	topoScore.processTerms(existingPod.PreferredAntiAffinityTerms, incomingPod, state.namespaceLabels, existingPodNode, -1)
 }
 
 // PreScore builds and writes cycle state used by Score and NormalizeScore.
 func (pl *InterPodAffinity) PreScore(
 	pCtx context.Context,
-	cycleState fwk.CycleState,
+	cycleState *framework.CycleState,
 	pod *v1.Pod,
-	nodes []fwk.NodeInfo,
-) *fwk.Status {
+	nodes []*v1.Node,
+) *framework.Status {
+	if len(nodes) == 0 {
+		// No nodes to score.
+		return nil
+	}
 
 	if pl.sharedLister == nil {
-		return fwk.NewStatus(fwk.Error, "empty shared lister in InterPodAffinity PreScore")
+		return framework.NewStatus(framework.Error, "empty shared lister in InterPodAffinity PreScore")
 	}
 
 	affinity := pod.Spec.Affinity
 	hasPreferredAffinityConstraints := affinity != nil && affinity.PodAffinity != nil && len(affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution) > 0
 	hasPreferredAntiAffinityConstraints := affinity != nil && affinity.PodAntiAffinity != nil && len(affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) > 0
-	hasConstraints := hasPreferredAffinityConstraints || hasPreferredAntiAffinityConstraints
-
-	// Optionally ignore calculating preferences of existing pods' affinity rules
-	// if the incoming pod has no inter-pod affinities.
-	if pl.args.IgnorePreferredTermsOfExistingPods && !hasConstraints {
-		return fwk.NewStatus(fwk.Skip)
-	}
 
 	// Unless the pod being scheduled has preferred affinity terms, we only
 	// need to process nodes hosting pods with affinity.
-	var allNodes []fwk.NodeInfo
+	var allNodes []*framework.NodeInfo
 	var err error
-	if hasConstraints {
+	if hasPreferredAffinityConstraints || hasPreferredAntiAffinityConstraints {
 		allNodes, err = pl.sharedLister.NodeInfos().List()
 		if err != nil {
-			return fwk.AsStatus(fmt.Errorf("failed to get all nodes from shared lister: %w", err))
+			return framework.AsStatus(fmt.Errorf("failed to get all nodes from shared lister: %w", err))
 		}
 	} else {
 		allNodes, err = pl.sharedLister.NodeInfos().HavePodsWithAffinityList()
 		if err != nil {
-			return fwk.AsStatus(fmt.Errorf("failed to get pods with affinity list: %w", err))
+			return framework.AsStatus(fmt.Errorf("failed to get pods with affinity list: %w", err))
 		}
 	}
 
@@ -169,33 +164,34 @@ func (pl *InterPodAffinity) PreScore(
 
 	if state.podInfo, err = framework.NewPodInfo(pod); err != nil {
 		// Ideally we never reach here, because errors will be caught by PreFilter
-		return fwk.AsStatus(fmt.Errorf("failed to parse pod: %w", err))
+		return framework.AsStatus(fmt.Errorf("failed to parse pod: %w", err))
 	}
 
-	for i := range state.podInfo.GetPreferredAffinityTerms() {
-		if err := pl.mergeAffinityTermNamespacesIfNotEmpty(state.podInfo.GetPreferredAffinityTerms()[i].AffinityTerm); err != nil {
-			return fwk.AsStatus(fmt.Errorf("updating PreferredAffinityTerms: %w", err))
+	for i := range state.podInfo.PreferredAffinityTerms {
+		if err := pl.mergeAffinityTermNamespacesIfNotEmpty(&state.podInfo.PreferredAffinityTerms[i].AffinityTerm); err != nil {
+			return framework.AsStatus(fmt.Errorf("updating PreferredAffinityTerms: %w", err))
 		}
 	}
-	for i := range state.podInfo.GetPreferredAntiAffinityTerms() {
-		if err := pl.mergeAffinityTermNamespacesIfNotEmpty(state.podInfo.GetPreferredAntiAffinityTerms()[i].AffinityTerm); err != nil {
-			return fwk.AsStatus(fmt.Errorf("updating PreferredAntiAffinityTerms: %w", err))
+	for i := range state.podInfo.PreferredAntiAffinityTerms {
+		if err := pl.mergeAffinityTermNamespacesIfNotEmpty(&state.podInfo.PreferredAntiAffinityTerms[i].AffinityTerm); err != nil {
+			return framework.AsStatus(fmt.Errorf("updating PreferredAntiAffinityTerms: %w", err))
 		}
 	}
-	logger := klog.FromContext(pCtx)
-	state.namespaceLabels = GetNamespaceLabelsSnapshot(logger, pod.Namespace, pl.nsLister)
+	state.namespaceLabels = GetNamespaceLabelsSnapshot(pod.Namespace, pl.nsLister)
 
 	topoScores := make([]scoreMap, len(allNodes))
 	index := int32(-1)
 	processNode := func(i int) {
 		nodeInfo := allNodes[i]
-
+		if nodeInfo.Node() == nil {
+			return
+		}
 		// Unless the pod being scheduled has preferred affinity terms, we only
 		// need to process pods with affinity in the node.
-		podsToProcess := nodeInfo.GetPodsWithAffinity()
-		if hasConstraints {
+		podsToProcess := nodeInfo.PodsWithAffinity
+		if hasPreferredAffinityConstraints || hasPreferredAntiAffinityConstraints {
 			// We need to process all the pods.
-			podsToProcess = nodeInfo.GetPods()
+			podsToProcess = nodeInfo.Pods
 		}
 
 		topoScore := make(scoreMap)
@@ -208,10 +204,6 @@ func (pl *InterPodAffinity) PreScore(
 	}
 	pl.parallelizer.Until(pCtx, len(allNodes), processNode, pl.Name())
 
-	if index == -1 {
-		return fwk.NewStatus(fwk.Skip)
-	}
-
 	for i := 0; i <= int(index); i++ {
 		state.topologyScore.append(topoScores[i])
 	}
@@ -220,7 +212,7 @@ func (pl *InterPodAffinity) PreScore(
 	return nil
 }
 
-func getPreScoreState(cycleState fwk.CycleState) (*preScoreState, error) {
+func getPreScoreState(cycleState *framework.CycleState) (*preScoreState, error) {
 	c, err := cycleState.Read(preScoreStateKey)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %q from cycleState: %w", preScoreStateKey, err)
@@ -237,12 +229,16 @@ func getPreScoreState(cycleState fwk.CycleState) (*preScoreState, error) {
 // The "score" returned in this function is the sum of weights got from cycleState which have its topologyKey matching with the node's labels.
 // it is normalized later.
 // Note: the returned "score" is positive for pod-affinity, and negative for pod-antiaffinity.
-func (pl *InterPodAffinity) Score(ctx context.Context, cycleState fwk.CycleState, pod *v1.Pod, nodeInfo fwk.NodeInfo) (int64, *fwk.Status) {
+func (pl *InterPodAffinity) Score(ctx context.Context, cycleState *framework.CycleState, pod *v1.Pod, nodeName string) (int64, *framework.Status) {
+	nodeInfo, err := pl.sharedLister.NodeInfos().Get(nodeName)
+	if err != nil {
+		return 0, framework.AsStatus(fmt.Errorf("failed to get node %q from Snapshot: %w", nodeName, err))
+	}
 	node := nodeInfo.Node()
 
 	s, err := getPreScoreState(cycleState)
 	if err != nil {
-		return 0, fwk.AsStatus(err)
+		return 0, framework.AsStatus(err)
 	}
 	var score int64
 	for tpKey, tpValues := range s.topologyScore {
@@ -255,10 +251,10 @@ func (pl *InterPodAffinity) Score(ctx context.Context, cycleState fwk.CycleState
 }
 
 // NormalizeScore normalizes the score for each filteredNode.
-func (pl *InterPodAffinity) NormalizeScore(ctx context.Context, cycleState fwk.CycleState, pod *v1.Pod, scores fwk.NodeScoreList) *fwk.Status {
+func (pl *InterPodAffinity) NormalizeScore(ctx context.Context, cycleState *framework.CycleState, pod *v1.Pod, scores framework.NodeScoreList) *framework.Status {
 	s, err := getPreScoreState(cycleState)
 	if err != nil {
-		return fwk.AsStatus(err)
+		return framework.AsStatus(err)
 	}
 	if len(s.topologyScore) == 0 {
 		return nil
@@ -280,7 +276,7 @@ func (pl *InterPodAffinity) NormalizeScore(ctx context.Context, cycleState fwk.C
 	for i := range scores {
 		fScore := float64(0)
 		if maxMinDiff > 0 {
-			fScore = float64(fwk.MaxNodeScore) * (float64(scores[i].Score-minCount) / float64(maxMinDiff))
+			fScore = float64(framework.MaxNodeScore) * (float64(scores[i].Score-minCount) / float64(maxMinDiff))
 		}
 
 		scores[i].Score = int64(fScore)
@@ -290,6 +286,6 @@ func (pl *InterPodAffinity) NormalizeScore(ctx context.Context, cycleState fwk.C
 }
 
 // ScoreExtensions of the Score plugin.
-func (pl *InterPodAffinity) ScoreExtensions() fwk.ScoreExtensions {
+func (pl *InterPodAffinity) ScoreExtensions() framework.ScoreExtensions {
 	return pl
 }

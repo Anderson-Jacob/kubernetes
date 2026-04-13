@@ -19,7 +19,6 @@ package ephemeral
 import (
 	"context"
 	"fmt"
-	"sync"
 	"time"
 
 	"k8s.io/klog/v2"
@@ -72,12 +71,11 @@ type ephemeralController struct {
 	// recorder is used to record events in the API server
 	recorder record.EventRecorder
 
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 }
 
 // NewController creates an ephemeral volume controller.
 func NewController(
-	ctx context.Context,
 	kubeClient clientset.Interface,
 	podInformer coreinformers.PodInformer,
 	pvcInformer coreinformers.PersistentVolumeClaimInformer) (Controller, error) {
@@ -89,15 +87,12 @@ func NewController(
 		podSynced:  podInformer.Informer().HasSynced,
 		pvcLister:  pvcInformer.Lister(),
 		pvcsSynced: pvcInformer.Informer().HasSynced,
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "ephemeral_volume"},
-		),
+		queue:      workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "ephemeral_volume"),
 	}
 
 	ephemeralvolumemetrics.RegisterMetrics()
 
-	eventBroadcaster := record.NewBroadcaster(record.WithContext(ctx))
+	eventBroadcaster := record.NewBroadcaster()
 	eventBroadcaster.StartLogging(klog.Infof)
 	eventBroadcaster.StartRecordingToSink(&v1core.EventSinkImpl{Interface: kubeClient.CoreV1().Events("")})
 	ec.recorder = eventBroadcaster.NewRecorder(scheme.Scheme, v1.EventSource{Component: "ephemeral_volume"})
@@ -114,7 +109,7 @@ func NewController(
 		DeleteFunc: ec.onPVCDelete,
 	})
 	if err := common.AddPodPVCIndexerIfNotPresent(ec.podIndexer); err != nil {
-		return nil, fmt.Errorf("could not initialize ephemeral volume controller: %w", err)
+		return nil, fmt.Errorf("could not initialize pvc protection controller: %w", err)
 	}
 
 	return ec, nil
@@ -169,26 +164,19 @@ func (ec *ephemeralController) onPVCDelete(obj interface{}) {
 
 func (ec *ephemeralController) Run(ctx context.Context, workers int) {
 	defer runtime.HandleCrash()
+	defer ec.queue.ShutDown()
 
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting ephemeral volume controller")
+	klog.Infof("Starting ephemeral volume controller")
+	defer klog.Infof("Shutting down ephemeral volume controller")
 
-	var wg sync.WaitGroup
-	defer func() {
-		logger.Info("Shutting down ephemeral volume controller")
-		ec.queue.ShutDown()
-		wg.Wait()
-	}()
-
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, ec.podSynced, ec.pvcsSynced) {
+	if !cache.WaitForNamedCacheSync("ephemeral", ctx.Done(), ec.podSynced, ec.pvcsSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		wg.Go(func() {
-			wait.UntilWithContext(ctx, ec.runWorker, time.Second)
-		})
+		go wait.UntilWithContext(ctx, ec.runWorker, time.Second)
 	}
+
 	<-ctx.Done()
 }
 
@@ -204,7 +192,7 @@ func (ec *ephemeralController) processNextWorkItem(ctx context.Context) bool {
 	}
 	defer ec.queue.Done(key)
 
-	err := ec.syncHandler(ctx, key)
+	err := ec.syncHandler(ctx, key.(string))
 	if err == nil {
 		ec.queue.Forget(key)
 		return true
@@ -224,19 +212,18 @@ func (ec *ephemeralController) syncHandler(ctx context.Context, key string) erro
 		return err
 	}
 	pod, err := ec.podLister.Pods(namespace).Get(name)
-	logger := klog.FromContext(ctx)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			logger.V(5).Info("Ephemeral: nothing to do for pod, it is gone", "podKey", key)
+			klog.V(5).Infof("ephemeral: nothing to do for pod %s, it is gone", key)
 			return nil
 		}
-		logger.V(5).Info("Error getting pod from informer", "pod", klog.KObj(pod), "podUID", pod.UID, "err", err)
+		klog.V(5).Infof("Error getting pod %s/%s (uid: %q) from informer : %v", pod.Namespace, pod.Name, pod.UID, err)
 		return err
 	}
 
 	// Ignore pods which are already getting deleted.
 	if pod.DeletionTimestamp != nil {
-		logger.V(5).Info("Ephemeral: nothing to do for pod, it is marked for deletion", "podKey", key)
+		klog.V(5).Infof("ephemeral: nothing to do for pod %s, it is marked for deletion", key)
 		return nil
 	}
 
@@ -252,8 +239,7 @@ func (ec *ephemeralController) syncHandler(ctx context.Context, key string) erro
 
 // handleEphemeralVolume is invoked for each volume of a pod.
 func (ec *ephemeralController) handleVolume(ctx context.Context, pod *v1.Pod, vol v1.Volume) error {
-	logger := klog.FromContext(ctx)
-	logger.V(5).Info("Ephemeral: checking volume", "volumeName", vol.Name)
+	klog.V(5).Infof("ephemeral: checking volume %s", vol.Name)
 	if vol.Ephemeral == nil {
 		return nil
 	}
@@ -268,7 +254,7 @@ func (ec *ephemeralController) handleVolume(ctx context.Context, pod *v1.Pod, vo
 			return err
 		}
 		// Already created, nothing more to do.
-		logger.V(5).Info("Ephemeral: PVC already created", "volumeName", vol.Name, "PVC", klog.KObj(pvc))
+		klog.V(5).Infof("ephemeral: volume %s: PVC %s already created", vol.Name, pvcName)
 		return nil
 	}
 

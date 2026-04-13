@@ -84,57 +84,6 @@ func TestSetDeleteMultiples(t *testing.T) {
 
 }
 
-func TestSetClear(t *testing.T) {
-	s := sets.Set[string]{}
-	s.Insert("a", "b", "c")
-	if s.Len() != 3 {
-		t.Errorf("Expected len=3: %d", s.Len())
-	}
-
-	s.Clear()
-	if s.Len() != 0 {
-		t.Errorf("Expected len=0: %d", s.Len())
-	}
-}
-
-func TestSetClearWithSharedReference(t *testing.T) {
-	s := sets.Set[string]{}
-	s.Insert("a", "b", "c")
-	if s.Len() != 3 {
-		t.Errorf("Expected len=3: %d", s.Len())
-	}
-
-	m := s
-	s.Clear()
-	if s.Len() != 0 {
-		t.Errorf("Expected len=0 on the cleared set: %d", s.Len())
-	}
-	if m.Len() != 0 {
-		t.Errorf("Expected len=0 on the shared reference: %d", m.Len())
-	}
-}
-
-func TestSetClearInSeparateFunction(t *testing.T) {
-	s := sets.Set[string]{}
-	s.Insert("a", "b", "c")
-	if s.Len() != 3 {
-		t.Errorf("Expected len=3: %d", s.Len())
-	}
-
-	clearSetAndAdd(s, "d")
-	if s.Len() != 1 {
-		t.Errorf("Expected len=1: %d", s.Len())
-	}
-	if !s.Has("d") {
-		t.Errorf("Unexpected contents: %#v", s)
-	}
-}
-
-func clearSetAndAdd[T comparable](s sets.Set[T], a T) {
-	s.Clear()
-	s.Insert(a)
-}
-
 func TestNewSet(t *testing.T) {
 	s := sets.New("a", "b", "c")
 	if len(s) != 3 {
@@ -354,22 +303,5 @@ func TestIntersection(t *testing.T) {
 		if !intersection.Equal(test.expected) {
 			t.Errorf("Expected intersection.Equal(expected) but not true.  intersection:%v expected:%v", sets.List(intersection), sets.List(intersection))
 		}
-	}
-}
-
-func BenchmarkListSmall(b *testing.B) {
-	s := sets.New("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
-	for b.Loop() {
-		sets.List(s)
-	}
-}
-
-func BenchmarkListLarge(b *testing.B) {
-	s := make(sets.Set[int], 12345)
-	for i := range 12345 {
-		s.Insert(i * 7)
-	}
-	for b.Loop() {
-		sets.List(s)
 	}
 }

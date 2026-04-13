@@ -17,7 +17,6 @@ limitations under the License.
 package server
 
 import (
-	"context"
 	"io"
 
 	"github.com/spf13/cobra"
@@ -26,15 +25,12 @@ import (
 	genericapiserver "k8s.io/apiserver/pkg/server"
 )
 
-func NewServerCommand(ctx context.Context, out, errOut io.Writer) *cobra.Command {
+func NewServerCommand(out, errOut io.Writer, stopCh <-chan struct{}) *cobra.Command {
 	o := options.NewCustomResourceDefinitionsServerOptions(out, errOut)
 
 	cmd := &cobra.Command{
 		Short: "Launch an API extensions API server",
 		Long:  "Launch an API extensions API server",
-		PersistentPreRunE: func(*cobra.Command, []string) error {
-			return o.ServerRunOptions.ComponentGlobalsRegistry.Set()
-		},
 		RunE: func(c *cobra.Command, args []string) error {
 			if err := o.Complete(); err != nil {
 				return err
@@ -42,20 +38,19 @@ func NewServerCommand(ctx context.Context, out, errOut io.Writer) *cobra.Command
 			if err := o.Validate(); err != nil {
 				return err
 			}
-			if err := Run(c.Context(), o); err != nil {
+			if err := Run(o, stopCh); err != nil {
 				return err
 			}
 			return nil
 		},
 	}
-	cmd.SetContext(ctx)
 
 	fs := cmd.Flags()
 	o.AddFlags(fs)
 	return cmd
 }
 
-func Run(ctx context.Context, o *options.CustomResourceDefinitionsServerOptions) error {
+func Run(o *options.CustomResourceDefinitionsServerOptions, stopCh <-chan struct{}) error {
 	config, err := o.Config()
 	if err != nil {
 		return err
@@ -65,5 +60,5 @@ func Run(ctx context.Context, o *options.CustomResourceDefinitionsServerOptions)
 	if err != nil {
 		return err
 	}
-	return server.GenericAPIServer.PrepareRun().RunWithContext(ctx)
+	return server.GenericAPIServer.PrepareRun().Run(stopCh)
 }

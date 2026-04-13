@@ -30,8 +30,8 @@ import (
 	"k8s.io/klog/v2"
 
 	registerapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
-	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/example_plugin_apis/v1beta1"
-	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/example_plugin_apis/v1beta2"
+	v1beta1 "k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/example_plugin_apis/v1beta1"
+	v1beta2 "k8s.io/kubernetes/pkg/kubelet/pluginmanager/pluginwatcher/example_plugin_apis/v1beta2"
 )
 
 type exampleHandler struct {
@@ -64,8 +64,8 @@ func NewExampleHandler(supportedVersions []string, permitDeprecatedDir bool) *ex
 	}
 }
 
-func (p *exampleHandler) ValidatePlugin(ctx context.Context, pluginName string, endpoint string, versions []string) error {
-	p.SendEvent(ctx, pluginName, exampleEventValidate)
+func (p *exampleHandler) ValidatePlugin(pluginName string, endpoint string, versions []string) error {
+	p.SendEvent(pluginName, exampleEventValidate)
 
 	n, ok := p.DecreasePluginCount(pluginName)
 	if !ok && n > 0 {
@@ -84,11 +84,11 @@ func (p *exampleHandler) ValidatePlugin(ctx context.Context, pluginName string, 
 	return nil
 }
 
-func (p *exampleHandler) RegisterPlugin(ctx context.Context, pluginName, endpoint string, versions []string) error {
-	p.SendEvent(ctx, pluginName, exampleEventRegister)
+func (p *exampleHandler) RegisterPlugin(pluginName, endpoint string, versions []string) error {
+	p.SendEvent(pluginName, exampleEventRegister)
 
 	// Verifies the grpcServer is ready to serve services.
-	_, conn, err := dial(ctx, endpoint, time.Second)
+	_, conn, err := dial(endpoint, time.Second)
 	if err != nil {
 		return fmt.Errorf("failed dialing endpoint (%s): %v", endpoint, err)
 	}
@@ -99,13 +99,13 @@ func (p *exampleHandler) RegisterPlugin(ctx context.Context, pluginName, endpoin
 	v1beta2Client := v1beta2.NewExampleClient(conn)
 
 	// Tests v1beta1 GetExampleInfo
-	_, err = v1beta1Client.GetExampleInfo(ctx, &v1beta1.ExampleRequest{})
+	_, err = v1beta1Client.GetExampleInfo(context.Background(), &v1beta1.ExampleRequest{})
 	if err != nil {
 		return fmt.Errorf("failed GetExampleInfo for v1beta2Client(%s): %v", endpoint, err)
 	}
 
 	// Tests v1beta1 GetExampleInfo
-	_, err = v1beta2Client.GetExampleInfo(ctx, &v1beta2.ExampleRequest{})
+	_, err = v1beta2Client.GetExampleInfo(context.Background(), &v1beta2.ExampleRequest{})
 	if err != nil {
 		return fmt.Errorf("failed GetExampleInfo for v1beta2Client(%s): %v", endpoint, err)
 	}
@@ -113,14 +113,30 @@ func (p *exampleHandler) RegisterPlugin(ctx context.Context, pluginName, endpoin
 	return nil
 }
 
-func (p *exampleHandler) DeRegisterPlugin(ctx context.Context, pluginName string) {
-	p.SendEvent(ctx, pluginName, exampleEventDeRegister)
+func (p *exampleHandler) DeRegisterPlugin(pluginName string) {
+	p.SendEvent(pluginName, exampleEventDeRegister)
 }
 
-func (p *exampleHandler) SendEvent(ctx context.Context, pluginName string, event examplePluginEvent) {
-	logger := klog.FromContext(ctx)
-	logger.V(2).Info("Sending event for plugin", "pluginName", pluginName, "event", event, "channel", p.eventChans[pluginName])
+func (p *exampleHandler) EventChan(pluginName string) chan examplePluginEvent {
+	return p.eventChans[pluginName]
+}
+
+func (p *exampleHandler) SendEvent(pluginName string, event examplePluginEvent) {
+	klog.V(2).InfoS("Sending event for plugin", "pluginName", pluginName, "event", event, "channel", p.eventChans[pluginName])
 	p.eventChans[pluginName] <- event
+}
+
+func (p *exampleHandler) AddPluginName(pluginName string) {
+	p.m.Lock()
+	defer p.m.Unlock()
+
+	v, ok := p.ExpectedNames[pluginName]
+	if !ok {
+		p.eventChans[pluginName] = make(chan examplePluginEvent)
+		v = 1
+	}
+
+	p.ExpectedNames[pluginName] = v
 }
 
 func (p *exampleHandler) DecreasePluginCount(pluginName string) (old int, ok bool) {
@@ -136,8 +152,8 @@ func (p *exampleHandler) DecreasePluginCount(pluginName string) (old int, ok boo
 }
 
 // Dial establishes the gRPC communication with the picked up plugin socket. https://godoc.org/google.golang.org/grpc#Dial
-func dial(ctx context.Context, unixSocketPath string, timeout time.Duration) (registerapi.RegistrationClient, *grpc.ClientConn, error) {
-	ctx, cancel := context.WithTimeout(ctx, timeout)
+func dial(unixSocketPath string, timeout time.Duration) (registerapi.RegistrationClient, *grpc.ClientConn, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
 	c, err := grpc.DialContext(ctx, unixSocketPath,

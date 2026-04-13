@@ -1,4 +1,5 @@
 //go:build linux
+// +build linux
 
 /*
 Copyright 2015 The Kubernetes Authors.
@@ -21,7 +22,7 @@ package oom
 import (
 	"os"
 
-	"github.com/opencontainers/cgroups"
+	"github.com/opencontainers/runc/libcontainer/cgroups"
 	"testing"
 
 	"github.com/stretchr/testify/assert"

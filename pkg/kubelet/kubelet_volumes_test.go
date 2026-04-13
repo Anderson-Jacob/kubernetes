@@ -17,10 +17,8 @@ limitations under the License.
 package kubelet
 
 import (
-	"context"
 	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	v1 "k8s.io/api/core/v1"
@@ -31,7 +29,6 @@ import (
 	"k8s.io/kubernetes/pkg/volume"
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func TestListVolumesForPod(t *testing.T) {
@@ -79,12 +76,11 @@ func TestListVolumesForPod(t *testing.T) {
 		},
 	})
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
+	stopCh := runVolumeManager(kubelet)
+	defer close(stopCh)
 
 	kubelet.podManager.SetPods([]*v1.Pod{pod})
-	err := kubelet.volumeManager.WaitForAttachAndMount(context.Background(), pod)
+	err := kubelet.volumeManager.WaitForAttachAndMount(pod)
 	assert.NoError(t, err)
 
 	podName := util.GetUniquePodName(pod)
@@ -198,147 +194,18 @@ func TestPodVolumesExist(t *testing.T) {
 		},
 	}
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
+	stopCh := runVolumeManager(kubelet)
+	defer close(stopCh)
 
 	kubelet.podManager.SetPods(pods)
 	for _, pod := range pods {
-		err := kubelet.volumeManager.WaitForAttachAndMount(tCtx, pod)
+		err := kubelet.volumeManager.WaitForAttachAndMount(pod)
 		assert.NoError(t, err)
 	}
 
 	for _, pod := range pods {
-		podVolumesExist := kubelet.podVolumesExist(tCtx.Logger(), pod.UID)
+		podVolumesExist := kubelet.podVolumesExist(pod.UID)
 		assert.True(t, podVolumesExist, "pod %q", pod.UID)
-	}
-}
-
-func TestPodVolumeDeadlineAttachAndMount(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping test in short mode.")
-	}
-
-	testKubelet := newTestKubeletWithImageList(t, nil /*imageList*/, false, /* controllerAttachDetachEnabled */
-		false /*initFakeVolumePlugin*/, true /*localStorageCapacityIsolation*/, false /*excludePodAdmitHandlers*/, false /*enableResizing*/)
-
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-
-	// any test cases added here should have volumes that fail to mount
-	pods := []*v1.Pod{
-		{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "pod1",
-				UID:  "pod1uid",
-			},
-			Spec: v1.PodSpec{
-				Containers: []v1.Container{
-					{
-						Name: "container1",
-						VolumeMounts: []v1.VolumeMount{
-							{
-								Name:      "vol1",
-								MountPath: "/mnt/vol1",
-							},
-						},
-					},
-				},
-				Volumes: []v1.Volume{
-					{
-						Name: "vol1",
-						VolumeSource: v1.VolumeSource{
-							Secret: &v1.SecretVolumeSource{
-								SecretName: "non-existent",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
-
-	kubelet.podManager.SetPods(pods)
-	for _, pod := range pods {
-		start := time.Now()
-		// ensure our context times out quickly
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(2*time.Second))
-		err := kubelet.volumeManager.WaitForAttachAndMount(ctx, pod)
-		delta := time.Since(start)
-		// the standard timeout is 2 minutes, so if it's just a few seconds we know that the context timeout was the cause
-		assert.Lessf(t, delta, 10*time.Second, "WaitForAttachAndMount should timeout when the context is cancelled")
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		cancel()
-	}
-}
-
-func TestPodVolumeDeadlineUnmount(t *testing.T) {
-	if testing.Short() {
-		t.Skip("skipping test in short mode.")
-	}
-
-	testKubelet := newTestKubeletWithImageList(t, nil /*imageList*/, false, /* controllerAttachDetachEnabled */
-		true /*initFakeVolumePlugin*/, true /*localStorageCapacityIsolation*/, false /*excludePodAdmitHandlers*/, false /*enableResizing*/)
-
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-
-	// any test cases added here should have volumes that succeed at mounting
-	pods := []*v1.Pod{
-		{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: "pod1",
-				UID:  "pod1uid",
-			},
-			Spec: v1.PodSpec{
-				Containers: []v1.Container{
-					{
-						Name: "container1",
-						VolumeMounts: []v1.VolumeMount{
-							{
-								Name:      "vol1",
-								MountPath: "/mnt/vol1",
-							},
-						},
-					},
-				},
-				Volumes: []v1.Volume{
-					{
-						Name: "vol1",
-						VolumeSource: v1.VolumeSource{
-							RBD: &v1.RBDVolumeSource{
-								RBDImage: "fake-device",
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
-
-	kubelet.podManager.SetPods(pods)
-	for i, pod := range pods {
-		if err := kubelet.volumeManager.WaitForAttachAndMount(context.Background(), pod); err != nil {
-			t.Fatalf("pod %d failed: %v", i, err)
-		}
-		start := time.Now()
-		// ensure our context times out quickly
-		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(2*time.Second))
-		err := kubelet.volumeManager.WaitForUnmount(ctx, pod)
-		delta := time.Since(start)
-		// the standard timeout is 2 minutes, so if it's just a few seconds we know that the context timeout was the cause
-		assert.Lessf(t, delta, 10*time.Second, "WaitForUnmount should timeout when the context is cancelled")
-		assert.ErrorIs(t, err, context.DeadlineExceeded)
-		cancel()
 	}
 }
 
@@ -375,12 +242,11 @@ func TestVolumeAttachAndMountControllerDisabled(t *testing.T) {
 		},
 	})
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
+	stopCh := runVolumeManager(kubelet)
+	defer close(stopCh)
 
 	kubelet.podManager.SetPods([]*v1.Pod{pod})
-	err := kubelet.volumeManager.WaitForAttachAndMount(context.Background(), pod)
+	err := kubelet.volumeManager.WaitForAttachAndMount(pod)
 	assert.NoError(t, err)
 
 	podVolumes := kubelet.volumeManager.GetMountedVolumesForPod(
@@ -391,7 +257,7 @@ func TestVolumeAttachAndMountControllerDisabled(t *testing.T) {
 	for _, name := range expectedPodVolumes {
 		assert.Contains(t, podVolumes, name, "Volumes for pod %+v", pod)
 	}
-	assert.GreaterOrEqual(t, testKubelet.volumePlugin.GetNewAttacherCallCount(), 1, "Expected plugin NewAttacher to be called at least once")
+	assert.True(t, testKubelet.volumePlugin.GetNewAttacherCallCount() >= 1, "Expected plugin NewAttacher to be called at least once")
 	assert.NoError(t, volumetest.VerifyWaitForAttachCallCount(
 		1 /* expectedWaitForAttachCallCount */, testKubelet.volumePlugin))
 	assert.NoError(t, volumetest.VerifyAttachCallCount(
@@ -435,15 +301,14 @@ func TestVolumeUnmountAndDetachControllerDisabled(t *testing.T) {
 		},
 	})
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
+	stopCh := runVolumeManager(kubelet)
+	defer close(stopCh)
 
 	// Add pod
 	kubelet.podManager.SetPods([]*v1.Pod{pod})
 
 	// Verify volumes attached
-	err := kubelet.volumeManager.WaitForAttachAndMount(context.Background(), pod)
+	err := kubelet.volumeManager.WaitForAttachAndMount(pod)
 	assert.NoError(t, err)
 
 	podVolumes := kubelet.volumeManager.GetMountedVolumesForPod(
@@ -455,7 +320,7 @@ func TestVolumeUnmountAndDetachControllerDisabled(t *testing.T) {
 		assert.Contains(t, podVolumes, name, "Volumes for pod %+v", pod)
 	}
 
-	assert.GreaterOrEqual(t, testKubelet.volumePlugin.GetNewAttacherCallCount(), 1, "Expected plugin NewAttacher to be called at least once")
+	assert.True(t, testKubelet.volumePlugin.GetNewAttacherCallCount() >= 1, "Expected plugin NewAttacher to be called at least once")
 	assert.NoError(t, volumetest.VerifyWaitForAttachCallCount(
 		1 /* expectedWaitForAttachCallCount */, testKubelet.volumePlugin))
 	assert.NoError(t, volumetest.VerifyAttachCallCount(
@@ -470,20 +335,24 @@ func TestVolumeUnmountAndDetachControllerDisabled(t *testing.T) {
 	kubelet.podWorkers.(*fakePodWorkers).setPodRuntimeBeRemoved(pod.UID)
 	kubelet.podManager.SetPods([]*v1.Pod{})
 
-	assert.NoError(t, kubelet.volumeManager.WaitForUnmount(context.Background(), pod))
+	assert.NoError(t, kubelet.volumeManager.WaitForUnmount(pod))
+	if actual := kubelet.volumeManager.GetMountedVolumesForPod(util.GetUniquePodName(pod)); len(actual) > 0 {
+		t.Fatalf("expected volume unmount to wait for no volumes: %v", actual)
+	}
 
 	// Verify volumes unmounted
-	hasMountedVolumes := kubelet.volumeManager.HasPossiblyMountedVolumesForPod(
+	podVolumes = kubelet.volumeManager.GetMountedVolumesForPod(
 		util.GetUniquePodName(pod))
 
-	assert.False(t, hasMountedVolumes, "Expected volumes to be unmounted and detached. But some volumes are still mounted")
+	assert.Len(t, podVolumes, 0,
+		"Expected volumes to be unmounted and detached. But some volumes are still mounted: %#v", podVolumes)
 
 	assert.NoError(t, volumetest.VerifyTearDownCallCount(
 		1 /* expectedTearDownCallCount */, testKubelet.volumePlugin))
 
 	// Verify volumes detached and no longer reported as in use
 	assert.NoError(t, waitForVolumeDetach(v1.UniqueVolumeName("fake/fake-device"), kubelet.volumeManager))
-	assert.GreaterOrEqual(t, testKubelet.volumePlugin.GetNewAttacherCallCount(), 1, "Expected plugin NewAttacher to be called at least once")
+	assert.True(t, testKubelet.volumePlugin.GetNewAttacherCallCount() >= 1, "Expected plugin NewAttacher to be called at least once")
 	assert.NoError(t, volumetest.VerifyDetachCallCount(
 		1 /* expectedDetachCallCount */, testKubelet.volumePlugin))
 }
@@ -538,32 +407,31 @@ func TestVolumeAttachAndMountControllerEnabled(t *testing.T) {
 		},
 	})
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
+	stopCh := runVolumeManager(kubelet)
+	defer close(stopCh)
 
 	kubelet.podManager.SetPods([]*v1.Pod{pod})
 
 	// Fake node status update
 	go simulateVolumeInUseUpdate(
 		v1.UniqueVolumeName("fake/fake-device"),
-		tCtx.Done(),
+		stopCh,
 		kubelet.volumeManager)
 
-	assert.NoError(t, kubelet.volumeManager.WaitForAttachAndMount(context.Background(), pod))
+	assert.NoError(t, kubelet.volumeManager.WaitForAttachAndMount(pod))
 
 	podVolumes := kubelet.volumeManager.GetMountedVolumesForPod(
 		util.GetUniquePodName(pod))
-	hasVolumes := kubelet.volumeManager.HasPossiblyMountedVolumesForPod(
+	allPodVolumes := kubelet.volumeManager.GetPossiblyMountedVolumesForPod(
 		util.GetUniquePodName(pod))
-	assert.True(t, hasVolumes, "HasPossiblyMountedVolumesForPod should return true")
+	assert.Equal(t, podVolumes, allPodVolumes, "GetMountedVolumesForPod and GetPossiblyMountedVolumesForPod should return the same volumes")
 
 	expectedPodVolumes := []string{"vol1"}
 	assert.Len(t, podVolumes, len(expectedPodVolumes), "Volumes for pod %+v", pod)
 	for _, name := range expectedPodVolumes {
 		assert.Contains(t, podVolumes, name, "Volumes for pod %+v", pod)
 	}
-	assert.GreaterOrEqual(t, testKubelet.volumePlugin.GetNewAttacherCallCount(), 1, "Expected plugin NewAttacher to be called at least once")
+	assert.True(t, testKubelet.volumePlugin.GetNewAttacherCallCount() >= 1, "Expected plugin NewAttacher to be called at least once")
 	assert.NoError(t, volumetest.VerifyWaitForAttachCallCount(
 		1 /* expectedWaitForAttachCallCount */, testKubelet.volumePlugin))
 	assert.NoError(t, volumetest.VerifyZeroAttachCalls(testKubelet.volumePlugin))
@@ -623,9 +491,8 @@ func TestVolumeUnmountAndDetachControllerEnabled(t *testing.T) {
 		},
 	})
 
-	tCtx := ktesting.Init(t)
-	defer tCtx.Cancel("test has completed")
-	go kubelet.volumeManager.Run(tCtx, kubelet.sourcesReady)
+	stopCh := runVolumeManager(kubelet)
+	defer close(stopCh)
 
 	// Add pod
 	kubelet.podManager.SetPods([]*v1.Pod{pod})
@@ -633,17 +500,17 @@ func TestVolumeUnmountAndDetachControllerEnabled(t *testing.T) {
 	// Fake node status update
 	go simulateVolumeInUseUpdate(
 		v1.UniqueVolumeName("fake/fake-device"),
-		tCtx.Done(),
+		stopCh,
 		kubelet.volumeManager)
 
 	// Verify volumes attached
-	assert.NoError(t, kubelet.volumeManager.WaitForAttachAndMount(context.Background(), pod))
+	assert.NoError(t, kubelet.volumeManager.WaitForAttachAndMount(pod))
 
 	podVolumes := kubelet.volumeManager.GetMountedVolumesForPod(
 		util.GetUniquePodName(pod))
-	hasVolumes := kubelet.volumeManager.HasPossiblyMountedVolumesForPod(
+	allPodVolumes := kubelet.volumeManager.GetPossiblyMountedVolumesForPod(
 		util.GetUniquePodName(pod))
-	assert.True(t, hasVolumes, "HasPossiblyMountedVolumesForPod should return true")
+	assert.Equal(t, podVolumes, allPodVolumes, "GetMountedVolumesForPod and GetPossiblyMountedVolumesForPod should return the same volumes")
 
 	expectedPodVolumes := []string{"vol1"}
 	assert.Len(t, podVolumes, len(expectedPodVolumes), "Volumes for pod %+v", pod)
@@ -651,7 +518,7 @@ func TestVolumeUnmountAndDetachControllerEnabled(t *testing.T) {
 		assert.Contains(t, podVolumes, name, "Volumes for pod %+v", pod)
 	}
 
-	assert.GreaterOrEqual(t, testKubelet.volumePlugin.GetNewAttacherCallCount(), 1, "Expected plugin NewAttacher to be called at least once")
+	assert.True(t, testKubelet.volumePlugin.GetNewAttacherCallCount() >= 1, "Expected plugin NewAttacher to be called at least once")
 	assert.NoError(t, volumetest.VerifyWaitForAttachCallCount(
 		1 /* expectedWaitForAttachCallCount */, testKubelet.volumePlugin))
 	assert.NoError(t, volumetest.VerifyZeroAttachCalls(testKubelet.volumePlugin))
@@ -669,25 +536,24 @@ func TestVolumeUnmountAndDetachControllerEnabled(t *testing.T) {
 	// Verify volumes unmounted
 	podVolumes = kubelet.volumeManager.GetMountedVolumesForPod(
 		util.GetUniquePodName(pod))
-	hasVolumes = kubelet.volumeManager.HasPossiblyMountedVolumesForPod(
+	allPodVolumes = kubelet.volumeManager.GetPossiblyMountedVolumesForPod(
 		util.GetUniquePodName(pod))
-	assert.False(t, hasVolumes, "HasPossiblyMountedVolumesForPod should return false")
+	assert.Equal(t, podVolumes, allPodVolumes, "GetMountedVolumesForPod and GetPossiblyMountedVolumesForPod should return the same volumes")
 
-	assert.Empty(t, podVolumes,
-		"Expected volumes to be unmounted and detached. But some volumes are still mounted")
+	assert.Len(t, podVolumes, 0,
+		"Expected volumes to be unmounted and detached. But some volumes are still mounted: %#v", podVolumes)
 
 	assert.NoError(t, volumetest.VerifyTearDownCallCount(
 		1 /* expectedTearDownCallCount */, testKubelet.volumePlugin))
 
 	// Verify volumes detached and no longer reported as in use
 	assert.NoError(t, waitForVolumeDetach(v1.UniqueVolumeName("fake/fake-device"), kubelet.volumeManager))
-	assert.GreaterOrEqual(t, testKubelet.volumePlugin.GetNewAttacherCallCount(), 1, "Expected plugin NewAttacher to be called at least once")
+	assert.True(t, testKubelet.volumePlugin.GetNewAttacherCallCount() >= 1, "Expected plugin NewAttacher to be called at least once")
 	assert.NoError(t, volumetest.VerifyZeroDetachCallCount(testKubelet.volumePlugin))
 }
 
 type stubVolume struct {
-	path       string
-	attributes volume.Attributes
+	path string
 	volume.MetricsNil
 }
 
@@ -696,7 +562,7 @@ func (f *stubVolume) GetPath() string {
 }
 
 func (f *stubVolume) GetAttributes() volume.Attributes {
-	return f.attributes
+	return volume.Attributes{}
 }
 
 func (f *stubVolume) SetUp(mounterArgs volume.MounterArgs) error {

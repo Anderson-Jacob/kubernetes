@@ -17,8 +17,6 @@ limitations under the License.
 package main
 
 import (
-	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"time"
@@ -39,12 +37,12 @@ import (
 // Controller demonstrates how to implement a controller with client-go.
 type Controller struct {
 	indexer  cache.Indexer
-	queue    workqueue.TypedRateLimitingInterface[string]
+	queue    workqueue.RateLimitingInterface
 	informer cache.Controller
 }
 
 // NewController creates a new Controller.
-func NewController(queue workqueue.TypedRateLimitingInterface[string], indexer cache.Indexer, informer cache.Controller) *Controller {
+func NewController(queue workqueue.RateLimitingInterface, indexer cache.Indexer, informer cache.Controller) *Controller {
 	return &Controller{
 		informer: informer,
 		indexer:  indexer,
@@ -64,7 +62,7 @@ func (c *Controller) processNextItem() bool {
 	defer c.queue.Done(key)
 
 	// Invoke the method containing the business logic
-	err := c.syncToStdout(key)
+	err := c.syncToStdout(key.(string))
 	// Handle the error if something went wrong during the execution of the business logic
 	c.handleErr(err, key)
 	return true
@@ -92,7 +90,7 @@ func (c *Controller) syncToStdout(key string) error {
 }
 
 // handleErr checks if an error happened and makes sure we will retry later.
-func (c *Controller) handleErr(err error, key string) {
+func (c *Controller) handleErr(err error, key interface{}) {
 	if err == nil {
 		// Forget about the #AddRateLimited history of the key on every successful synchronization.
 		// This ensures that future processing of updates for this key is not delayed because of
@@ -118,30 +116,30 @@ func (c *Controller) handleErr(err error, key string) {
 }
 
 // Run begins watching and syncing.
-func (c *Controller) Run(ctx context.Context, workers int) {
-	defer runtime.HandleCrashWithContext(ctx)
+func (c *Controller) Run(workers int, stopCh chan struct{}) {
+	defer runtime.HandleCrash()
 
 	// Let the workers stop when we are done
 	defer c.queue.ShutDown()
 	klog.Info("Starting Pod controller")
 
-	go c.informer.RunWithContext(ctx)
+	go c.informer.Run(stopCh)
 
 	// Wait for all involved caches to be synced, before processing items from the queue is started
-	if !cache.WaitForNamedCacheSyncWithContext(ctx, c.informer.HasSynced) {
+	if !cache.WaitForCacheSync(stopCh, c.informer.HasSynced) {
 		runtime.HandleError(fmt.Errorf("Timed out waiting for caches to sync"))
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		go wait.UntilWithContext(ctx, c.runWorker, time.Second)
+		go wait.Until(c.runWorker, time.Second, stopCh)
 	}
 
-	<-ctx.Done()
+	<-stopCh
 	klog.Info("Stopping Pod controller")
 }
 
-func (c *Controller) runWorker(ctx context.Context) {
+func (c *Controller) runWorker() {
 	for c.processNextItem() {
 	}
 }
@@ -166,13 +164,11 @@ func main() {
 		klog.Fatal(err)
 	}
 
-	ctx := context.Background()
-
 	// create the pod watcher
 	podListWatcher := cache.NewListWatchFromClient(clientset.CoreV1().RESTClient(), "pods", v1.NamespaceDefault, fields.Everything())
 
 	// create the workqueue
-	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[string]())
+	queue := workqueue.NewRateLimitingQueue(workqueue.DefaultControllerRateLimiter())
 
 	// Bind the workqueue to a cache with the help of an informer. This way we make sure that
 	// whenever the cache is updated, the pod key is added to the workqueue.
@@ -215,9 +211,9 @@ func main() {
 	})
 
 	// Now let's start the controller
-	cancelCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(errors.New("time to stop because main has completed"))
-	go controller.Run(cancelCtx, 1)
+	stop := make(chan struct{})
+	defer close(stop)
+	go controller.Run(1, stop)
 
 	// Wait forever
 	select {}

@@ -21,18 +21,12 @@ import (
 
 	"k8s.io/klog/v2"
 
-	certsv1beta1 "k8s.io/api/certificates/v1beta1"
 	corev1 "k8s.io/api/core/v1"
-	resourceapi "k8s.io/api/resource/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
-	certsv1beta1informers "k8s.io/client-go/informers/certificates/v1beta1"
 	corev1informers "k8s.io/client-go/informers/core/v1"
-	resourceinformers "k8s.io/client-go/informers/resource/v1"
 	storageinformers "k8s.io/client-go/informers/storage/v1"
 	"k8s.io/client-go/tools/cache"
-	"k8s.io/dynamic-resource-allocation/resourceclaim"
-	"k8s.io/utils/ptr"
 )
 
 type graphPopulator struct {
@@ -45,54 +39,35 @@ func AddGraphEventHandlers(
 	pods corev1informers.PodInformer,
 	pvs corev1informers.PersistentVolumeInformer,
 	attachments storageinformers.VolumeAttachmentInformer,
-	slices resourceinformers.ResourceSliceInformer,
-	pcrs certsv1beta1informers.PodCertificateRequestInformer,
 ) {
 	g := &graphPopulator{
 		graph: graph,
 	}
 
-	podHandler, _ := pods.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	var hasSynced []cache.InformerSynced
+
+	pods.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    g.addPod,
 		UpdateFunc: g.updatePod,
 		DeleteFunc: g.deletePod,
 	})
+	hasSynced = append(hasSynced, pods.Informer().HasSynced)
 
-	pvsHandler, _ := pvs.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	pvs.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    g.addPV,
 		UpdateFunc: g.updatePV,
 		DeleteFunc: g.deletePV,
 	})
+	hasSynced = append(hasSynced, pvs.Informer().HasSynced)
 
-	attachHandler, _ := attachments.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+	attachments.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc:    g.addVolumeAttachment,
 		UpdateFunc: g.updateVolumeAttachment,
 		DeleteFunc: g.deleteVolumeAttachment,
 	})
+	hasSynced = append(hasSynced, attachments.Informer().HasSynced)
 
-	synced := []cache.InformerSynced{
-		podHandler.HasSynced, pvsHandler.HasSynced, attachHandler.HasSynced,
-	}
-
-	if slices != nil {
-		sliceHandler, _ := slices.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    g.addResourceSlice,
-			UpdateFunc: nil, // Not needed, NodeName is immutable.
-			DeleteFunc: g.deleteResourceSlice,
-		})
-		synced = append(synced, sliceHandler.HasSynced)
-	}
-
-	if pcrs != nil {
-		pcrHandler, _ := pcrs.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
-			AddFunc:    g.addPCR,
-			UpdateFunc: nil, // Not needed, spec fields are immutable.
-			DeleteFunc: g.deletePCR,
-		})
-		synced = append(synced, pcrHandler.HasSynced)
-	}
-
-	go cache.WaitForNamedCacheSync("node_authorizer", wait.NeverStop, synced...)
+	go cache.WaitForNamedCacheSync("node_authorizer", wait.NeverStop, hasSynced...)
 }
 
 func (g *graphPopulator) addPod(obj interface{}) {
@@ -107,12 +82,8 @@ func (g *graphPopulator) updatePod(oldObj, obj interface{}) {
 		return
 	}
 	if oldPod, ok := oldObj.(*corev1.Pod); ok && oldPod != nil {
-		// Ephemeral containers can add new secret or config map references to the pod.
-		hasNewEphemeralContainers := len(pod.Spec.EphemeralContainers) > len(oldPod.Spec.EphemeralContainers)
-		if (pod.Spec.NodeName == oldPod.Spec.NodeName) && (pod.UID == oldPod.UID) &&
-			!hasNewEphemeralContainers &&
-			resourceclaim.PodStatusEqual(oldPod.Status.ResourceClaimStatuses, pod.Status.ResourceClaimStatuses) {
-			// Node and uid are unchanged, all object references in the pod spec are immutable respectively unmodified (claim statuses).
+		if (pod.Spec.NodeName == oldPod.Spec.NodeName) && (pod.UID == oldPod.UID) {
+			// Node and uid are unchanged, all object references in the pod spec are immutable
 			klog.V(5).Infof("updatePod %s/%s, node unchanged", pod.Namespace, pod.Name)
 			return
 		}
@@ -192,46 +163,4 @@ func (g *graphPopulator) deleteVolumeAttachment(obj interface{}) {
 		return
 	}
 	g.graph.DeleteVolumeAttachment(attachment.Name)
-}
-
-func (g *graphPopulator) addResourceSlice(obj interface{}) {
-	slice, ok := obj.(*resourceapi.ResourceSlice)
-	if !ok {
-		klog.Infof("unexpected type %T", obj)
-		return
-	}
-	g.graph.AddResourceSlice(slice.Name, ptr.Deref(slice.Spec.NodeName, ""))
-}
-
-func (g *graphPopulator) deleteResourceSlice(obj interface{}) {
-	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
-	}
-	slice, ok := obj.(*resourceapi.ResourceSlice)
-	if !ok {
-		klog.Infof("unexpected type %T", obj)
-		return
-	}
-	g.graph.DeleteResourceSlice(slice.Name)
-}
-
-func (g *graphPopulator) addPCR(obj any) {
-	pcr, ok := obj.(*certsv1beta1.PodCertificateRequest)
-	if !ok {
-		klog.Infof("unexpected type %T", obj)
-		return
-	}
-	g.graph.AddPodCertificateRequest(pcr)
-}
-
-func (g *graphPopulator) deletePCR(obj any) {
-	if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-		obj = tombstone.Obj
-	}
-	pcr, ok := obj.(*certsv1beta1.PodCertificateRequest)
-	if !ok {
-		klog.Infof("unexpected type %T", obj)
-		return
-	}
-	g.graph.DeletePodCertificateRequest(pcr)
 }

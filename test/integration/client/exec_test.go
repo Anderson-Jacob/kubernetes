@@ -21,6 +21,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -32,6 +33,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/davecgh/go-spew/spew"
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -51,7 +53,6 @@ import (
 	"k8s.io/client-go/util/connrotation"
 	kubeapiservertesting "k8s.io/kubernetes/cmd/kube-apiserver/app/testing"
 	"k8s.io/kubernetes/test/integration/framework"
-	"k8s.io/utils/dump"
 )
 
 // This file tests the client-go credential plugin feature.
@@ -91,29 +92,15 @@ type execPluginCall struct {
 	callStatus string
 }
 
-type execPluginPolicyCall struct {
-	status string
+type execPluginMetrics struct {
+	calls []execPluginCall
 }
-
-type wantMetrics struct {
-	calls       []execPluginCall
-	policyCalls []execPluginPolicyCall
-}
-
-// go does not allow implementing different interfaces that share method names,
-// so implement the interfaces on type aliases instead, casting them as needed
-type execPluginMetrics wantMetrics
-type execPluginPolicyMetrics wantMetrics
 
 func (m *execPluginMetrics) Increment(exitCode int, callStatus string) {
 	m.calls = append(m.calls, execPluginCall{exitCode: exitCode, callStatus: callStatus})
 }
 
-func (m *execPluginPolicyMetrics) Increment(status string) {
-	m.policyCalls = append(m.policyCalls, execPluginPolicyCall{status: status})
-}
-
-var wantMetricsComparer = cmp.Comparer(func(a, b *wantMetrics) bool {
+var execPluginMetricsComparer = cmp.Comparer(func(a, b *execPluginMetrics) bool {
 	return reflect.DeepEqual(a, b)
 })
 
@@ -124,7 +111,7 @@ type execPluginClientTestData struct {
 	wantCertificate               *tls.Certificate
 	wantGetCertificateErrorPrefix string
 	wantClientErrorPrefix         string
-	wantMetrics                   *wantMetrics
+	wantMetrics                   *execPluginMetrics
 }
 
 func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byte, clientAuthorizedToken, clientCertFileName, clientKeyFileName string) []execPluginClientTestData {
@@ -148,16 +135,11 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			wantAuthorizationHeaderValues: [][]string{{"Bearer unauthorized"}},
 			wantCertificate:               &tls.Certificate{},
 			wantClientErrorPrefix:         "Unauthorized",
-			wantMetrics: &wantMetrics{
+			wantMetrics: &execPluginMetrics{
 				calls: []execPluginCall{
 					// 2 calls since we preemptively refresh the creds upon a 401 HTTP response.
 					{exitCode: 0, callStatus: "no_error"},
 					{exitCode: 0, callStatus: "no_error"},
-				},
-				policyCalls: []execPluginPolicyCall{
-					// 2 calls since we preemptively refresh the creds upon a 401 HTTP response.
-					{status: "allowed"},
-					{status: "allowed"},
 				},
 			},
 		},
@@ -181,16 +163,11 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			wantAuthorizationHeaderValues: [][]string{nil},
 			wantCertificate:               x509KeyPair(unauthorizedCert, unauthorizedKey, true),
 			wantClientErrorPrefix:         "Unauthorized",
-			wantMetrics: &wantMetrics{
+			wantMetrics: &execPluginMetrics{
 				calls: []execPluginCall{
 					// 2 calls since we preemptively refresh the creds upon a 401 HTTP response.
 					{exitCode: 0, callStatus: "no_error"},
 					{exitCode: 0, callStatus: "no_error"},
-				},
-				policyCalls: []execPluginPolicyCall{
-					// 2 calls since we preemptively refresh the creds upon a 401 HTTP response.
-					{status: "allowed"},
-					{status: "allowed"},
 				},
 			},
 		},
@@ -212,10 +189,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{{"Bearer " + clientAuthorizedToken}},
 			wantCertificate:               &tls.Certificate{},
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 0, callStatus: "no_error"}}},
 		},
 		{
 			name: "authorized certificate",
@@ -236,10 +210,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{nil},
 			wantCertificate:               loadX509KeyPair(clientCertFileName, clientKeyFileName),
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 0, callStatus: "no_error"}}},
 		},
 		{
 			name: "authorized token and certificate",
@@ -261,10 +232,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{{"Bearer " + clientAuthorizedToken}},
 			wantCertificate:               loadX509KeyPair(clientCertFileName, clientKeyFileName),
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 0, callStatus: "no_error"}}},
 		},
 		{
 			name: "unauthorized token and authorized certificate favors authorized certificate",
@@ -286,10 +254,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{{"Bearer client-unauthorized-token"}},
 			wantCertificate:               loadX509KeyPair(clientCertFileName, clientKeyFileName),
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 0, callStatus: "no_error"}}},
 		},
 		{
 			name: "authorized token and unauthorized certificate favors authorized token",
@@ -311,10 +276,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{{"Bearer " + clientAuthorizedToken}},
 			wantCertificate:               x509KeyPair([]byte(unauthorizedCert), []byte(unauthorizedKey), true),
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 0, callStatus: "no_error"}}},
 		},
 		{
 			name: "unauthorized token and unauthorized certificate",
@@ -337,16 +299,11 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			wantAuthorizationHeaderValues: [][]string{{"Bearer client-unauthorized-token"}},
 			wantCertificate:               x509KeyPair(unauthorizedCert, unauthorizedKey, true),
 			wantClientErrorPrefix:         "Unauthorized",
-			wantMetrics: &wantMetrics{
+			wantMetrics: &execPluginMetrics{
 				calls: []execPluginCall{
 					// 2 calls since we preemptively refresh the creds upon a 401 HTTP response.
 					{exitCode: 0, callStatus: "no_error"},
 					{exitCode: 0, callStatus: "no_error"},
-				},
-				policyCalls: []execPluginPolicyCall{
-					// 2 calls since we preemptively refresh the creds upon a 401 HTTP response.
-					{status: "allowed"},
-					{status: "allowed"},
 				},
 			},
 		},
@@ -370,7 +327,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{{"Basic " + basicAuthHeaderValue("unauthorized", "unauthorized")}},
 			wantClientErrorPrefix:         "Unauthorized",
-			wantMetrics:                   &wantMetrics{},
+			wantMetrics:                   &execPluginMetrics{},
 		},
 		{
 			name: "good token with static auth bearer token favors static auth bearer token",
@@ -391,7 +348,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantAuthorizationHeaderValues: [][]string{{"Bearer some-unauthorized-token"}},
 			wantClientErrorPrefix:         "Unauthorized",
-			wantMetrics:                   &wantMetrics{},
+			wantMetrics:                   &execPluginMetrics{},
 		},
 		{
 			name: "good token with static auth cert and key favors static cert",
@@ -414,7 +371,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			wantAuthorizationHeaderValues: [][]string{nil},
 			wantClientErrorPrefix:         "Unauthorized",
 			wantCertificate:               x509KeyPair(unauthorizedCert, unauthorizedKey, false),
-			wantMetrics:                   &wantMetrics{},
+			wantMetrics:                   &execPluginMetrics{},
 		},
 		{
 			name: "unknown binary",
@@ -423,22 +380,16 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantGetCertificateErrorPrefix: "exec: executable does not exist not found",
 			wantClientErrorPrefix:         `Get "https`,
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 1, callStatus: "plugin_not_found_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 1, callStatus: "plugin_not_found_error"}}},
 		},
 		{
 			name: "binary not executable",
 			clientConfigFunc: func(c *rest.Config) {
 				c.ExecProvider.Command = "./testdata/exec-plugin-not-executable.sh"
 			},
-			wantGetCertificateErrorPrefix: "exec: fork/exec testdata/exec-plugin-not-executable.sh: permission denied",
+			wantGetCertificateErrorPrefix: "exec: fork/exec ./testdata/exec-plugin-not-executable.sh: permission denied",
 			wantClientErrorPrefix:         `Get "https`,
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 1, callStatus: "plugin_not_found_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 1, callStatus: "plugin_not_found_error"}}},
 		},
 		{
 			name: "binary fails",
@@ -452,88 +403,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 			},
 			wantGetCertificateErrorPrefix: "exec: executable testdata/exec-plugin.sh failed with exit code 10",
 			wantClientErrorPrefix:         `Get "https`,
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 10, callStatus: "plugin_execution_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
-		},
-		{
-			name: "binary denied by denyall policy",
-			clientConfigFunc: func(c *rest.Config) {
-				c.ExecProvider.PluginPolicy.PolicyType = clientcmdapi.PluginPolicyDenyAll
-			},
-			wantGetCertificateErrorPrefix: "plugin",
-			wantClientErrorPrefix:         `Get "https`,
-			wantMetrics: &wantMetrics{
-				policyCalls: []execPluginPolicyCall{{status: "denied"}},
-			},
-		},
-		{
-			name: "binary denied by allowlist policy",
-			clientConfigFunc: func(c *rest.Config) {
-				c.ExecProvider.PluginPolicy.PolicyType = clientcmdapi.PluginPolicyAllowlist
-				c.ExecProvider.PluginPolicy.Allowlist = []clientcmdapi.AllowlistEntry{
-					{Command: "/only/my/very/secure/binary"},
-					{Command: "other-very-secure-binary"},
-				}
-			},
-			wantGetCertificateErrorPrefix: `plugin path "testdata/exec-plugin.sh" is not permitted by the credential plugin allowlist`,
-			wantClientErrorPrefix:         `Get "https`,
-			wantMetrics: &wantMetrics{
-				policyCalls: []execPluginPolicyCall{{status: "denied"}},
-			},
-		},
-		{
-			name: "allowall policy happy path",
-			clientConfigFunc: func(c *rest.Config) {
-				c.ExecProvider.PluginPolicy.PolicyType = clientcmdapi.PluginPolicyAllowAll
-				c.ExecProvider.Env = []clientcmdapi.ExecEnvVar{
-					{
-						Name: outputEnvVar,
-						Value: fmt.Sprintf(`{
-						"kind": "ExecCredential",
-						"apiVersion": "client.authentication.k8s.io/v1",
-						"status": {
-							"token": "%s"
-						}
-					}`, clientAuthorizedToken),
-					},
-				}
-			},
-			wantAuthorizationHeaderValues: [][]string{{"Bearer " + clientAuthorizedToken}},
-			wantCertificate:               &tls.Certificate{},
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
-		},
-		{
-			name: "allowlist policy happy path",
-			clientConfigFunc: func(c *rest.Config) {
-				c.ExecProvider.PluginPolicy.PolicyType = clientcmdapi.PluginPolicyAllowlist
-				c.ExecProvider.PluginPolicy.Allowlist = []clientcmdapi.AllowlistEntry{
-					{Command: "testdata/exec-plugin.sh"},
-					{Command: "other-very-secure-binary"},
-				}
-				c.ExecProvider.Env = []clientcmdapi.ExecEnvVar{
-					{
-						Name: outputEnvVar,
-						Value: fmt.Sprintf(`{
-						"kind": "ExecCredential",
-						"apiVersion": "client.authentication.k8s.io/v1",
-						"status": {
-							"token": "%s"
-						}
-					}`, clientAuthorizedToken),
-					},
-				}
-			},
-			wantAuthorizationHeaderValues: [][]string{{"Bearer " + clientAuthorizedToken}},
-			wantCertificate:               &tls.Certificate{},
-			wantMetrics: &wantMetrics{
-				calls:       []execPluginCall{{exitCode: 0, callStatus: "no_error"}},
-				policyCalls: []execPluginPolicyCall{{status: "allowed"}},
-			},
+			wantMetrics:                   &execPluginMetrics{calls: []execPluginCall{{exitCode: 10, callStatus: "plugin_execution_error"}}},
 		},
 	}
 	return append(v1Tests, v1beta1TestsFromV1Tests(v1Tests)...)
@@ -542,6 +412,7 @@ func execPluginClientTests(t *testing.T, unauthorizedCert, unauthorizedKey []byt
 func v1beta1TestsFromV1Tests(v1Tests []execPluginClientTestData) []execPluginClientTestData {
 	v1beta1Tests := make([]execPluginClientTestData, 0, len(v1Tests))
 	for _, v1Test := range v1Tests {
+		v1Test := v1Test
 
 		v1beta1Test := v1Test
 		v1beta1Test.name = fmt.Sprintf("%s v1beta1", v1Test.name)
@@ -572,6 +443,7 @@ func TestExecPluginViaClient(t *testing.T) {
 	tests := execPluginClientTests(t, unauthorizedCert, unauthorizedKey, clientAuthorizedToken, clientCertFileName, clientKeyFileName)
 
 	for _, test := range tests {
+		test := test
 		t.Run(test.name, func(t *testing.T) {
 			actualMetrics := captureMetrics(t)
 
@@ -615,7 +487,7 @@ func TestExecPluginViaClient(t *testing.T) {
 			}
 
 			// Validate that the proper metrics were set.
-			if diff := cmp.Diff(test.wantMetrics, actualMetrics, wantMetricsComparer); diff != "" {
+			if diff := cmp.Diff(test.wantMetrics, actualMetrics, execPluginMetricsComparer); diff != "" {
 				t.Error("unexpected metrics; -want, +got:\n" + diff)
 			}
 
@@ -650,18 +522,14 @@ func TestExecPluginViaClient(t *testing.T) {
 	}
 }
 
-func captureMetrics(t *testing.T) *wantMetrics {
+func captureMetrics(t *testing.T) *execPluginMetrics {
 	previousCallsMetric := metrics.ExecPluginCalls
-	previousPolicyCallsMetric := metrics.ExecPluginPolicyCalls
 	t.Cleanup(func() {
 		metrics.ExecPluginCalls = previousCallsMetric
-		metrics.ExecPluginPolicyCalls = previousPolicyCallsMetric
 	})
 
-	actualMetrics := &wantMetrics{}
-
-	metrics.ExecPluginCalls = (*execPluginMetrics)(actualMetrics)
-	metrics.ExecPluginPolicyCalls = (*execPluginPolicyMetrics)(actualMetrics)
+	actualMetrics := &execPluginMetrics{}
+	metrics.ExecPluginCalls = actualMetrics
 	return actualMetrics
 }
 
@@ -694,7 +562,7 @@ type informerSpy struct {
 	deletes []interface{}
 }
 
-func (is *informerSpy) OnAdd(obj interface{}, isInInitialList bool) {
+func (is *informerSpy) OnAdd(obj interface{}) {
 	is.mu.Lock()
 	defer is.mu.Unlock()
 	is.adds = append(is.adds, obj)
@@ -740,11 +608,11 @@ func (is *informerSpy) waitForEvents(t *testing.T, wantEvents bool) {
 			t.Fatalf("wanted events, but got error: %v", err)
 		}
 	} else {
-		if !wait.Interrupted(err) {
+		if !errors.Is(err, wait.ErrWaitTimeout) {
 			if err != nil {
 				t.Fatalf("wanted no events, but got error: %v", err)
 			} else {
-				t.Fatalf("wanted no events, but got some: %s", dump.Pretty(is))
+				t.Fatalf("wanted no events, but got some: %s", spew.Sprintf("%#v", is))
 			}
 		}
 	}
@@ -1141,6 +1009,7 @@ func TestExecPluginGlobalCache(t *testing.T) {
 	getTestExecClientAddresses := func(t *testing.T, tests []execPluginClientTestData, suffix string) []string {
 		var addresses []string
 		for i, test := range tests {
+			test := test
 			t.Run(test.name+" "+suffix, func(t *testing.T) {
 				clientConfig := rest.AnonymousClientConfig(result.ClientConfig)
 				clientConfig.ExecProvider = &clientcmdapi.ExecConfig{

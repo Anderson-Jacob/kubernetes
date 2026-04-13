@@ -17,7 +17,6 @@ limitations under the License.
 package utils
 
 import (
-	"fmt"
 	"path"
 	"strings"
 
@@ -95,11 +94,6 @@ func PatchCSIDeployment(f *e2eframework.Framework, o PatchCSIOptions, object int
 				container.VolumeMounts[e].MountPath = substKubeletRootDir(container.VolumeMounts[e].MountPath)
 			}
 
-			if len(o.Features) > 0 && len(o.Features[container.Name]) > 0 {
-				featuregateString := strings.Join(o.Features[container.Name], ",")
-				container.Args = append(container.Args, fmt.Sprintf("--feature-gates=%s", featuregateString))
-			}
-
 			// Overwrite driver name resp. provider name
 			// by appending a parameter with the right
 			// value.
@@ -155,14 +149,8 @@ func PatchCSIDeployment(f *e2eframework.Framework, o PatchCSIOptions, object int
 		if o.RequiresRepublish != nil {
 			object.Spec.RequiresRepublish = o.RequiresRepublish
 		}
-		if o.ServiceAccountTokenInSecrets != nil {
-			object.Spec.ServiceAccountTokenInSecrets = o.ServiceAccountTokenInSecrets
-		}
 		if o.FSGroupPolicy != nil {
 			object.Spec.FSGroupPolicy = o.FSGroupPolicy
-		}
-		if o.SELinuxMount != nil {
-			object.Spec.SELinuxMount = o.SELinuxMount
 		}
 	}
 
@@ -219,22 +207,8 @@ type PatchCSIOptions struct {
 	// field *if* the driver deploys a CSIDriver object. Ignored
 	// otherwise.
 	RequiresRepublish *bool
-	// If not nil, the value to use for the CSIDriver.Spec.ServiceAccountTokenInSecrets
-	// field *if* the driver deploys a CSIDriver object. Ignored
-	// otherwise.
-	ServiceAccountTokenInSecrets *bool
 	// If not nil, the value to use for the CSIDriver.Spec.FSGroupPolicy
 	// field *if* the driver deploys a CSIDriver object. Ignored
 	// otherwise.
 	FSGroupPolicy *storagev1.FSGroupPolicy
-	// If not nil, the value to use for the CSIDriver.Spec.SELinuxMount
-	// field *if* the driver deploys a CSIDriver object. Ignored
-	// otherwise.
-	SELinuxMount *bool
-	// If not nil, the values will be used for setting feature arguments to
-	// specific sidecar.
-	// Feature is a map - where key is sidecar name such as:
-	//	-- key: resizer
-	//	-- value: []string{feature-gates}
-	Features map[string][]string
 }

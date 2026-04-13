@@ -71,37 +71,25 @@ func TestPolicyOptionsAvailable(t *testing.T) {
 			expectedAvailable: false,
 		},
 		{
-			option:            AlignBySocketOption,
-			featureGate:       pkgfeatures.CPUManagerPolicyAlphaOptions,
-			featureGateEnable: true,
-			expectedAvailable: true,
-		},
-		{
-			option:            AlignBySocketOption,
-			featureGate:       pkgfeatures.CPUManagerPolicyBetaOptions,
-			featureGateEnable: true,
-			expectedAvailable: false,
-		},
-		{
-			option:            DistributeCPUsAcrossNUMAOption,
+			option:            FullPCPUsOnlyOption,
 			featureGate:       pkgfeatures.CPUManagerPolicyBetaOptions,
 			featureGateEnable: true,
 			expectedAvailable: true,
 		},
 		{
-			option:            DistributeCPUsAcrossNUMAOption,
+			option:            FullPCPUsOnlyOption,
 			featureGate:       pkgfeatures.CPUManagerPolicyBetaOptions,
 			featureGateEnable: false,
 			expectedAvailable: false,
 		},
 		{
-			option:            DistributeCPUsAcrossCoresOption,
+			option:            AlignBySocketOption,
 			featureGate:       pkgfeatures.CPUManagerPolicyAlphaOptions,
 			featureGateEnable: true,
 			expectedAvailable: true,
 		},
 		{
-			option:            DistributeCPUsAcrossCoresOption,
+			option:            AlignBySocketOption,
 			featureGate:       pkgfeatures.CPUManagerPolicyBetaOptions,
 			featureGateEnable: true,
 			expectedAvailable: false,
@@ -109,30 +97,11 @@ func TestPolicyOptionsAvailable(t *testing.T) {
 	}
 	for _, testCase := range testCases {
 		t.Run(testCase.option, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, testCase.featureGate, testCase.featureGateEnable)
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, testCase.featureGate, testCase.featureGateEnable)()
 			err := CheckPolicyOptionAvailable(testCase.option)
 			isEnabled := (err == nil)
 			if isEnabled != testCase.expectedAvailable {
 				t.Errorf("option %q available got=%v expected=%v", testCase.option, isEnabled, testCase.expectedAvailable)
-			}
-		})
-	}
-}
-
-func TestPolicyOptionsAlwaysAvailableOnceGA(t *testing.T) {
-	options := []string{
-		FullPCPUsOnlyOption,
-		StrictCPUReservationOption,
-		PreferAlignByUnCoreCacheOption,
-	}
-	for _, option := range options {
-		t.Run(option, func(t *testing.T) {
-			featuregatetesting.SetFeatureGatesDuringTest(t, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
-				pkgfeatures.CPUManagerPolicyAlphaOptions: false,
-				pkgfeatures.CPUManagerPolicyBetaOptions:  false,
-			})
-			if err := CheckPolicyOptionAvailable(option); err != nil {
-				t.Errorf("option %q should be available even with all featuregate disabled", option)
 			}
 		})
 	}
@@ -193,105 +162,15 @@ func TestValidateStaticPolicyOptions(t *testing.T) {
 		t.Run(testCase.description, func(t *testing.T) {
 			topoMgrPolicy := topologymanager.NewNonePolicy()
 			if testCase.topoMgrPolicy == topologymanager.PolicySingleNumaNode {
-				topoMgrPolicy = topologymanager.NewSingleNumaNodePolicy(&topologymanager.NUMAInfo{}, topologymanager.PolicyOptions{})
+				topoMgrPolicy = topologymanager.NewSingleNumaNodePolicy(nil)
+
 			}
 			topoMgrStore := topologymanager.NewFakeManagerWithPolicy(topoMgrPolicy)
 
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.CPUManagerPolicyAlphaOptions, true)
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, pkgfeatures.CPUManagerPolicyAlphaOptions, true)()
 			policyOpt, _ := NewStaticPolicyOptions(testCase.policyOption)
 			err := ValidateStaticPolicyOptions(policyOpt, testCase.topology, topoMgrStore)
 			gotError := (err != nil)
-			if gotError != testCase.expectedErr {
-				t.Errorf("testCase %q failed, got %v expected %v", testCase.description, gotError, testCase.expectedErr)
-			}
-		})
-	}
-}
-
-func TestPolicyOptionsCompatibility(t *testing.T) {
-	// take feature gate into the consideration
-	testCases := []struct {
-		description   string
-		featureGate   featuregate.Feature
-		policyOptions map[string]string
-		expectedErr   bool
-	}{
-		{
-			description: "FullPhysicalCPUsOnly set to true only",
-			featureGate: pkgfeatures.CPUManagerPolicyBetaOptions,
-			policyOptions: map[string]string{
-				FullPCPUsOnlyOption: "true",
-			},
-			expectedErr: false,
-		},
-		{
-			description: "DistributeCPUsAcrossCores set to true only",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				DistributeCPUsAcrossCoresOption: "true",
-			},
-			expectedErr: false,
-		},
-		{
-			description: "PreferAlignByUnCoreCache and StrictCPUReservation set to true",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				PreferAlignByUnCoreCacheOption: "true",
-				StrictCPUReservationOption:     "true",
-			},
-			expectedErr: false,
-		},
-		{
-			description: "PreferAlignByUnCoreCache and FullPCPUsOnly set to true",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				PreferAlignByUnCoreCacheOption: "true",
-				FullPCPUsOnlyOption:            "true",
-			},
-			expectedErr: false,
-		},
-		{
-			description: "PreferAlignByUnCoreCache and AlignBySocket set to true",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				PreferAlignByUnCoreCacheOption: "true",
-				AlignBySocketOption:            "true",
-			},
-			expectedErr: false,
-		},
-		{
-			description: "FullPhysicalCPUsOnly and DistributeCPUsAcrossCores options can not coexist",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				FullPCPUsOnlyOption:             "true",
-				DistributeCPUsAcrossCoresOption: "true",
-			},
-			expectedErr: true,
-		},
-		{
-			description: "PreferAlignByUnCoreCache and DistributeCPUsAcrossCores options can not coexist",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				PreferAlignByUnCoreCacheOption:  "true",
-				DistributeCPUsAcrossCoresOption: "true",
-			},
-			expectedErr: true,
-		},
-		{
-			description: "PreferAlignByUnCoreCache and DistributeCPUsAcrossNUMA options can not coexist",
-			featureGate: pkgfeatures.CPUManagerPolicyAlphaOptions,
-			policyOptions: map[string]string{
-				PreferAlignByUnCoreCacheOption: "true",
-				DistributeCPUsAcrossNUMAOption: "true",
-			},
-			expectedErr: true,
-		},
-	}
-	for _, testCase := range testCases {
-		t.Run(testCase.description, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, testCase.featureGate, true)
-			_, err := NewStaticPolicyOptions(testCase.policyOptions)
-			gotError := err != nil
 			if gotError != testCase.expectedErr {
 				t.Errorf("testCase %q failed, got %v expected %v", testCase.description, gotError, testCase.expectedErr)
 			}

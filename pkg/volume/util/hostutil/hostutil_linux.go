@@ -1,4 +1,5 @@
 //go:build linux
+// +build linux
 
 /*
 Copyright 2014 The Kubernetes Authors.
@@ -23,7 +24,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"slices"
 	"strings"
 	"syscall"
 
@@ -66,7 +66,7 @@ func (hu *HostUtil) PathIsDevice(pathname string) (bool, error) {
 	return isDevice, err
 }
 
-// ExclusiveOpenFailsOnDevice checks if block device in use by calling Open with O_EXCL flag.
+// ExclusiveOpenFailsOnDevice is shared with NsEnterMounter
 func ExclusiveOpenFailsOnDevice(pathname string) (bool, error) {
 	var isDevice bool
 	finfo, err := os.Stat(pathname)
@@ -109,7 +109,7 @@ func (hu *HostUtil) GetDeviceNameFromMount(mounter mount.Interface, mountPath, p
 	return getDeviceNameFromMount(mounter, mountPath, pluginMountDir)
 }
 
-// getDeviceNameFromMount find the device name from /proc/self/mountinfo in which
+// getDeviceNameFromMountLinux find the device name from /proc/mounts in which
 // the mount path reference should match the given plugin mount directory. In case no mount path reference
 // matches, returns the volume name taken from its given mountPath
 func getDeviceNameFromMount(mounter mount.Interface, mountPath, pluginMountDir string) (string, error) {
@@ -154,6 +154,8 @@ func (hu *HostUtil) PathExists(pathname string) (bool, error) {
 }
 
 // EvalHostSymlinks returns the path name after evaluating symlinks.
+// TODO once the nsenter implementation is removed, this method can be removed
+// from the interface and filepath.EvalSymlinks used directly
 func (hu *HostUtil) EvalHostSymlinks(pathname string) (string, error) {
 	return filepath.EvalSymlinks(pathname)
 }
@@ -245,7 +247,17 @@ func GetSELinux(path string, mountInfoFilename string, selinuxEnabled seLinuxEna
 	}
 
 	// "seclabel" can be both in mount options and super options.
-	return slices.Contains(info.SuperOptions, "seclabel") || slices.Contains(info.MountOptions, "seclabel"), nil
+	for _, opt := range info.SuperOptions {
+		if opt == "seclabel" {
+			return true, nil
+		}
+	}
+	for _, opt := range info.MountOptions {
+		if opt == "seclabel" {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // GetSELinuxSupport returns true if given path is on a mount that supports
@@ -268,8 +280,8 @@ func (hu *HostUtil) GetMode(pathname string) (os.FileMode, error) {
 	return GetModeLinux(pathname)
 }
 
-// pathname must already be evaluated for symlinks.
-// GetOwnerLinux returns the integer ID for the user and group of the given path.
+// GetOwnerLinux is shared between Linux and NsEnterMounter
+// pathname must already be evaluated for symlinks
 func GetOwnerLinux(pathname string) (int64, int64, error) {
 	info, err := os.Stat(pathname)
 	if err != nil {
@@ -279,43 +291,11 @@ func GetOwnerLinux(pathname string) (int64, int64, error) {
 	return int64(stat.Uid), int64(stat.Gid), nil
 }
 
-// GetModeLinux returns permissions of the pathname.
+// GetModeLinux is shared between Linux and NsEnterMounter
 func GetModeLinux(pathname string) (os.FileMode, error) {
 	info, err := os.Stat(pathname)
 	if err != nil {
 		return 0, err
 	}
 	return info.Mode(), nil
-}
-
-// GetSELinuxMountContext returns value of -o context=XYZ mount option on
-// given mount point.
-func (hu *HostUtil) GetSELinuxMountContext(pathname string) (string, error) {
-	return getSELinuxMountContext(pathname, procMountInfoPath, selinux.GetEnabled)
-}
-
-// getSELinux is common implementation of GetSELinuxSupport on Linux.
-// Using an extra function for unit tests.
-func getSELinuxMountContext(path string, mountInfoFilename string, selinuxEnabled seLinuxEnabledFunc) (string, error) {
-	// Skip /proc/mounts parsing if SELinux is disabled.
-	if !selinuxEnabled() {
-		return "", nil
-	}
-
-	info, err := findMountInfo(path, mountInfoFilename)
-	if err != nil {
-		return "", err
-	}
-
-	for _, opt := range info.SuperOptions {
-		if !strings.HasPrefix(opt, "context=") {
-			continue
-		}
-		// Remove context=
-		context := strings.TrimPrefix(opt, "context=")
-		// Remove double quotes
-		context = strings.Trim(context, "\"")
-		return context, nil
-	}
-	return "", nil
 }

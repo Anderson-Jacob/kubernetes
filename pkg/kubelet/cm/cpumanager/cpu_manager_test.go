@@ -17,41 +17,31 @@ limitations under the License.
 package cpumanager
 
 import (
-	"context"
 	"fmt"
 	"os"
 	"reflect"
-	"runtime"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/kubernetes/pkg/features"
-
-	"github.com/go-logr/logr"
 	cadvisorapi "github.com/google/cadvisor/info/v1"
-
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-	"k8s.io/kubernetes/test/utils/ktesting"
 
 	"k8s.io/kubernetes/pkg/kubelet/cm/containermap"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/state"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager/topology"
+	"k8s.io/kubernetes/pkg/kubelet/cm/cpuset"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
-	"k8s.io/utils/cpuset"
 )
 
 type mockState struct {
-	assignments    state.ContainerCPUAssignments
-	podAssignments state.PodCPUAssignments
-	defaultCPUSet  cpuset.CPUSet
+	assignments   state.ContainerCPUAssignments
+	defaultCPUSet cpuset.CPUSet
 }
 
 func (s *mockState) GetCPUSet(podUID string, containerName string) (cpuset.CPUSet, bool) {
@@ -70,26 +60,11 @@ func (s *mockState) GetCPUSetOrDefault(podUID string, containerName string) cpus
 	return s.GetDefaultCPUSet()
 }
 
-func (s *mockState) GetPodCPUSet(podUID string) (cpuset.CPUSet, bool) {
-	res, ok := s.podAssignments[podUID]
-	return res.CPUSet.Clone(), ok
-}
-
 func (s *mockState) SetCPUSet(podUID string, containerName string, cset cpuset.CPUSet) {
 	if _, exists := s.assignments[podUID]; !exists {
 		s.assignments[podUID] = make(map[string]cpuset.CPUSet)
 	}
 	s.assignments[podUID][containerName] = cset
-}
-
-func (s *mockState) SetPodCPUSet(podUID string, cset cpuset.CPUSet) {
-	if s.podAssignments == nil {
-		s.podAssignments = make(state.PodCPUAssignments)
-	}
-
-	podAssigments := s.podAssignments[podUID]
-	podAssigments.CPUSet = cset
-	s.podAssignments[podUID] = podAssigments
 }
 
 func (s *mockState) SetDefaultCPUSet(cset cpuset.CPUSet) {
@@ -104,29 +79,16 @@ func (s *mockState) Delete(podUID string, containerName string) {
 }
 
 func (s *mockState) ClearState() {
-	s.defaultCPUSet = cpuset.New()
+	s.defaultCPUSet = cpuset.CPUSet{}
 	s.assignments = make(state.ContainerCPUAssignments)
-	s.podAssignments = make(state.PodCPUAssignments)
-}
-
-func (s *mockState) DeletePod(podUID string) {
-	delete(s.podAssignments, podUID)
 }
 
 func (s *mockState) SetCPUAssignments(a state.ContainerCPUAssignments) {
 	s.assignments = a.Clone()
 }
 
-func (s *mockState) SetPodCPUAssignments(a state.PodCPUAssignments) {
-	s.podAssignments = a.Clone()
-}
-
 func (s *mockState) GetCPUAssignments() state.ContainerCPUAssignments {
 	return s.assignments.Clone()
-}
-
-func (s *mockState) GetPodCPUAssignments() state.PodCPUAssignments {
-	return s.podAssignments.Clone()
 }
 
 type mockPolicy struct {
@@ -137,43 +99,35 @@ func (p *mockPolicy) Name() string {
 	return "mock"
 }
 
-func (p *mockPolicy) Start(_ logr.Logger, s state.State) error {
+func (p *mockPolicy) Start(s state.State) error {
 	return p.err
 }
 
-func (p *mockPolicy) Allocate(_ logr.Logger, s state.State, pod *v1.Pod, container *v1.Container) error {
+func (p *mockPolicy) Allocate(s state.State, pod *v1.Pod, container *v1.Container) error {
 	return p.err
 }
 
-func (p *mockPolicy) RemoveContainer(_ logr.Logger, s state.State, podUID string, containerName string) error {
+func (p *mockPolicy) RemoveContainer(s state.State, podUID string, containerName string) error {
 	return p.err
 }
 
-func (p *mockPolicy) GetTopologyHints(_ logr.Logger, s state.State, pod *v1.Pod, container *v1.Container) map[string][]topologymanager.TopologyHint {
+func (p *mockPolicy) GetTopologyHints(s state.State, pod *v1.Pod, container *v1.Container) map[string][]topologymanager.TopologyHint {
 	return nil
 }
 
-func (p *mockPolicy) GetPodTopologyHints(_ logr.Logger, s state.State, pod *v1.Pod) map[string][]topologymanager.TopologyHint {
+func (p *mockPolicy) GetPodTopologyHints(s state.State, pod *v1.Pod) map[string][]topologymanager.TopologyHint {
 	return nil
-}
-
-func (p *mockPolicy) AllocatePod(_ logr.Logger, s state.State, pod *v1.Pod) error {
-	return p.err
 }
 
 func (p *mockPolicy) GetAllocatableCPUs(m state.State) cpuset.CPUSet {
-	return cpuset.New()
+	return cpuset.NewCPUSet()
 }
 
 type mockRuntimeService struct {
 	err error
 }
 
-func (rt mockRuntimeService) UpdateContainerResources(_ context.Context, id string, resources *runtimeapi.ContainerResources) error {
-	return rt.err
-}
-
-func (rt mockRuntimeService) Close(_ context.Context) error {
+func (rt mockRuntimeService) UpdateContainerResources(id string, resources *runtimeapi.ContainerResources) error {
 	return rt.err
 }
 
@@ -208,22 +162,6 @@ func makePod(podUID, containerName, cpuRequest, cpuLimit string) *v1.Pod {
 
 	pod.UID = types.UID(podUID)
 	pod.Spec.Containers[0].Name = containerName
-
-	return pod
-}
-
-func makePodWithPodLevelResources(podUID, podCPURequest, podCPULimit, containerName, cpuRequest, cpuLimit string) *v1.Pod {
-	pod := makePod(podUID, containerName, cpuRequest, cpuLimit)
-	pod.Spec.Resources = &v1.ResourceRequirements{
-		Requests: v1.ResourceList{
-			v1.ResourceName(v1.ResourceCPU):    resource.MustParse(podCPURequest),
-			v1.ResourceName(v1.ResourceMemory): resource.MustParse("1G"),
-		},
-		Limits: v1.ResourceList{
-			v1.ResourceName(v1.ResourceCPU):    resource.MustParse(podCPULimit),
-			v1.ResourceName(v1.ResourceMemory): resource.MustParse("1G"),
-		},
-	}
 
 	return pod
 }
@@ -275,88 +213,8 @@ func makeMultiContainerPod(initCPUs, appCPUs []struct{ request, limit string }) 
 	return pod
 }
 
-func makeMultiContainerPodWithOptions(initCPUs, appCPUs []*containerOptions) *v1.Pod {
-	pod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod",
-			UID:  "podUID",
-		},
-		Spec: v1.PodSpec{
-			InitContainers: []v1.Container{},
-			Containers:     []v1.Container{},
-		},
-	}
-
-	for i, opts := range initCPUs {
-		container := v1.Container{
-			Name: "initContainer-" + strconv.Itoa(i),
-		}
-		if opts.request != "" {
-			container.Resources = v1.ResourceRequirements{
-				Requests: v1.ResourceList{
-					v1.ResourceCPU:    resource.MustParse(opts.request),
-					v1.ResourceMemory: resource.MustParse("1G"),
-				},
-				Limits: v1.ResourceList{
-					v1.ResourceCPU:    resource.MustParse(opts.limit),
-					v1.ResourceMemory: resource.MustParse("1G"),
-				},
-			}
-		}
-		if opts.restartPolicy != "" {
-			container.RestartPolicy = &opts.restartPolicy
-		}
-		pod.Spec.InitContainers = append(pod.Spec.InitContainers, container)
-	}
-
-	for i, opts := range appCPUs {
-		container := v1.Container{
-			Name: "appContainer-" + strconv.Itoa(i),
-		}
-		if opts.request != "" {
-			container.Resources = v1.ResourceRequirements{
-				Requests: v1.ResourceList{
-					v1.ResourceCPU:    resource.MustParse(opts.request),
-					v1.ResourceMemory: resource.MustParse("1G"),
-				},
-				Limits: v1.ResourceList{
-					v1.ResourceCPU:    resource.MustParse(opts.limit),
-					v1.ResourceMemory: resource.MustParse("1G"),
-				},
-			}
-		}
-		pod.Spec.Containers = append(pod.Spec.Containers, container)
-	}
-
-	return pod
-}
-
-func makeMultiContainerPodWithOptionsAndPodLevelResources(podLevelCPUs string, initCPUs, appCPUs []*containerOptions) *v1.Pod {
-	pod := makeMultiContainerPodWithOptions(initCPUs, appCPUs)
-
-	pod.Spec.Resources = &v1.ResourceRequirements{
-		Requests: v1.ResourceList{
-			v1.ResourceName(v1.ResourceCPU):    resource.MustParse(podLevelCPUs),
-			v1.ResourceName(v1.ResourceMemory): resource.MustParse("1G"),
-		},
-		Limits: v1.ResourceList{
-			v1.ResourceName(v1.ResourceCPU):    resource.MustParse(podLevelCPUs),
-			v1.ResourceName(v1.ResourceMemory): resource.MustParse("1G"),
-		},
-	}
-
-	return pod
-}
-
 func TestCPUManagerAdd(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
-	logger, _ := ktesting.NewTestContext(t)
-
 	testPolicy, _ := NewStaticPolicy(
-		logger,
 		&topology.CPUTopology{
 			NumCPUs:    4,
 			NumSockets: 1,
@@ -369,7 +227,7 @@ func TestCPUManagerAdd(t *testing.T) {
 			},
 		},
 		0,
-		cpuset.New(),
+		cpuset.NewCPUSet(),
 		topologymanager.NewFakeManager(),
 		nil)
 	testCases := []struct {
@@ -384,7 +242,7 @@ func TestCPUManagerAdd(t *testing.T) {
 			description:        "cpu manager add - no error",
 			updateErr:          nil,
 			policy:             testPolicy,
-			expCPUSet:          cpuset.New(3, 4),
+			expCPUSet:          cpuset.NewCPUSet(3, 4),
 			expAllocateErr:     nil,
 			expAddContainerErr: nil,
 		},
@@ -394,7 +252,7 @@ func TestCPUManagerAdd(t *testing.T) {
 			policy: &mockPolicy{
 				err: fmt.Errorf("fake reg error"),
 			},
-			expCPUSet:          cpuset.New(1, 2, 3, 4),
+			expCPUSet:          cpuset.NewCPUSet(1, 2, 3, 4),
 			expAllocateErr:     fmt.Errorf("fake reg error"),
 			expAddContainerErr: nil,
 		},
@@ -405,9 +263,9 @@ func TestCPUManagerAdd(t *testing.T) {
 			policy: testCase.policy,
 			state: &mockState{
 				assignments:   state.ContainerCPUAssignments{},
-				defaultCPUSet: cpuset.New(1, 2, 3, 4),
+				defaultCPUSet: cpuset.NewCPUSet(1, 2, 3, 4),
 			},
-			lastUpdateState: state.NewMemoryState(logger),
+			lastUpdateState: state.NewMemoryState(),
 			containerRuntime: mockRuntimeService{
 				err: testCase.updateErr,
 			},
@@ -418,7 +276,7 @@ func TestCPUManagerAdd(t *testing.T) {
 
 		pod := makePod("fakePod", "fakeContainer", "2", "2")
 		container := &pod.Spec.Containers[0]
-		mgr.activePods = func() []*v1.Pod { return []*v1.Pod{pod} }
+		mgr.activePods = func() []*v1.Pod { return nil }
 
 		err := mgr.Allocate(pod, container)
 		if !reflect.DeepEqual(err, testCase.expAllocateErr) {
@@ -426,7 +284,7 @@ func TestCPUManagerAdd(t *testing.T) {
 				testCase.description, testCase.expAllocateErr, err)
 		}
 
-		mgr.AddContainer(logger, pod, container, "fakeID")
+		mgr.AddContainer(pod, container, "fakeID")
 		_, _, err = mgr.containerMap.GetContainerRef("fakeID")
 		if !reflect.DeepEqual(err, testCase.expAddContainerErr) {
 			t.Errorf("CPU Manager AddContainer() error (%v). expected error: %v but got: %v",
@@ -440,10 +298,6 @@ func TestCPUManagerAdd(t *testing.T) {
 }
 
 func TestCPUManagerAddWithInitContainers(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
 	testCases := []struct {
 		description      string
 		topo             *topology.CPUTopology
@@ -461,71 +315,71 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
 				[]struct{ request, limit string }{{"100m", "100m"}},
 				[]struct{ request, limit string }{{"4000m", "4000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New()},
+				cpuset.NewCPUSet()},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 		},
 		{
 			description:      "Equal Number of Guaranteed CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
 				[]struct{ request, limit string }{{"4000m", "4000m"}},
 				[]struct{ request, limit string }{{"4000m", "4000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 		},
 		{
 			description:      "More Init Container Guaranteed CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
 				[]struct{ request, limit string }{{"6000m", "6000m"}},
 				[]struct{ request, limit string }{{"4000m", "4000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5, 2, 6)},
+				cpuset.NewCPUSet(0, 4, 1, 5, 2, 6)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 		},
 		{
 			description:      "Less Init Container Guaranteed CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
 				[]struct{ request, limit string }{{"2000m", "2000m"}},
 				[]struct{ request, limit string }{{"4000m", "4000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4)},
+				cpuset.NewCPUSet(0, 4)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 		},
 		{
 			description:      "Multi Init Container Equal CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID-1", "initFakeID-2"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
@@ -535,17 +389,17 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 				[]struct{ request, limit string }{
 					{"2000m", "2000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4),
-				cpuset.New(0, 4)},
+				cpuset.NewCPUSet(0, 4),
+				cpuset.NewCPUSet(0, 4)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4)},
+				cpuset.NewCPUSet(0, 4)},
 		},
 		{
 			description:      "Multi Init Container Less CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID-1", "initFakeID-2"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
@@ -555,17 +409,17 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 				[]struct{ request, limit string }{
 					{"2000m", "2000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5),
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5),
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4)},
+				cpuset.NewCPUSet(0, 4)},
 		},
 		{
 			description:      "Multi Init Container More CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID-1", "initFakeID-2"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
@@ -575,17 +429,17 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 				[]struct{ request, limit string }{
 					{"4000m", "4000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4),
-				cpuset.New(0, 4)},
+				cpuset.NewCPUSet(0, 4),
+				cpuset.NewCPUSet(0, 4)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 		},
 		{
 			description:      "Multi Init Container Increasing CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID-1", "initFakeID-2"},
 			containerIDs:     []string{"appFakeID"},
 			pod: makeMultiContainerPod(
@@ -595,17 +449,17 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 				[]struct{ request, limit string }{
 					{"6000m", "6000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4),
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4),
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4, 1, 5, 2, 6)},
+				cpuset.NewCPUSet(0, 4, 1, 5, 2, 6)},
 		},
 		{
 			description:      "Multi Init, Multi App Container Split CPUs",
 			topo:             topoSingleSocketHT,
 			numReservedCPUs:  0,
 			stAssignments:    state.ContainerCPUAssignments{},
-			stDefaultCPUSet:  cpuset.New(0, 1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:  cpuset.NewCPUSet(0, 1, 2, 3, 4, 5, 6, 7),
 			initContainerIDs: []string{"initFakeID-1", "initFakeID-2"},
 			containerIDs:     []string{"appFakeID-1", "appFakeID-2"},
 			pod: makeMultiContainerPod(
@@ -616,17 +470,16 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 					{"2000m", "2000m"},
 					{"2000m", "2000m"}}),
 			expInitCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4),
-				cpuset.New(0, 4, 1, 5)},
+				cpuset.NewCPUSet(0, 4),
+				cpuset.NewCPUSet(0, 4, 1, 5)},
 			expCSets: []cpuset.CPUSet{
-				cpuset.New(0, 4),
-				cpuset.New(1, 5)},
+				cpuset.NewCPUSet(0, 4),
+				cpuset.NewCPUSet(1, 5)},
 		},
 	}
 
 	for _, testCase := range testCases {
-		logger, _ := ktesting.NewTestContext(t)
-		policy, _ := NewStaticPolicy(logger, testCase.topo, testCase.numReservedCPUs, cpuset.New(), topologymanager.NewFakeManager(), nil)
+		policy, _ := NewStaticPolicy(testCase.topo, testCase.numReservedCPUs, cpuset.NewCPUSet(), topologymanager.NewFakeManager(), nil)
 
 		mockState := &mockState{
 			assignments:   testCase.stAssignments,
@@ -636,7 +489,7 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 		mgr := &manager{
 			policy:            policy,
 			state:             mockState,
-			lastUpdateState:   state.NewMemoryState(logger),
+			lastUpdateState:   state.NewMemoryState(),
 			containerRuntime:  mockRuntimeService{},
 			containerMap:      containermap.NewContainerMap(),
 			podStatusProvider: mockPodStatusProvider{},
@@ -658,7 +511,7 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 			testCase.expInitCSets,
 			testCase.expCSets...)
 
-		cumCSet := cpuset.New()
+		cumCSet := cpuset.NewCPUSet()
 
 		for i := range containers {
 			err := mgr.Allocate(testCase.pod, &containers[i])
@@ -667,7 +520,7 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 					testCase.description, containerIDs[i], err)
 			}
 
-			mgr.AddContainer(logger, testCase.pod, &containers[i], containerIDs[i])
+			mgr.AddContainer(testCase.pod, &containers[i], containerIDs[i])
 			_, _, err = mgr.containerMap.GetContainerRef(containerIDs[i])
 			if err != nil {
 				t.Errorf("StaticPolicy AddContainer() error (%v). unexpected error for container id: %v: %v",
@@ -696,10 +549,6 @@ func TestCPUManagerAddWithInitContainers(t *testing.T) {
 }
 
 func TestCPUManagerGenerate(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
 	testCases := []struct {
 		description                string
 		cpuPolicyName              string
@@ -753,24 +602,20 @@ func TestCPUManagerGenerate(t *testing.T) {
 			{
 				Cores: []cadvisorapi.Core{
 					{
-						Id:           0,
-						Threads:      []int{0},
-						UncoreCaches: []cadvisorapi.Cache{{Id: 1}},
+						Id:      0,
+						Threads: []int{0},
 					},
 					{
-						Id:           1,
-						Threads:      []int{1},
-						UncoreCaches: []cadvisorapi.Cache{{Id: 1}},
+						Id:      1,
+						Threads: []int{1},
 					},
 					{
-						Id:           2,
-						Threads:      []int{2},
-						UncoreCaches: []cadvisorapi.Cache{{Id: 1}},
+						Id:      2,
+						Threads: []int{2},
 					},
 					{
-						Id:           3,
-						Threads:      []int{3},
-						UncoreCaches: []cadvisorapi.Cache{{Id: 1}},
+						Id:      3,
+						Threads: []int{3},
 					},
 				},
 			},
@@ -789,8 +634,7 @@ func TestCPUManagerGenerate(t *testing.T) {
 			}
 			defer os.RemoveAll(sDir)
 
-			logger, _ := ktesting.NewTestContext(t)
-			mgr, err := NewManager(logger, testCase.cpuPolicyName, nil, 5*time.Second, machineInfo, cpuset.New(), testCase.nodeAllocatableReservation, sDir, topologymanager.NewFakeManager())
+			mgr, err := NewManager(testCase.cpuPolicyName, nil, 5*time.Second, machineInfo, cpuset.NewCPUSet(), testCase.nodeAllocatableReservation, sDir, topologymanager.NewFakeManager())
 			if testCase.expectedError != nil {
 				if !strings.Contains(err.Error(), testCase.expectedError.Error()) {
 					t.Errorf("Unexpected error message. Have: %s wants %s", err.Error(), testCase.expectedError.Error())
@@ -800,8 +644,15 @@ func TestCPUManagerGenerate(t *testing.T) {
 				if rawMgr.policy.Name() != testCase.expectedPolicy {
 					t.Errorf("Unexpected policy name. Have: %q wants %q", rawMgr.policy.Name(), testCase.expectedPolicy)
 				}
-				if rawMgr.topology == nil {
-					t.Errorf("Expected topology to be non-nil for policy '%v'. Have: %v", rawMgr.policy.Name(), rawMgr.topology)
+				if rawMgr.policy.Name() == string(PolicyNone) {
+					if rawMgr.topology != nil {
+						t.Errorf("Expected topology to be nil for 'none' policy. Have: %q", rawMgr.topology)
+					}
+				}
+				if rawMgr.policy.Name() != string(PolicyNone) {
+					if rawMgr.topology == nil {
+						t.Errorf("Expected topology to be non-nil for policy '%v'. Have: %q", rawMgr.policy.Name(), rawMgr.topology)
+					}
 				}
 			}
 		})
@@ -810,23 +661,18 @@ func TestCPUManagerGenerate(t *testing.T) {
 }
 
 func TestCPUManagerRemove(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
 	containerID := "fakeID"
 	containerMap := containermap.NewContainerMap()
 
-	logger, _ := ktesting.NewTestContext(t)
 	mgr := &manager{
 		policy: &mockPolicy{
 			err: nil,
 		},
 		state: &mockState{
 			assignments:   state.ContainerCPUAssignments{},
-			defaultCPUSet: cpuset.New(),
+			defaultCPUSet: cpuset.NewCPUSet(),
 		},
-		lastUpdateState:   state.NewMemoryState(logger),
+		lastUpdateState:   state.NewMemoryState(),
 		containerRuntime:  mockRuntimeService{},
 		containerMap:      containerMap,
 		activePods:        func() []*v1.Pod { return nil },
@@ -834,7 +680,7 @@ func TestCPUManagerRemove(t *testing.T) {
 	}
 
 	containerMap.Add("", "", containerID)
-	err := mgr.RemoveContainer(logger, containerID)
+	err := mgr.RemoveContainer(containerID)
 	if err != nil {
 		t.Errorf("CPU Manager RemoveContainer() error. expected error to be nil but got: %v", err)
 	}
@@ -843,7 +689,7 @@ func TestCPUManagerRemove(t *testing.T) {
 		policy: &mockPolicy{
 			err: fmt.Errorf("fake error"),
 		},
-		state:             state.NewMemoryState(logger),
+		state:             state.NewMemoryState(),
 		containerRuntime:  mockRuntimeService{},
 		containerMap:      containerMap,
 		activePods:        func() []*v1.Pod { return nil },
@@ -851,21 +697,14 @@ func TestCPUManagerRemove(t *testing.T) {
 	}
 
 	containerMap.Add("", "", containerID)
-	err = mgr.RemoveContainer(logger, containerID)
+	err = mgr.RemoveContainer(containerID)
 	if !reflect.DeepEqual(err, fmt.Errorf("fake error")) {
 		t.Errorf("CPU Manager RemoveContainer() error. expected error: fake error but got: %v", err)
 	}
 }
 
 func TestReconcileState(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
-	logger, _ := ktesting.NewTestContext(t)
-
 	testPolicy, _ := NewStaticPolicy(
-		logger,
 		&topology.CPUTopology{
 			NumCPUs:    8,
 			NumSockets: 2,
@@ -882,7 +721,7 @@ func TestReconcileState(t *testing.T) {
 			},
 		},
 		0,
-		cpuset.New(),
+		cpuset.NewCPUSet(),
 		topologymanager.NewFakeManager(),
 		nil)
 
@@ -935,18 +774,18 @@ func TestReconcileState(t *testing.T) {
 			updateErr: nil,
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			stDefaultCPUSet:           cpuset.New(3, 4, 5, 6, 7),
+			stDefaultCPUSet:           cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			lastUpdateStAssignments:   state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet: cpuset.New(),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(3, 4, 5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			expectSucceededContainerName: "fakeContainerName",
 			expectFailedContainerName:    "",
 		},
@@ -983,18 +822,18 @@ func TestReconcileState(t *testing.T) {
 			updateErr: nil,
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			stDefaultCPUSet:           cpuset.New(3, 4, 5, 6, 7),
+			stDefaultCPUSet:           cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			lastUpdateStAssignments:   state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet: cpuset.New(),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(3, 4, 5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			expectSucceededContainerName: "fakeContainerName",
 			expectFailedContainerName:    "",
 		},
@@ -1020,11 +859,11 @@ func TestReconcileState(t *testing.T) {
 			pspFound:                     false,
 			updateErr:                    nil,
 			stAssignments:                state.ContainerCPUAssignments{},
-			stDefaultCPUSet:              cpuset.New(),
+			stDefaultCPUSet:              cpuset.NewCPUSet(),
 			lastUpdateStAssignments:      state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet:    cpuset.New(),
+			lastUpdateStDefaultCPUSet:    cpuset.NewCPUSet(),
 			expectStAssignments:          state.ContainerCPUAssignments{},
-			expectStDefaultCPUSet:        cpuset.New(),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(),
 			expectSucceededContainerName: "",
 			expectFailedContainerName:    "",
 		},
@@ -1057,11 +896,11 @@ func TestReconcileState(t *testing.T) {
 			pspFound:                     true,
 			updateErr:                    nil,
 			stAssignments:                state.ContainerCPUAssignments{},
-			stDefaultCPUSet:              cpuset.New(),
+			stDefaultCPUSet:              cpuset.NewCPUSet(),
 			lastUpdateStAssignments:      state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet:    cpuset.New(),
+			lastUpdateStDefaultCPUSet:    cpuset.NewCPUSet(),
 			expectStAssignments:          state.ContainerCPUAssignments{},
-			expectStDefaultCPUSet:        cpuset.New(),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(),
 			expectSucceededContainerName: "",
 			expectFailedContainerName:    "fakeContainerName",
 		},
@@ -1098,18 +937,18 @@ func TestReconcileState(t *testing.T) {
 			updateErr: nil,
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(),
+					"fakeContainerName": cpuset.NewCPUSet(),
 				},
 			},
-			stDefaultCPUSet:           cpuset.New(1, 2, 3, 4, 5, 6, 7),
+			stDefaultCPUSet:           cpuset.NewCPUSet(1, 2, 3, 4, 5, 6, 7),
 			lastUpdateStAssignments:   state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet: cpuset.New(),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(),
+					"fakeContainerName": cpuset.NewCPUSet(),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(1, 2, 3, 4, 5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(1, 2, 3, 4, 5, 6, 7),
 			expectSucceededContainerName: "",
 			expectFailedContainerName:    "fakeContainerName",
 		},
@@ -1146,18 +985,18 @@ func TestReconcileState(t *testing.T) {
 			updateErr: fmt.Errorf("fake container update error"),
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			stDefaultCPUSet:           cpuset.New(3, 4, 5, 6, 7),
+			stDefaultCPUSet:           cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			lastUpdateStAssignments:   state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet: cpuset.New(),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(3, 4, 5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			expectSucceededContainerName: "",
 			expectFailedContainerName:    "fakeContainerName",
 		},
@@ -1194,21 +1033,21 @@ func TestReconcileState(t *testing.T) {
 			updateErr: nil,
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 				"secondfakePodUID": map[string]cpuset.CPUSet{
-					"secondfakeContainerName": cpuset.New(3, 4),
+					"secondfakeContainerName": cpuset.NewCPUSet(3, 4),
 				},
 			},
-			stDefaultCPUSet:           cpuset.New(5, 6, 7),
+			stDefaultCPUSet:           cpuset.NewCPUSet(5, 6, 7),
 			lastUpdateStAssignments:   state.ContainerCPUAssignments{},
-			lastUpdateStDefaultCPUSet: cpuset.New(),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(3, 4, 5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			expectSucceededContainerName: "fakeContainerName",
 			expectFailedContainerName:    "",
 		},
@@ -1245,22 +1084,22 @@ func TestReconcileState(t *testing.T) {
 			updateErr: nil,
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			stDefaultCPUSet: cpuset.New(5, 6, 7),
+			stDefaultCPUSet: cpuset.NewCPUSet(5, 6, 7),
 			lastUpdateStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			lastUpdateStDefaultCPUSet: cpuset.New(5, 6, 7),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(5, 6, 7),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(5, 6, 7),
 			expectSucceededContainerName: "fakeContainerName",
 			expectFailedContainerName:    "",
 		},
@@ -1297,36 +1136,35 @@ func TestReconcileState(t *testing.T) {
 			updateErr: nil,
 			stAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			stDefaultCPUSet: cpuset.New(3, 4, 5, 6, 7),
+			stDefaultCPUSet: cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			lastUpdateStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(3, 4),
+					"fakeContainerName": cpuset.NewCPUSet(3, 4),
 				},
 			},
-			lastUpdateStDefaultCPUSet: cpuset.New(1, 2, 5, 6, 7),
+			lastUpdateStDefaultCPUSet: cpuset.NewCPUSet(1, 2, 5, 6, 7),
 			expectStAssignments: state.ContainerCPUAssignments{
 				"fakePodUID": map[string]cpuset.CPUSet{
-					"fakeContainerName": cpuset.New(1, 2),
+					"fakeContainerName": cpuset.NewCPUSet(1, 2),
 				},
 			},
-			expectStDefaultCPUSet:        cpuset.New(3, 4, 5, 6, 7),
+			expectStDefaultCPUSet:        cpuset.NewCPUSet(3, 4, 5, 6, 7),
 			expectSucceededContainerName: "fakeContainerName",
 			expectFailedContainerName:    "",
 		},
 	}
 
 	for _, testCase := range testCases {
-		logger, _ := ktesting.NewTestContext(t)
 		mgr := &manager{
 			policy: testCase.policy,
 			state: &mockState{
 				assignments:   testCase.stAssignments,
 				defaultCPUSet: testCase.stDefaultCPUSet,
 			},
-			lastUpdateState: state.NewMemoryState(logger),
+			lastUpdateState: state.NewMemoryState(),
 			containerRuntime: mockRuntimeService{
 				err: testCase.updateErr,
 			},
@@ -1340,7 +1178,7 @@ func TestReconcileState(t *testing.T) {
 			},
 		}
 		mgr.sourcesReady = &sourcesReadyStub{}
-		success, failure := mgr.reconcileState(context.Background())
+		success, failure := mgr.reconcileState()
 
 		if !reflect.DeepEqual(testCase.expectStAssignments, mgr.state.GetCPUAssignments()) {
 			t.Errorf("%v", testCase.description)
@@ -1389,13 +1227,7 @@ func TestReconcileState(t *testing.T) {
 // above test cases are without kubelet --reserved-cpus cmd option
 // the following tests are with --reserved-cpus configured
 func TestCPUManagerAddWithResvList(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
-	logger, _ := ktesting.NewTestContext(t)
 	testPolicy, _ := NewStaticPolicy(
-		logger,
 		&topology.CPUTopology{
 			NumCPUs:    4,
 			NumSockets: 1,
@@ -1408,7 +1240,7 @@ func TestCPUManagerAddWithResvList(t *testing.T) {
 			},
 		},
 		1,
-		cpuset.New(0),
+		cpuset.NewCPUSet(0),
 		topologymanager.NewFakeManager(),
 		nil)
 	testCases := []struct {
@@ -1423,7 +1255,7 @@ func TestCPUManagerAddWithResvList(t *testing.T) {
 			description:        "cpu manager add - no error",
 			updateErr:          nil,
 			policy:             testPolicy,
-			expCPUSet:          cpuset.New(0, 3),
+			expCPUSet:          cpuset.NewCPUSet(0, 3),
 			expAllocateErr:     nil,
 			expAddContainerErr: nil,
 		},
@@ -1434,9 +1266,9 @@ func TestCPUManagerAddWithResvList(t *testing.T) {
 			policy: testCase.policy,
 			state: &mockState{
 				assignments:   state.ContainerCPUAssignments{},
-				defaultCPUSet: cpuset.New(0, 1, 2, 3),
+				defaultCPUSet: cpuset.NewCPUSet(0, 1, 2, 3),
 			},
-			lastUpdateState: state.NewMemoryState(logger),
+			lastUpdateState: state.NewMemoryState(),
 			containerRuntime: mockRuntimeService{
 				err: testCase.updateErr,
 			},
@@ -1447,7 +1279,7 @@ func TestCPUManagerAddWithResvList(t *testing.T) {
 
 		pod := makePod("fakePod", "fakeContainer", "2", "2")
 		container := &pod.Spec.Containers[0]
-		mgr.activePods = func() []*v1.Pod { return []*v1.Pod{pod} }
+		mgr.activePods = func() []*v1.Pod { return nil }
 
 		err := mgr.Allocate(pod, container)
 		if !reflect.DeepEqual(err, testCase.expAllocateErr) {
@@ -1455,7 +1287,7 @@ func TestCPUManagerAddWithResvList(t *testing.T) {
 				testCase.description, testCase.expAllocateErr, err)
 		}
 
-		mgr.AddContainer(logger, pod, container, "fakeID")
+		mgr.AddContainer(pod, container, "fakeID")
 		_, _, err = mgr.containerMap.GetContainerRef("fakeID")
 		if !reflect.DeepEqual(err, testCase.expAddContainerErr) {
 			t.Errorf("CPU Manager AddContainer() error (%v). expected error: %v but got: %v",
@@ -1469,10 +1301,6 @@ func TestCPUManagerAddWithResvList(t *testing.T) {
 }
 
 func TestCPUManagerHandlePolicyOptions(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
 	testCases := []struct {
 		description      string
 		cpuPolicyName    string
@@ -1526,8 +1354,7 @@ func TestCPUManagerHandlePolicyOptions(t *testing.T) {
 			}
 			defer os.RemoveAll(sDir)
 
-			logger, _ := ktesting.NewTestContext(t)
-			_, err = NewManager(logger, testCase.cpuPolicyName, testCase.cpuPolicyOptions, 5*time.Second, machineInfo, cpuset.New(), nodeAllocatableReservation, sDir, topologymanager.NewFakeManager())
+			_, err = NewManager(testCase.cpuPolicyName, testCase.cpuPolicyOptions, 5*time.Second, machineInfo, cpuset.NewCPUSet(), nodeAllocatableReservation, sDir, topologymanager.NewFakeManager())
 			if err == nil {
 				t.Errorf("Expected error, but NewManager succeeded")
 			}
@@ -1540,14 +1367,8 @@ func TestCPUManagerHandlePolicyOptions(t *testing.T) {
 }
 
 func TestCPUManagerGetAllocatableCPUs(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
-	if runtime.GOOS == "windows" {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WindowsCPUAndMemoryAffinity, true)
-	}
-
 	nonePolicy, _ := NewNonePolicy(nil)
 	staticPolicy, _ := NewStaticPolicy(
-		logger,
 		&topology.CPUTopology{
 			NumCPUs:    4,
 			NumSockets: 1,
@@ -1560,7 +1381,7 @@ func TestCPUManagerGetAllocatableCPUs(t *testing.T) {
 			},
 		},
 		1,
-		cpuset.New(0),
+		cpuset.NewCPUSet(0),
 		topologymanager.NewFakeManager(),
 		nil)
 
@@ -1572,12 +1393,12 @@ func TestCPUManagerGetAllocatableCPUs(t *testing.T) {
 		{
 			description:        "None Policy",
 			policy:             nonePolicy,
-			expAllocatableCPUs: cpuset.New(),
+			expAllocatableCPUs: cpuset.NewCPUSet(),
 		},
 		{
 			description:        "Static Policy",
 			policy:             staticPolicy,
-			expAllocatableCPUs: cpuset.New(1, 2, 3),
+			expAllocatableCPUs: cpuset.NewCPUSet(1, 2, 3),
 		},
 	}
 	for _, testCase := range testCases {
@@ -1586,9 +1407,9 @@ func TestCPUManagerGetAllocatableCPUs(t *testing.T) {
 			activePods: func() []*v1.Pod { return nil },
 			state: &mockState{
 				assignments:   state.ContainerCPUAssignments{},
-				defaultCPUSet: cpuset.New(0, 1, 2, 3),
+				defaultCPUSet: cpuset.NewCPUSet(0, 1, 2, 3),
 			},
-			lastUpdateState:   state.NewMemoryState(logger),
+			lastUpdateState:   state.NewMemoryState(),
 			containerMap:      containermap.NewContainerMap(),
 			podStatusProvider: mockPodStatusProvider{},
 			sourcesReady:      &sourcesReadyStub{},

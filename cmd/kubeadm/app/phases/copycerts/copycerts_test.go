@@ -20,7 +20,7 @@ import (
 	"context"
 	"encoding/hex"
 	"os"
-	"path/filepath"
+	"path"
 	"regexp"
 	goruntime "runtime"
 	"testing"
@@ -41,7 +41,8 @@ import (
 
 func TestGetDataFromInitConfig(t *testing.T) {
 	certData := []byte("cert-data")
-	tmpdir := t.TempDir()
+	tmpdir := testutil.SetupTempDir(t)
+	defer os.RemoveAll(tmpdir)
 	cfg := &kubeadmapi.InitConfiguration{}
 	cfg.CertificatesDir = tmpdir
 
@@ -54,7 +55,7 @@ func TestGetDataFromInitConfig(t *testing.T) {
 		t.Fatalf(dedent.Dedent("failed to decode key.\nfatal error: %v"), err)
 	}
 
-	if err := os.Mkdir(filepath.Join(tmpdir, "etcd"), 0755); err != nil {
+	if err := os.Mkdir(path.Join(tmpdir, "etcd"), 0755); err != nil {
 		t.Fatalf(dedent.Dedent("failed to create etcd cert dir.\nfatal error: %v"), err)
 	}
 
@@ -158,7 +159,8 @@ func TestCertOrKeyNameToSecretName(t *testing.T) {
 }
 
 func TestUploadCerts(t *testing.T) {
-	tmpdir := t.TempDir()
+	tmpdir := testutil.SetupTempDir(t)
+	defer os.RemoveAll(tmpdir)
 
 	secretKey, err := CreateCertificateKey()
 	if err != nil {
@@ -208,12 +210,14 @@ func TestDownloadCerts(t *testing.T) {
 	}
 
 	// Temporary directory where certificates will be generated
-	tmpdir := t.TempDir()
+	tmpdir := testutil.SetupTempDir(t)
+	defer os.RemoveAll(tmpdir)
 	initConfiguration := testutil.GetDefaultInternalConfig(t)
 	initConfiguration.ClusterConfiguration.CertificatesDir = tmpdir
 
 	// Temporary directory where certificates will be downloaded to
-	targetTmpdir := t.TempDir()
+	targetTmpdir := testutil.SetupTempDir(t)
+	defer os.RemoveAll(targetTmpdir)
 	initForDownloadConfiguration := testutil.GetDefaultInternalConfig(t)
 	initForDownloadConfiguration.ClusterConfiguration.CertificatesDir = targetTmpdir
 

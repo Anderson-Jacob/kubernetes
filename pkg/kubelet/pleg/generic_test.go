@@ -17,28 +17,20 @@ limitations under the License.
 package pleg
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"reflect"
 	"sort"
 	"strings"
 	"testing"
-	"testing/synctest"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
+	"github.com/golang/mock/gomock"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/mock"
-	"github.com/stretchr/testify/require"
 
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apiserver/pkg/util/feature"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/component-base/metrics/testutil"
-	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
-	"k8s.io/kubernetes/pkg/features"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
@@ -64,18 +56,16 @@ func newTestGenericPLEG() *TestGenericPLEG {
 
 func newTestGenericPLEGWithChannelSize(eventChannelCap int) *TestGenericPLEG {
 	fakeRuntime := &containertest.FakeRuntime{}
-	fakeCache := containertest.NewFakeCache(fakeRuntime)
 	clock := testingclock.NewFakeClock(time.Time{})
 	// The channel capacity should be large enough to hold all events in a
 	// single test.
-	pleg := NewGenericPLEG(
-		klog.Logger{},
-		fakeRuntime,
-		make(chan *PodLifecycleEvent, eventChannelCap),
-		&RelistDuration{RelistPeriod: time.Hour, RelistThreshold: 3 * time.Minute},
-		fakeCache,
-		clock,
-	).(*GenericPLEG)
+	pleg := &GenericPLEG{
+		relistPeriod: time.Hour,
+		runtime:      fakeRuntime,
+		eventChannel: make(chan *PodLifecycleEvent, eventChannelCap),
+		podRecords:   make(podRecords),
+		clock:        clock,
+	}
 	return &TestGenericPLEG{pleg: pleg, runtime: fakeRuntime, clock: clock}
 }
 
@@ -88,10 +78,9 @@ func getEventsFromChannel(ch <-chan *PodLifecycleEvent) []*PodLifecycleEvent {
 	return events
 }
 
-func createTestContainer(id string, state kubecontainer.State) *kubecontainer.Container {
+func createTestContainer(ID string, state kubecontainer.State) *kubecontainer.Container {
 	return &kubecontainer.Container{
-		ID:    kubecontainer.ContainerID{Type: testContainerRuntimeType, ID: id},
-		Name:  id,
+		ID:    kubecontainer.ContainerID{Type: testContainerRuntimeType, ID: ID},
 		State: state,
 	}
 }
@@ -111,7 +100,7 @@ func verifyEvents(t *testing.T, expected, actual []*PodLifecycleEvent) {
 	sort.Sort(sortableEvents(expected))
 	sort.Sort(sortableEvents(actual))
 	if !reflect.DeepEqual(expected, actual) {
-		t.Errorf("Actual events differ from the expected; diff:\n %v", cmp.Diff(expected, actual))
+		t.Errorf("Actual events differ from the expected; diff:\n %v", diff.ObjectDiff(expected, actual))
 	}
 }
 
@@ -136,7 +125,7 @@ func TestRelisting(t *testing.T) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	// Report every running/exited container if we see them for the first time.
 	expected := []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerStarted, Data: "c2"},
@@ -148,9 +137,9 @@ func TestRelisting(t *testing.T) {
 
 	// The second relist should not send out any event because no container has
 	// changed.
-	pleg.Relist()
+	pleg.relist()
 	actual = getEventsFromChannel(ch)
-	assert.Empty(t, actual, "no container has changed, event length should be 0")
+	assert.True(t, len(actual) == 0, "no container has changed, event length should be 0")
 
 	runtime.AllPodList = []*containertest.FakePod{
 		{Pod: &kubecontainer.Pod{
@@ -167,7 +156,7 @@ func TestRelisting(t *testing.T) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	// Only report containers that transitioned to running or exited status.
 	expected = []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerRemoved, Data: "c1"},
@@ -203,7 +192,7 @@ func TestEventChannelFull(t *testing.T) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	// Report every running/exited container if we see them for the first time.
 	expected := []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerStarted, Data: "c2"},
@@ -228,7 +217,7 @@ func TestEventChannelFull(t *testing.T) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	allEvents := []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerRemoved, Data: "c1"},
 		{ID: "1234", Type: ContainerDied, Data: "c2"},
@@ -238,7 +227,7 @@ func TestEventChannelFull(t *testing.T) {
 	}
 	// event channel is full, discard events
 	actual = getEventsFromChannel(ch)
-	assert.Len(t, actual, 4, "channel length should be 4")
+	assert.True(t, len(actual) == 4, "channel length should be 4")
 	assert.Subsetf(t, allEvents, actual, "actual events should in all events")
 }
 
@@ -268,7 +257,7 @@ func testReportMissingContainers(t *testing.T, numRelists int) {
 	}
 	// Relist and drain the events from the channel.
 	for i := 0; i < numRelists; i++ {
-		pleg.Relist()
+		pleg.relist()
 		getEventsFromChannel(ch)
 	}
 
@@ -283,7 +272,7 @@ func testReportMissingContainers(t *testing.T, numRelists int) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	expected := []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerDied, Data: "c2"},
 		{ID: "1234", Type: ContainerRemoved, Data: "c2"},
@@ -307,14 +296,14 @@ func testReportMissingPods(t *testing.T, numRelists int) {
 	}
 	// Relist and drain the events from the channel.
 	for i := 0; i < numRelists; i++ {
-		pleg.Relist()
+		pleg.relist()
 		getEventsFromChannel(ch)
 	}
 
 	// Container c2 was stopped and removed between relists. We should report
 	// the event.
 	runtime.AllPodList = []*containertest.FakePod{}
-	pleg.Relist()
+	pleg.relist()
 	expected := []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerDied, Data: "c2"},
 		{ID: "1234", Type: ContainerRemoved, Data: "c2"},
@@ -324,14 +313,14 @@ func testReportMissingPods(t *testing.T, numRelists int) {
 }
 
 func newTestGenericPLEGWithRuntimeMock(runtimeMock kubecontainer.Runtime) *GenericPLEG {
-	pleg := NewGenericPLEG(
-		klog.Logger{},
-		runtimeMock,
-		make(chan *PodLifecycleEvent, 1000),
-		&RelistDuration{RelistPeriod: time.Hour, RelistThreshold: 2 * time.Hour},
-		kubecontainer.NewCache(),
-		clock.RealClock{},
-	).(*GenericPLEG)
+	pleg := &GenericPLEG{
+		relistPeriod: time.Hour,
+		runtime:      runtimeMock,
+		eventChannel: make(chan *PodLifecycleEvent, 100),
+		podRecords:   make(podRecords),
+		cache:        kubecontainer.NewCache(),
+		clock:        clock.RealClock{},
+	}
 	return pleg
 }
 
@@ -361,20 +350,21 @@ func createTestPodsStatusesAndEvents(num int) ([]*kubecontainer.Pod, []*kubecont
 }
 
 func TestRelistWithCache(t *testing.T) {
-	ctx := context.Background()
-	runtimeMock := containertest.NewMockRuntime(t)
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	runtimeMock := containertest.NewMockRuntime(mockCtrl)
 
 	pleg := newTestGenericPLEGWithRuntimeMock(runtimeMock)
 	ch := pleg.Watch()
 
 	pods, statuses, events := createTestPodsStatusesAndEvents(2)
-	runtimeMock.EXPECT().GetPods(ctx, true).Return(pods, nil).Maybe()
-	runtimeMock.EXPECT().GetPodStatus(ctx, pods[0]).Return(statuses[0], nil).Times(1)
+	runtimeMock.EXPECT().GetPods(true).Return(pods, nil).AnyTimes()
+	runtimeMock.EXPECT().GetPodStatus(pods[0].ID, "", "").Return(statuses[0], nil).Times(1)
 	// Inject an error when querying runtime for the pod status for pods[1].
 	statusErr := fmt.Errorf("unable to get status")
-	runtimeMock.EXPECT().GetPodStatus(ctx, pods[1]).Return(&kubecontainer.PodStatus{}, statusErr).Times(1)
+	runtimeMock.EXPECT().GetPodStatus(pods[1].ID, "", "").Return(&kubecontainer.PodStatus{}, statusErr).Times(1)
 
-	pleg.Relist()
+	pleg.relist()
 	actualEvents := getEventsFromChannel(ch)
 	cases := []struct {
 		pod    *kubecontainer.Pod
@@ -394,8 +384,8 @@ func TestRelistWithCache(t *testing.T) {
 	assert.Exactly(t, []*PodLifecycleEvent{events[0]}, actualEvents)
 
 	// Return normal status for pods[1].
-	runtimeMock.EXPECT().GetPodStatus(ctx, pods[1]).Return(statuses[1], nil).Times(1)
-	pleg.Relist()
+	runtimeMock.EXPECT().GetPodStatus(pods[1].ID, "", "").Return(statuses[1], nil).Times(1)
+	pleg.relist()
 	actualEvents = getEventsFromChannel(ch)
 	cases = []struct {
 		pod    *kubecontainer.Pod
@@ -416,22 +406,23 @@ func TestRelistWithCache(t *testing.T) {
 }
 
 func TestRemoveCacheEntry(t *testing.T) {
-	ctx := context.Background()
-	runtimeMock := containertest.NewMockRuntime(t)
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	runtimeMock := containertest.NewMockRuntime(mockCtrl)
 	pleg := newTestGenericPLEGWithRuntimeMock(runtimeMock)
 
 	pods, statuses, _ := createTestPodsStatusesAndEvents(1)
-	runtimeMock.EXPECT().GetPods(ctx, true).Return(pods, nil).Times(1)
-	runtimeMock.EXPECT().GetPodStatus(ctx, pods[0]).Return(statuses[0], nil).Times(1)
+	runtimeMock.EXPECT().GetPods(true).Return(pods, nil).Times(1)
+	runtimeMock.EXPECT().GetPodStatus(pods[0].ID, "", "").Return(statuses[0], nil).Times(1)
 	// Does a relist to populate the cache.
-	pleg.Relist()
+	pleg.relist()
 	// Delete the pod from runtime. Verify that the cache entry has been
 	// removed after relisting.
-	runtimeMock.EXPECT().GetPods(ctx, true).Return([]*kubecontainer.Pod{}, nil).Times(1)
-	pleg.Relist()
+	runtimeMock.EXPECT().GetPods(true).Return([]*kubecontainer.Pod{}, nil).Times(1)
+	pleg.relist()
 	actualStatus, actualErr := pleg.cache.Get(pods[0].ID)
 	assert.Equal(t, &kubecontainer.PodStatus{ID: pods[0].ID}, actualStatus)
-	assert.NoError(t, actualErr)
+	assert.Equal(t, nil, actualErr)
 }
 
 func TestHealthy(t *testing.T) {
@@ -449,180 +440,88 @@ func TestHealthy(t *testing.T) {
 
 	// Relist and than advance the time by 1 minute. pleg should be healthy
 	// because this is within the allowed limit.
-	pleg.Relist()
+	pleg.relist()
 	clock.Step(time.Minute * 1)
 	ok, _ = pleg.Healthy()
 	assert.True(t, ok, "pleg should be healthy")
 
 	// Advance by relistThreshold without any relisting. pleg should be unhealthy
 	// because it has been longer than relistThreshold since a relist occurred.
-	clock.Step(pleg.relistDuration.RelistThreshold)
+	clock.Step(relistThreshold)
 	ok, _ = pleg.Healthy()
 	assert.False(t, ok, "pleg should be unhealthy")
 }
 
-func TestReinspect(t *testing.T) {
-	ctx := context.Background()
+func TestRelistWithReinspection(t *testing.T) {
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+	runtimeMock := containertest.NewMockRuntime(mockCtrl)
 
-	tests := []struct {
-		name              string
-		requestReinspect  bool
-		alreadyReinspect  bool
-		updateCacheError  error
-		podDeleted        bool
-		expectUpdateCache bool
-		expectReinspect   bool // value in podsToReinspect AFTER relist
-		expectEvent       bool
-		expectStatus      bool
-	}{
-		{
-			name:              "RequestReinspect a pod not previously listed, success",
-			requestReinspect:  true,
-			alreadyReinspect:  false,
-			updateCacheError:  nil,
-			expectUpdateCache: true,
-			expectReinspect:   false,
-			expectEvent:       true,
-			expectStatus:      true,
-		},
-		{
-			name:              "RequestReinspect a pod not previously listed, failure",
-			requestReinspect:  true,
-			alreadyReinspect:  false,
-			updateCacheError:  errors.New("fail"),
-			expectUpdateCache: true,
-			expectReinspect:   true,
-			expectEvent:       false,
-			expectStatus:      true,
-		},
-		{
-			name:              "RequestReinspect of a pod already listed for reinspection, success",
-			requestReinspect:  true,
-			alreadyReinspect:  true,
-			updateCacheError:  nil,
-			expectUpdateCache: true,
-			expectReinspect:   false,
-			expectEvent:       true,
-			expectStatus:      true,
-		},
-		{
-			name:              "RequestReinspect of a pod already listed for reinspection, failure",
-			requestReinspect:  true,
-			alreadyReinspect:  true,
-			updateCacheError:  errors.New("fail"),
-			expectUpdateCache: true,
-			expectReinspect:   true,
-			expectEvent:       false,
-			expectStatus:      true,
-		},
-		{
-			name:              "Don't request reinspection",
-			requestReinspect:  false,
-			alreadyReinspect:  false,
-			updateCacheError:  nil,
-			expectUpdateCache: false,
-			expectReinspect:   false,
-			expectEvent:       false,
-			expectStatus:      false,
-		},
-		{
-			name:              "Don't request reinspection, but already listed for reinspection, success",
-			requestReinspect:  false,
-			alreadyReinspect:  true,
-			updateCacheError:  nil,
-			expectUpdateCache: true,
-			expectReinspect:   false,
-			expectEvent:       true,
-			expectStatus:      true,
-		},
-		{
-			name:              "Don't request reinspection, but already listed for reinspection, failure",
-			requestReinspect:  false,
-			alreadyReinspect:  true,
-			updateCacheError:  errors.New("fail"),
-			expectUpdateCache: true,
-			expectReinspect:   true,
-			expectEvent:       false,
-			expectStatus:      true,
-		},
-		{
-			name:              "Pod deleted, should clear reinspect",
-			requestReinspect:  false,
-			alreadyReinspect:  true,
-			podDeleted:        true,
-			updateCacheError:  nil,
-			expectUpdateCache: true,
-			expectReinspect:   false,
-			expectEvent:       true,
-			expectStatus:      false, // Deleted from cache
-		},
+	pleg := newTestGenericPLEGWithRuntimeMock(runtimeMock)
+	ch := pleg.Watch()
+
+	infraContainer := createTestContainer("infra", kubecontainer.ContainerStateRunning)
+
+	podID := types.UID("test-pod")
+	pods := []*kubecontainer.Pod{{
+		ID:         podID,
+		Containers: []*kubecontainer.Container{infraContainer},
+	}}
+	runtimeMock.EXPECT().GetPods(true).Return(pods, nil).Times(1)
+
+	goodStatus := &kubecontainer.PodStatus{
+		ID:                podID,
+		ContainerStatuses: []*kubecontainer.Status{{ID: infraContainer.ID, State: infraContainer.State}},
 	}
+	runtimeMock.EXPECT().GetPodStatus(podID, "", "").Return(goodStatus, nil).Times(1)
 
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			runtimeMock := containertest.NewMockRuntime(t)
-			pleg := newTestGenericPLEGWithRuntimeMock(runtimeMock)
-			ch := pleg.Watch()
+	goodEvent := &PodLifecycleEvent{ID: podID, Type: ContainerStarted, Data: infraContainer.ID.ID}
 
-			podID := types.UID("test-pod")
-			if tc.alreadyReinspect || tc.requestReinspect {
-				pleg.RequestReinspect(podID)
-			}
+	// listing 1 - everything ok, infra container set up for pod
+	pleg.relist()
+	actualEvents := getEventsFromChannel(ch)
+	actualStatus, actualErr := pleg.cache.Get(podID)
+	assert.Equal(t, goodStatus, actualStatus)
+	assert.Equal(t, nil, actualErr)
+	assert.Exactly(t, []*PodLifecycleEvent{goodEvent}, actualEvents)
 
-			pod := &kubecontainer.Pod{ID: podID, Name: "name", Namespace: "ns"}
-			// Populate podRecords.
-			pleg.podRecords[podID] = &podRecord{old: pod, current: pod}
+	// listing 2 - pretend runtime was in the middle of creating the non-infra container for the pod
+	// and return an error during inspection
+	transientContainer := createTestContainer("transient", kubecontainer.ContainerStateUnknown)
+	podsWithTransientContainer := []*kubecontainer.Pod{{
+		ID:         podID,
+		Containers: []*kubecontainer.Container{infraContainer, transientContainer},
+	}}
+	runtimeMock.EXPECT().GetPods(true).Return(podsWithTransientContainer, nil).Times(1)
 
-			if tc.podDeleted {
-				runtimeMock.EXPECT().GetPods(ctx, true).Return([]*kubecontainer.Pod{}, nil)
-			} else {
-				runtimeMock.EXPECT().GetPods(ctx, true).Return([]*kubecontainer.Pod{pod}, nil)
-			}
-
-			var expectedStatus *kubecontainer.PodStatus
-			if tc.updateCacheError == nil {
-				expectedStatus = &kubecontainer.PodStatus{ID: podID, TimeStamp: time.Now()}
-			}
-			if tc.expectUpdateCache {
-				if tc.podDeleted {
-					// updateCache(ctx, nil, podID) will be called, it doesn't call GetPodStatus
-				} else {
-					runtimeMock.EXPECT().GetPodStatus(ctx, pod).Return(expectedStatus, tc.updateCacheError)
-				}
-			}
-
-			pleg.Relist()
-
-			_, actualReinspect := pleg.podsToReinspect.Load(podID)
-			assert.Equal(t, tc.expectReinspect, actualReinspect)
-
-			actualEvents := getEventsFromChannel(ch)
-			if tc.expectEvent {
-				assert.NotEmpty(t, actualEvents, "Expected events to be emitted")
-				// We expect at least a PodSync event since pod state didn't change in test setup
-				hasPodSync := false
-				for _, e := range actualEvents {
-					if e.ID == podID && e.Type == PodSync {
-						hasPodSync = true
-						break
-					}
-				}
-				assert.True(t, hasPodSync, "Expected PodSync event for pod")
-			} else {
-				assert.Empty(t, actualEvents, "Expected no events to be emitted")
-			}
-
-			if tc.expectStatus {
-				actualStatus, actualErr := pleg.cache.Get(podID)
-				assert.Equal(t, expectedStatus, actualStatus)
-				assert.Equal(t, tc.updateCacheError, actualErr)
-			} else if tc.podDeleted {
-				actualStatus, _ := pleg.cache.Get(podID)
-				// If deleted, Get returns an empty status with the ID
-				assert.Equal(t, &kubecontainer.PodStatus{ID: podID}, actualStatus)
-			}
-		})
+	badStatus := &kubecontainer.PodStatus{
+		ID:                podID,
+		ContainerStatuses: []*kubecontainer.Status{},
 	}
+	runtimeMock.EXPECT().GetPodStatus(podID, "", "").Return(badStatus, errors.New("inspection error")).Times(1)
+
+	pleg.relist()
+	actualEvents = getEventsFromChannel(ch)
+	actualStatus, actualErr = pleg.cache.Get(podID)
+	assert.Equal(t, badStatus, actualStatus)
+	assert.Equal(t, errors.New("inspection error"), actualErr)
+	assert.Exactly(t, []*PodLifecycleEvent{}, actualEvents)
+
+	// listing 3 - pretend the transient container has now disappeared, leaving just the infra
+	// container. Make sure the pod is reinspected for its status and the cache is updated.
+	runtimeMock.EXPECT().GetPods(true).Return(pods, nil).Times(1)
+	runtimeMock.EXPECT().GetPodStatus(podID, "", "").Return(goodStatus, nil).Times(1)
+
+	pleg.relist()
+	actualEvents = getEventsFromChannel(ch)
+	actualStatus, actualErr = pleg.cache.Get(podID)
+	assert.Equal(t, goodStatus, actualStatus)
+	assert.Equal(t, nil, actualErr)
+	// no events are expected because relist #1 set the old pod record which has the infra container
+	// running. relist #2 had the inspection error and therefore didn't modify either old or new.
+	// relist #3 forced the reinspection of the pod to retrieve its status, but because the list of
+	// containers was the same as relist #1, nothing "changed", so there are no new events.
+	assert.Exactly(t, []*PodLifecycleEvent{}, actualEvents)
 }
 
 // Test detecting sandbox state changes.
@@ -647,7 +546,7 @@ func TestRelistingWithSandboxes(t *testing.T) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	// Report every running/exited container if we see them for the first time.
 	expected := []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerStarted, Data: "c2"},
@@ -659,7 +558,7 @@ func TestRelistingWithSandboxes(t *testing.T) {
 
 	// The second relist should not send out any event because no container has
 	// changed.
-	pleg.Relist()
+	pleg.relist()
 	verifyEvents(t, expected, actual)
 
 	runtime.AllPodList = []*containertest.FakePod{
@@ -677,7 +576,7 @@ func TestRelistingWithSandboxes(t *testing.T) {
 			},
 		}},
 	}
-	pleg.Relist()
+	pleg.relist()
 	// Only report containers that transitioned to running or exited status.
 	expected = []*PodLifecycleEvent{
 		{ID: "1234", Type: ContainerRemoved, Data: "c1"},
@@ -692,7 +591,6 @@ func TestRelistingWithSandboxes(t *testing.T) {
 }
 
 func TestRelistIPChange(t *testing.T) {
-	ctx := context.Background()
 	testCases := []struct {
 		name   string
 		podID  string
@@ -710,8 +608,11 @@ func TestRelistIPChange(t *testing.T) {
 		},
 	}
 
+	mockCtrl := gomock.NewController(t)
+	defer mockCtrl.Finish()
+
 	for _, tc := range testCases {
-		runtimeMock := containertest.NewMockRuntime(t)
+		runtimeMock := containertest.NewMockRuntime(mockCtrl)
 
 		pleg := newTestGenericPLEGWithRuntimeMock(runtimeMock)
 		ch := pleg.Watch()
@@ -730,14 +631,14 @@ func TestRelistIPChange(t *testing.T) {
 		}
 		event := &PodLifecycleEvent{ID: pod.ID, Type: ContainerStarted, Data: container.ID.ID}
 
-		runtimeMock.EXPECT().GetPods(ctx, true).Return([]*kubecontainer.Pod{pod}, nil).Times(1)
-		runtimeMock.EXPECT().GetPodStatus(ctx, pod).Return(status, nil).Times(1)
+		runtimeMock.EXPECT().GetPods(true).Return([]*kubecontainer.Pod{pod}, nil).Times(1)
+		runtimeMock.EXPECT().GetPodStatus(pod.ID, "", "").Return(status, nil).Times(1)
 
-		pleg.Relist()
+		pleg.relist()
 		actualEvents := getEventsFromChannel(ch)
 		actualStatus, actualErr := pleg.cache.Get(pod.ID)
 		assert.Equal(t, status, actualStatus, tc.name)
-		assert.NoError(t, actualErr, tc.name)
+		assert.Nil(t, actualErr, tc.name)
 		assert.Exactly(t, []*PodLifecycleEvent{event}, actualEvents)
 
 		// Clear the IP address and mark the container terminated
@@ -751,10 +652,10 @@ func TestRelistIPChange(t *testing.T) {
 			ContainerStatuses: []*kubecontainer.Status{{ID: container.ID, State: kubecontainer.ContainerStateExited}},
 		}
 		event = &PodLifecycleEvent{ID: pod.ID, Type: ContainerDied, Data: container.ID.ID}
-		runtimeMock.EXPECT().GetPods(ctx, true).Return([]*kubecontainer.Pod{pod}, nil).Times(1)
-		runtimeMock.EXPECT().GetPodStatus(ctx, pod).Return(status, nil).Times(1)
+		runtimeMock.EXPECT().GetPods(true).Return([]*kubecontainer.Pod{pod}, nil).Times(1)
+		runtimeMock.EXPECT().GetPodStatus(pod.ID, "", "").Return(status, nil).Times(1)
 
-		pleg.Relist()
+		pleg.relist()
 		actualEvents = getEventsFromChannel(ch)
 		actualStatus, actualErr = pleg.cache.Get(pod.ID)
 		// Must copy status to compare since its pointer gets passed through all
@@ -762,7 +663,7 @@ func TestRelistIPChange(t *testing.T) {
 		statusCopy := *status
 		statusCopy.IPs = tc.podIPs
 		assert.Equal(t, &statusCopy, actualStatus, tc.name)
-		require.NoError(t, actualErr, tc.name)
+		assert.Nil(t, actualErr, tc.name)
 		assert.Exactly(t, []*PodLifecycleEvent{event}, actualEvents)
 	}
 }
@@ -798,7 +699,7 @@ func TestRunningPodAndContainerCount(t *testing.T) {
 		}},
 	}
 
-	pleg.Relist()
+	pleg.relist()
 
 	tests := []struct {
 		name        string
@@ -834,147 +735,5 @@ kubelet_running_pods 2
 				t.Fatal(err)
 			}
 		})
-	}
-}
-
-func TestWorkerLoop(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, features.PLEGOnDemandRelist, true)
-	synctest.Test(t, func(t *testing.T) {
-		runtimeMock := containertest.NewMockRuntime(t)
-		cache := kubecontainer.NewCache()
-		pleg := NewGenericPLEG(
-			ktesting.NewLogger(t, ktesting.DefaultConfig),
-			runtimeMock,
-			make(chan *PodLifecycleEvent, 100),
-			&RelistDuration{RelistPeriod: 2 * time.Second},
-			cache,
-			clock.RealClock{},
-		).(*GenericPLEG)
-
-		pod1 := &kubecontainer.Pod{ID: "pod1", Name: "pod1", Containers: []*kubecontainer.Container{{ID: kubecontainer.ContainerID{Type: "test", ID: "c1"}, State: kubecontainer.ContainerStateRunning}}}
-		pod2 := &kubecontainer.Pod{ID: "pod2", Name: "pod2", Containers: []*kubecontainer.Container{{ID: kubecontainer.ContainerID{Type: "test", ID: "c2"}, State: kubecontainer.ContainerStateRunning}}}
-
-		var call *mock.Call // Used to assert order of mock calls.
-
-		startTime := time.Now()
-		pleg.globalRelistTimer = pleg.clock.NewTimer(2 * time.Second)
-
-		// pod1 and pod2 requests should initially be blocked.
-		p1res := getNewerThanAsync(t, cache, pod1.ID, startTime)
-		requireBlocked(t, p1res)
-		p2res := getNewerThanAsync(t, cache, pod2.ID, startTime)
-		requireBlocked(t, p2res)
-
-		t.Log("Test single-pod relist (no reinspect)")
-		pleg.RequestRelist(pod1.ID)
-
-		mctx := context.Background()
-		call = runtimeMock.EXPECT().GetPod(mctx, pod1.ID).RunAndReturn(func(ctx context.Context, uid types.UID) (*kubecontainer.Pod, error) {
-			assert.Equal(t, pod1.ID, uid)
-			pod1.Timestamp = time.Now()
-			return pod1, nil
-		}).Once()
-		call = runtimeMock.EXPECT().GetPodStatus(mctx, pod1).RunAndReturn(func(_ context.Context, pod *kubecontainer.Pod) (*kubecontainer.PodStatus, error) {
-			assert.Equal(t, pod1, pod)
-			return &kubecontainer.PodStatus{ID: pod1.ID, TimeStamp: time.Now()}, nil
-		}).NotBefore(call).Once()
-
-		pleg.workerLoopIteration()
-
-		p1Status := requireUnblocked(t, p1res) // pod1 is now unblocked
-		assert.Equal(t, pod1.ID, p1Status.ID)
-		assert.Equal(t, time.Now(), p1Status.TimeStamp)
-		requireBlocked(t, p2res) // pod2 is still blocked
-
-		p1NewRes := getNewerThanAsync(t, cache, pod1.ID, startTime.Add(2*time.Second))
-		requireBlocked(t, p1NewRes)
-
-		t.Log("Test triggering both global relist and pod2 relist to ensure the global relist gets priority.")
-		pleg.RequestRelist(pod2.ID)
-		time.Sleep(2 * time.Second)
-
-		call = runtimeMock.EXPECT().GetPods(mctx, true).RunAndReturn(func(_ context.Context, _ bool) ([]*kubecontainer.Pod, error) {
-			pod1.Timestamp = time.Now()
-			pod2.Timestamp = time.Now()
-			return []*kubecontainer.Pod{pod1, pod2}, nil
-		}).NotBefore(call).Once()
-		call = runtimeMock.EXPECT().GetPodStatus(mctx, pod2).RunAndReturn(func(_ context.Context, pod *kubecontainer.Pod) (*kubecontainer.PodStatus, error) {
-			assert.Equal(t, pod2, pod)
-			return &kubecontainer.PodStatus{ID: pod2.ID, TimeStamp: time.Now()}, nil
-		}).NotBefore(call).Once()
-
-		pleg.workerLoopIteration()
-
-		// The global relist should have unblocked p2res and p1NewRes.
-		p2Status := requireUnblocked(t, p2res)
-		assert.Equal(t, pod2.ID, p2Status.ID)
-		p1NewStatus := requireUnblocked(t, p1NewRes)
-		assert.Equal(t, p1Status, p1NewStatus) // Status timestamp should be unchanged
-
-		// The pod2 relist request should NOT trigger a relist, since it was made before the global
-		// relist occurred. Drain it from the channel to verify (the mock will trigger an error if GetPod is called for it).
-		pleg.workerLoopIteration()
-
-		t.Log("Test reinspection")
-		p1ReinpsectRes := getNewerThanAsync(t, cache, pod1.ID, time.Now())
-		requireBlocked(t, p1ReinpsectRes)
-
-		// Queue up the next test case: reinspection of pod1.
-		pleg.RequestReinspect(pod1.ID)
-		pleg.RequestRelist(pod1.ID)
-		time.Sleep(2 * time.Second)
-
-		call = runtimeMock.EXPECT().GetPods(mctx, true).RunAndReturn(func(_ context.Context, _ bool) ([]*kubecontainer.Pod, error) {
-			pod1.Timestamp = time.Now()
-			pod2.Timestamp = time.Now()
-			return []*kubecontainer.Pod{pod1, pod2}, nil
-		}).NotBefore(call).Once()
-		runtimeMock.EXPECT().GetPodStatus(mctx, pod1).RunAndReturn(func(_ context.Context, pod *kubecontainer.Pod) (*kubecontainer.PodStatus, error) {
-			assert.Equal(t, pod1, pod)
-			return &kubecontainer.PodStatus{ID: pod1.ID, TimeStamp: time.Now()}, nil
-		}).NotBefore(call).Once()
-
-		pleg.workerLoopIteration()
-
-		p1ReinspectStatus := requireUnblocked(t, p1ReinpsectRes)
-		assert.Equal(t, pod1.ID, p1ReinspectStatus.ID)
-		assert.Equal(t, time.Now(), p1ReinspectStatus.TimeStamp) // Status timestamp should be updated.
-
-		// The pod1 relist request should NOT trigger a relist, since it was made before the global
-		// relist occurred. Drain it from the channel to verify (the mock will trigger an error if GetPod is called for it).
-		pleg.workerLoopIteration()
-	})
-}
-
-func getNewerThanAsync(t *testing.T, cache kubecontainer.ROCache, podID types.UID, minTime time.Time) <-chan *kubecontainer.PodStatus {
-	resCh := make(chan *kubecontainer.PodStatus, 1)
-	go func() {
-		s, err := cache.GetNewerThan(podID, minTime)
-		assert.NoError(t, err)
-		resCh <- s
-	}()
-	return resCh
-}
-
-func requireBlocked[T any](t *testing.T, ch <-chan T) {
-	t.Helper()
-	synctest.Wait()
-	select {
-	case r := <-ch:
-		t.Fatalf("Receive should have blocked, but got: %v", r)
-	default:
-		// OK.
-	}
-}
-
-func requireUnblocked[T any](t *testing.T, ch <-chan T) (received T) {
-	t.Helper()
-	synctest.Wait()
-	select {
-	case r := <-ch:
-		return r
-	default:
-		t.Fatal("Receive should not have been blocked")
-		return
 	}
 }

@@ -33,11 +33,11 @@ func TestPolicySingleNumaNodeCanAdmitPodResult(t *testing.T) {
 			expected: false,
 		},
 	}
-	numaInfo := commonNUMAInfoTwoNodes()
 
 	for _, tc := range tcases {
-		policy := singleNumaNodePolicy{numaInfo: numaInfo, opts: PolicyOptions{}}
-		result := policy.canAdmitPodResult(&tc.hint)
+		numaNodes := []int{0, 1}
+		policy := NewSingleNumaNodePolicy(numaNodes)
+		result := policy.(*singleNumaNodePolicy).canAdmitPodResult(&tc.hint)
 
 		if result != tc.expected {
 			t.Errorf("Expected result to be %t, got %t", tc.expected, result)
@@ -156,11 +156,11 @@ func TestPolicySingleNumaNodeFilterHints(t *testing.T) {
 }
 
 func TestPolicySingleNumaNodeMerge(t *testing.T) {
-	numaInfo := commonNUMAInfoFourNodes()
-	policy := singleNumaNodePolicy{numaInfo: numaInfo, opts: PolicyOptions{}}
+	numaNodes := []int{0, 1, 2, 3}
+	policy := NewSingleNumaNodePolicy(numaNodes)
 
-	tcases := commonPolicyMergeTestCases(numaInfo.Nodes)
-	tcases = append(tcases, policy.mergeTestCases(numaInfo.Nodes)...)
+	tcases := commonPolicyMergeTestCases(numaNodes)
+	tcases = append(tcases, policy.(*singleNumaNodePolicy).mergeTestCases(numaNodes)...)
 
-	testPolicyMerge(&policy, tcases, t)
+	testPolicyMerge(policy, tcases, t)
 }

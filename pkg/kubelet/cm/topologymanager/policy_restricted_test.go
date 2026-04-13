@@ -30,9 +30,8 @@ func TestPolicyRestrictedName(t *testing.T) {
 			expected: "restricted",
 		},
 	}
-	numaInfo := commonNUMAInfoTwoNodes()
 	for _, tc := range tcases {
-		policy := &restrictedPolicy{bestEffortPolicy{numaInfo: numaInfo, opts: PolicyOptions{}}}
+		policy := NewRestrictedPolicy([]int{0, 1})
 		if policy.Name() != tc.expected {
 			t.Errorf("Expected Policy Name to be %s, got %s", tc.expected, policy.Name())
 		}
@@ -58,9 +57,9 @@ func TestPolicyRestrictedCanAdmitPodResult(t *testing.T) {
 	}
 
 	for _, tc := range tcases {
-		numaInfo := commonNUMAInfoTwoNodes()
-		policy := &restrictedPolicy{bestEffortPolicy{numaInfo: numaInfo}}
-		result := policy.canAdmitPodResult(&tc.hint)
+		numaNodes := []int{0, 1}
+		policy := NewRestrictedPolicy(numaNodes)
+		result := policy.(*restrictedPolicy).canAdmitPodResult(&tc.hint)
 
 		if result != tc.expected {
 			t.Errorf("Expected result to be %t, got %t", tc.expected, result)
@@ -69,23 +68,11 @@ func TestPolicyRestrictedCanAdmitPodResult(t *testing.T) {
 }
 
 func TestPolicyRestrictedMerge(t *testing.T) {
-	numaInfo := commonNUMAInfoFourNodes()
-	policy := &restrictedPolicy{bestEffortPolicy{numaInfo: numaInfo}}
+	numaNodes := []int{0, 1, 2, 3}
+	policy := NewRestrictedPolicy(numaNodes)
 
-	tcases := commonPolicyMergeTestCases(numaInfo.Nodes)
-	tcases = append(tcases, policy.mergeTestCases(numaInfo.Nodes)...)
-	tcases = append(tcases, policy.mergeTestCasesNoPolicies(numaInfo.Nodes)...)
-
-	testPolicyMerge(policy, tcases, t)
-}
-
-func TestPolicyRestrictedMergeClosestNUMA(t *testing.T) {
-	numaInfo := commonNUMAInfoEightNodes()
-	policy := &restrictedPolicy{bestEffortPolicy{numaInfo: numaInfo, opts: PolicyOptions{PreferClosestNUMA: true}}}
-
-	tcases := commonPolicyMergeTestCases(numaInfo.Nodes)
-	tcases = append(tcases, policy.mergeTestCases(numaInfo.Nodes)...)
-	tcases = append(tcases, policy.mergeTestCasesClosestNUMA(numaInfo.Nodes)...)
+	tcases := commonPolicyMergeTestCases(numaNodes)
+	tcases = append(tcases, policy.(*restrictedPolicy).mergeTestCases(numaNodes)...)
 
 	testPolicyMerge(policy, tcases, t)
 }

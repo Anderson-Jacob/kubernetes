@@ -28,14 +28,13 @@ import (
 var baseLabelsNames = []string{"machine_id", "system_uuid", "boot_id"}
 
 const (
-	prometheusModeLabelName       = "mode"
-	prometheusTypeLabelName       = "type"
-	prometheusLevelLabelName      = "level"
-	prometheusNodeLabelName       = "node_id"
-	prometheusCoreLabelName       = "core_id"
-	prometheusThreadLabelName     = "thread_id"
-	prometheusPageSizeLabelName   = "page_size"
-	prometheusTargetNodeLabelName = "target_node_id"
+	prometheusModeLabelName     = "mode"
+	prometheusTypeLabelName     = "type"
+	prometheusLevelLabelName    = "level"
+	prometheusNodeLabelName     = "node_id"
+	prometheusCoreLabelName     = "core_id"
+	prometheusThreadLabelName   = "thread_id"
+	prometheusPageSizeLabelName = "page_size"
 
 	nvmMemoryMode    = "memory_mode"
 	nvmAppDirectMode = "app_direct_mode"
@@ -104,35 +103,11 @@ func NewPrometheusMachineCollector(i infoProvider, includedMetrics container.Met
 				},
 			},
 			{
-				name:      "machine_cpu_books",
-				help:      "Number of CPU books.",
-				valueType: prometheus.GaugeValue,
-				getValues: func(machineInfo *info.MachineInfo) metricValues {
-					return metricValues{{value: float64(machineInfo.NumBooks), timestamp: machineInfo.Timestamp}}
-				},
-			},
-			{
-				name:      "machine_cpu_drawers",
-				help:      "Number of CPU drawers.",
-				valueType: prometheus.GaugeValue,
-				getValues: func(machineInfo *info.MachineInfo) metricValues {
-					return metricValues{{value: float64(machineInfo.NumDrawers), timestamp: machineInfo.Timestamp}}
-				},
-			},
-			{
 				name:      "machine_memory_bytes",
 				help:      "Amount of memory installed on the machine.",
 				valueType: prometheus.GaugeValue,
 				getValues: func(machineInfo *info.MachineInfo) metricValues {
 					return metricValues{{value: float64(machineInfo.MemoryCapacity), timestamp: machineInfo.Timestamp}}
-				},
-			},
-			{
-				name:      "machine_swap_bytes",
-				help:      "Amount of swap memory available on the machine.",
-				valueType: prometheus.GaugeValue,
-				getValues: func(machineInfo *info.MachineInfo) metricValues {
-					return metricValues{{value: float64(machineInfo.SwapCapacity), timestamp: machineInfo.Timestamp}}
 				},
 			},
 			{
@@ -214,15 +189,6 @@ func NewPrometheusMachineCollector(i infoProvider, includedMetrics container.Met
 				extraLabels: []string{prometheusNodeLabelName, prometheusPageSizeLabelName},
 				getValues: func(machineInfo *info.MachineInfo) metricValues {
 					return getHugePagesCount(machineInfo)
-				},
-			},
-			{
-				name:        "machine_node_distance",
-				help:        "Distance between NUMA node and target NUMA node.",
-				valueType:   prometheus.GaugeValue,
-				extraLabels: []string{prometheusNodeLabelName, prometheusTargetNodeLabelName},
-				getValues: func(machineInfo *info.MachineInfo) metricValues {
-					return getDistance(machineInfo)
 				},
 			},
 		}...)
@@ -384,22 +350,6 @@ func getCaches(machineInfo *info.MachineInfo) metricValues {
 				metricValue{
 					value:     float64(cache.Size),
 					labels:    []string{nodeID, emptyLabelValue, cache.Type, strconv.Itoa(cache.Level)},
-					timestamp: machineInfo.Timestamp,
-				})
-		}
-	}
-	return mValues
-}
-
-func getDistance(machineInfo *info.MachineInfo) metricValues {
-	mValues := make(metricValues, 0, len(machineInfo.Topology)^2)
-	for _, node := range machineInfo.Topology {
-		nodeID := strconv.Itoa(node.Id)
-		for i, target := range node.Distances {
-			mValues = append(mValues,
-				metricValue{
-					value:     float64(target),
-					labels:    []string{nodeID, strconv.Itoa(i)},
 					timestamp: machineInfo.Timestamp,
 				})
 		}

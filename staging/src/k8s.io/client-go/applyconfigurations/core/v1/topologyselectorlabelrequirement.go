@@ -18,20 +18,14 @@ limitations under the License.
 
 package v1
 
-// TopologySelectorLabelRequirementApplyConfiguration represents a declarative configuration of the TopologySelectorLabelRequirement type for use
+// TopologySelectorLabelRequirementApplyConfiguration represents an declarative configuration of the TopologySelectorLabelRequirement type for use
 // with apply.
-//
-// A topology selector requirement is a selector that matches given label.
-// This is an alpha feature and may change in the future.
 type TopologySelectorLabelRequirementApplyConfiguration struct {
-	// The label key that the selector applies to.
-	Key *string `json:"key,omitempty"`
-	// An array of string values. One value must match the label to be selected.
-	// Each entry in Values is ORed.
+	Key    *string  `json:"key,omitempty"`
 	Values []string `json:"values,omitempty"`
 }
 
-// TopologySelectorLabelRequirementApplyConfiguration constructs a declarative configuration of the TopologySelectorLabelRequirement type for use with
+// TopologySelectorLabelRequirementApplyConfiguration constructs an declarative configuration of the TopologySelectorLabelRequirement type for use with
 // apply.
 func TopologySelectorLabelRequirement() *TopologySelectorLabelRequirementApplyConfiguration {
 	return &TopologySelectorLabelRequirementApplyConfiguration{}

@@ -19,22 +19,19 @@ package cm
 import (
 	"bufio"
 	"fmt"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
 
-	libcontainercgroups "github.com/opencontainers/cgroups"
+	libcontainercgroups "github.com/opencontainers/runc/libcontainer/cgroups"
+
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	resourcehelper "k8s.io/component-helpers/resource"
-	"k8s.io/klog/v2"
+	"k8s.io/kubernetes/pkg/api/v1/resource"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
-	kubeletconfig "k8s.io/kubernetes/pkg/kubelet/apis/config"
 	"k8s.io/kubernetes/pkg/kubelet/cm/util"
 )
 
@@ -53,10 +50,6 @@ const (
 	// defined here:
 	// https://github.com/torvalds/linux/blob/cac03ac368fabff0122853de2422d4e17a32de08/kernel/sched/core.c#L10546
 	MinQuotaPeriod = 1000
-
-	// From the inverse of the conversion in MilliCPUToQuota:
-	// MinQuotaPeriod * MilliCPUToCPU / QuotaPeriod
-	MinMilliCPULimit = 10
 )
 
 // MilliCPUToQuota converts milliCPU to CFS quota and period values.
@@ -124,42 +117,9 @@ func HugePageLimits(resourceList v1.ResourceList) map[int64]int64 {
 }
 
 // ResourceConfigForPod takes the input pod and outputs the cgroup resource config.
-func ResourceConfigForPod(allocatedPod *v1.Pod, enforceCPULimits bool, cpuPeriod uint64, enforceMemoryQoS bool, memoryReservationPolicy kubeletconfig.MemoryReservationPolicy) *ResourceConfig {
-	podLevelResourcesEnabled := utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResources)
+func ResourceConfigForPod(pod *v1.Pod, enforceCPULimits bool, cpuPeriod uint64, enforceMemoryQoS bool) *ResourceConfig {
 	// sum requests and limits.
-	reqs := resourcehelper.PodRequests(allocatedPod, resourcehelper.PodResourcesOptions{
-		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
-		SkipPodLevelResources: !podLevelResourcesEnabled,
-		UseStatusResources:    false,
-	})
-	// track if limits were applied for each resource.
-	memoryLimitsDeclared := true
-	cpuLimitsDeclared := true
-
-	limits := resourcehelper.PodLimits(allocatedPod, resourcehelper.PodResourcesOptions{
-		// SkipPodLevelResources is set to false when PodLevelResources feature is enabled.
-		SkipPodLevelResources: !podLevelResourcesEnabled,
-		ContainerFn: func(res v1.ResourceList, containerType resourcehelper.ContainerType) {
-			if res.Cpu().IsZero() {
-				cpuLimitsDeclared = false
-			}
-			if res.Memory().IsZero() {
-				memoryLimitsDeclared = false
-			}
-		},
-	})
-
-	if podLevelResourcesEnabled && resourcehelper.IsPodLevelResourcesSet(allocatedPod) {
-		if !allocatedPod.Spec.Resources.Limits.Cpu().IsZero() {
-			cpuLimitsDeclared = true
-		}
-
-		if !allocatedPod.Spec.Resources.Limits.Memory().IsZero() {
-			memoryLimitsDeclared = true
-		}
-	}
-	// map hugepage pagesize (bytes) to limits (bytes)
-	hugePageLimits := HugePageLimits(reqs)
+	reqs, limits := resource.PodRequestsAndLimits(pod)
 
 	cpuRequests := int64(0)
 	cpuLimits := int64(0)
@@ -178,50 +138,81 @@ func ResourceConfigForPod(allocatedPod *v1.Pod, enforceCPULimits bool, cpuPeriod
 	cpuShares := MilliCPUToShares(cpuRequests)
 	cpuQuota := MilliCPUToQuota(cpuLimits, int64(cpuPeriod))
 
+	// track if limits were applied for each resource.
+	memoryLimitsDeclared := true
+	cpuLimitsDeclared := true
+	// map hugepage pagesize (bytes) to limits (bytes)
+	hugePageLimits := map[int64]int64{}
+	for _, container := range pod.Spec.Containers {
+		if container.Resources.Limits.Cpu().IsZero() {
+			cpuLimitsDeclared = false
+		}
+		if container.Resources.Limits.Memory().IsZero() {
+			memoryLimitsDeclared = false
+		}
+		containerHugePageLimits := HugePageLimits(container.Resources.Requests)
+		for k, v := range containerHugePageLimits {
+			if value, exists := hugePageLimits[k]; exists {
+				hugePageLimits[k] = value + v
+			} else {
+				hugePageLimits[k] = v
+			}
+		}
+	}
+
+	for _, container := range pod.Spec.InitContainers {
+		if container.Resources.Limits.Cpu().IsZero() {
+			cpuLimitsDeclared = false
+		}
+		if container.Resources.Limits.Memory().IsZero() {
+			memoryLimitsDeclared = false
+		}
+		containerHugePageLimits := HugePageLimits(container.Resources.Requests)
+		for k, v := range containerHugePageLimits {
+			if value, exists := hugePageLimits[k]; !exists || v > value {
+				hugePageLimits[k] = v
+			}
+		}
+	}
+
 	// quota is not capped when cfs quota is disabled
 	if !enforceCPULimits {
 		cpuQuota = int64(-1)
 	}
 
 	// determine the qos class
-	qosClass := v1qos.GetPodQOS(allocatedPod)
+	qosClass := v1qos.GetPodQOS(pod)
 
 	// build the result
 	result := &ResourceConfig{}
 	if qosClass == v1.PodQOSGuaranteed {
-		result.CPUShares = &cpuShares
-		result.CPUQuota = &cpuQuota
-		result.CPUPeriod = &cpuPeriod
+		result.CpuShares = &cpuShares
+		result.CpuQuota = &cpuQuota
+		result.CpuPeriod = &cpuPeriod
 		result.Memory = &memoryLimits
 	} else if qosClass == v1.PodQOSBurstable {
-		result.CPUShares = &cpuShares
+		result.CpuShares = &cpuShares
 		if cpuLimitsDeclared {
-			result.CPUQuota = &cpuQuota
-			result.CPUPeriod = &cpuPeriod
+			result.CpuQuota = &cpuQuota
+			result.CpuPeriod = &cpuPeriod
 		}
 		if memoryLimitsDeclared {
 			result.Memory = &memoryLimits
 		}
 	} else {
 		shares := uint64(MinShares)
-		result.CPUShares = &shares
+		result.CpuShares = &shares
 	}
 	result.HugePageLimit = hugePageLimits
 
-	if enforceMemoryQoS && memoryReservationPolicy == kubeletconfig.TieredReservationMemoryReservationPolicy {
-		memoryRequest := int64(0)
+	if enforceMemoryQoS {
+		memoryMin := int64(0)
 		if request, found := reqs[v1.ResourceMemory]; found {
-			memoryRequest = request.Value()
+			memoryMin = request.Value()
 		}
-		if memoryRequest > 0 {
-			// Guaranteed pods get memory.min (hard protection, kernel never reclaims).
-			// Burstable pods get memory.low (soft protection, kernel prefers not to reclaim).
-			cgroupKey := Cgroup2MemoryLow
-			if qosClass == v1.PodQOSGuaranteed {
-				cgroupKey = Cgroup2MemoryMin
-			}
+		if memoryMin > 0 {
 			result.Unified = map[string]string{
-				cgroupKey: strconv.FormatInt(memoryRequest, 10),
+				MemoryMin: strconv.FormatInt(memoryMin, 10),
 			}
 		}
 	}
@@ -340,64 +331,13 @@ func NodeAllocatableRoot(cgroupRoot string, cgroupsPerQOS bool, cgroupDriver str
 }
 
 // GetKubeletContainer returns the cgroup the kubelet will use
-func GetKubeletContainer(logger klog.Logger, kubeletCgroups string) (string, error) {
+func GetKubeletContainer(kubeletCgroups string) (string, error) {
 	if kubeletCgroups == "" {
-		cont, err := getContainer(logger, os.Getpid())
+		cont, err := getContainer(os.Getpid())
 		if err != nil {
 			return "", err
 		}
 		return cont, nil
 	}
 	return kubeletCgroups, nil
-}
-
-func CPURequestsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
-	var cpuRequest *resource.Quantity
-	if podConfig != nil && *podConfig.CPUShares > 0 {
-		milliCPU := SharesToMilliCPU(int64(*podConfig.CPUShares))
-		if milliCPU > 0 {
-			cpuRequest = resource.NewMilliQuantity(milliCPU, resource.DecimalSI)
-		}
-	}
-
-	return cpuRequest
-}
-
-func CPULimitsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
-	var cpuLimit *resource.Quantity
-
-	if podConfig != nil && *podConfig.CPUPeriod > 0 {
-		milliCPU := QuotaToMilliCPU(*podConfig.CPUQuota, int64(*podConfig.CPUPeriod))
-		if milliCPU > 0 {
-			cpuLimit = resource.NewMilliQuantity(milliCPU, resource.DecimalSI)
-		}
-	}
-
-	return cpuLimit
-}
-
-func MemoryLimitsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
-	var memLimit *resource.Quantity
-
-	if podConfig != nil && *podConfig.Memory > int64(0) {
-		memLimit = resource.NewQuantity(*podConfig.Memory, resource.BinarySI)
-	}
-	return memLimit
-}
-
-// SharesToMilliCPU converts CpuShares (cpu.shares) to milli-CPU value
-func SharesToMilliCPU(shares int64) int64 {
-	milliCPU := int64(0)
-	if shares >= int64(MinShares) {
-		milliCPU = int64(math.Ceil(float64(shares*MilliCPUToCPU) / float64(SharesPerCPU)))
-	}
-	return milliCPU
-}
-
-// QuotaToMilliCPU converts cpu.cfs_quota_us and cpu.cfs_period_us to milli-CPU value
-func QuotaToMilliCPU(quota int64, period int64) int64 {
-	if quota == -1 {
-		return int64(0)
-	}
-	return (quota * MilliCPUToCPU) / period
 }

@@ -66,11 +66,8 @@ func GetSigner(provider string) (ssh.Signer, error) {
 	// support.
 	keyfile := ""
 	switch provider {
-	case "gce", "kubemark":
+	case "gce", "gke", "kubemark":
 		keyfile = os.Getenv("GCE_SSH_KEY")
-		if keyfile == "" {
-			keyfile = os.Getenv("GCE_SSH_PRIVATE_KEY_FILE")
-		}
 		if keyfile == "" {
 			keyfile = "google_compute_engine"
 		}
@@ -86,11 +83,6 @@ func GetSigner(provider string) (ssh.Signer, error) {
 		}
 	case "skeleton":
 		keyfile = os.Getenv("KUBE_SSH_KEY")
-		if keyfile == "" {
-			keyfile = "id_rsa"
-		}
-	case "azure":
-		keyfile = os.Getenv("AZURE_SSH_KEY")
 		if keyfile == "" {
 			keyfile = "id_rsa"
 		}
@@ -111,12 +103,12 @@ func GetSigner(provider string) (ssh.Signer, error) {
 func makePrivateKeySignerFromFile(key string) (ssh.Signer, error) {
 	buffer, err := os.ReadFile(key)
 	if err != nil {
-		return nil, fmt.Errorf("error reading SSH key %s: %w", key, err)
+		return nil, fmt.Errorf("error reading SSH key %s: '%v'", key, err)
 	}
 
 	signer, err := ssh.ParsePrivateKey(buffer)
 	if err != nil {
-		return nil, fmt.Errorf("error parsing SSH key: %w", err)
+		return nil, fmt.Errorf("error parsing SSH key: '%v'", err)
 	}
 
 	return signer, err
@@ -125,9 +117,10 @@ func makePrivateKeySignerFromFile(key string) (ssh.Signer, error) {
 // NodeSSHHosts returns SSH-able host names for all schedulable nodes.
 // If it can't find any external IPs, it falls back to
 // looking for internal IPs. If it can't find an internal IP for every node it
-// returns an error.
-func NodeSSHHosts(ctx context.Context, c clientset.Interface) ([]string, error) {
-	nodelist := waitListSchedulableNodesOrDie(ctx, c)
+// returns an error, though it still returns all hosts that it found in that
+// case.
+func NodeSSHHosts(c clientset.Interface) ([]string, error) {
+	nodelist := waitListSchedulableNodesOrDie(c)
 
 	hosts := nodeAddresses(nodelist, v1.NodeExternalIP)
 	// If  ExternalIPs aren't available for all nodes, try falling back to the InternalIPs.
@@ -135,9 +128,10 @@ func NodeSSHHosts(ctx context.Context, c clientset.Interface) ([]string, error) 
 		framework.Logf("No external IP address on nodes, falling back to internal IPs")
 		hosts = nodeAddresses(nodelist, v1.NodeInternalIP)
 	}
+
+	// Error if neither External nor Internal IPs weren't available for all nodes.
 	if len(hosts) != len(nodelist.Items) {
-		// Something is wrong; all schedulable nodes should have at least one IP.
-		return nil, fmt.Errorf(
+		return hosts, fmt.Errorf(
 			"only found %d IPs on nodes, but found %d nodes. Nodelist: %v",
 			len(hosts), len(nodelist.Items), nodelist)
 	}
@@ -194,20 +188,20 @@ type Result struct {
 // NodeExec execs the given cmd on node via SSH. Note that the nodeName is an sshable name,
 // eg: the name returned by framework.GetMasterHost(). This is also not guaranteed to work across
 // cloud providers since it involves ssh.
-func NodeExec(ctx context.Context, nodeName, cmd, provider string) (Result, error) {
-	return SSH(ctx, cmd, net.JoinHostPort(nodeName, SSHPort), provider)
+func NodeExec(nodeName, cmd, provider string) (Result, error) {
+	return SSH(cmd, net.JoinHostPort(nodeName, SSHPort), provider)
 }
 
 // SSH synchronously SSHs to a node running on provider and runs cmd. If there
 // is no error performing the SSH, the stdout, stderr, and exit code are
 // returned.
-func SSH(ctx context.Context, cmd, host, provider string) (Result, error) {
+func SSH(cmd, host, provider string) (Result, error) {
 	result := Result{Host: host, Cmd: cmd}
 
 	// Get a signer for the provider.
 	signer, err := GetSigner(provider)
 	if err != nil {
-		return result, fmt.Errorf("error getting signer for provider %s: %w", provider, err)
+		return result, fmt.Errorf("error getting signer for provider %s: '%v'", provider, err)
 	}
 
 	// RunSSHCommand will default to Getenv("USER") if user == "", but we're
@@ -218,14 +212,14 @@ func SSH(ctx context.Context, cmd, host, provider string) (Result, error) {
 	}
 
 	if bastion := os.Getenv(sshBastionEnvKey); len(bastion) > 0 {
-		stdout, stderr, code, err := runSSHCommandViaBastion(ctx, cmd, result.User, bastion, host, signer)
+		stdout, stderr, code, err := runSSHCommandViaBastion(cmd, result.User, bastion, host, signer)
 		result.Stdout = stdout
 		result.Stderr = stderr
 		result.Code = code
 		return result, err
 	}
 
-	stdout, stderr, code, err := runSSHCommand(ctx, cmd, result.User, host, signer)
+	stdout, stderr, code, err := runSSHCommand(cmd, result.User, host, signer)
 	result.Stdout = stdout
 	result.Stderr = stderr
 	result.Code = code
@@ -235,7 +229,7 @@ func SSH(ctx context.Context, cmd, host, provider string) (Result, error) {
 
 // runSSHCommandViaBastion returns the stdout, stderr, and exit code from running cmd on
 // host as specific user, along with any SSH-level error.
-func runSSHCommand(ctx context.Context, cmd, user, host string, signer ssh.Signer) (string, string, int, error) {
+func runSSHCommand(cmd, user, host string, signer ssh.Signer) (string, string, int, error) {
 	if user == "" {
 		user = os.Getenv("USER")
 	}
@@ -245,19 +239,23 @@ func runSSHCommand(ctx context.Context, cmd, user, host string, signer ssh.Signe
 		Auth:            []ssh.AuthMethod{ssh.PublicKeys(signer)},
 		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
 	}
-	var client *ssh.Client
-	err := framework.Gomega().Eventually(ctx, func() error {
-		c, err := ssh.Dial("tcp", host, config)
-		client = c
-		return err
-	}).WithPolling(5 * time.Second).WithTimeout(20 * time.Second).Should(gomega.Succeed())
+	client, err := ssh.Dial("tcp", host, config)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("error getting SSH client to %s@%s: %w", user, host, err)
+		err = wait.Poll(5*time.Second, 20*time.Second, func() (bool, error) {
+			fmt.Printf("error dialing %s@%s: '%v', retrying\n", user, host, err)
+			if client, err = ssh.Dial("tcp", host, config); err != nil {
+				return false, nil // retrying, error will be logged above
+			}
+			return true, nil
+		})
+	}
+	if err != nil {
+		return "", "", 0, fmt.Errorf("error getting SSH client to %s@%s: '%v'", user, host, err)
 	}
 	defer client.Close()
 	session, err := client.NewSession()
 	if err != nil {
-		return "", "", 0, fmt.Errorf("error creating session to %s@%s: %w", user, host, err)
+		return "", "", 0, fmt.Errorf("error creating session to %s@%s: '%v'", user, host, err)
 	}
 	defer session.Close()
 
@@ -277,7 +275,7 @@ func runSSHCommand(ctx context.Context, cmd, user, host string, signer ssh.Signe
 		} else {
 			// Some other kind of error happened (e.g. an IOError); consider the
 			// SSH unsuccessful.
-			err = fmt.Errorf("failed running `%s` on %s@%s: %w", cmd, user, host, err)
+			err = fmt.Errorf("failed running `%s` on %s@%s: '%v'", cmd, user, host, err)
 		}
 	}
 	return bout.String(), berr.String(), code, err
@@ -287,7 +285,7 @@ func runSSHCommand(ctx context.Context, cmd, user, host string, signer ssh.Signe
 // host as specific user, along with any SSH-level error. It uses an SSH proxy to connect
 // to bastion, then via that tunnel connects to the remote host. Similar to
 // sshutil.RunSSHCommand but scoped to the needs of the test infrastructure.
-func runSSHCommandViaBastion(ctx context.Context, cmd, user, bastion, host string, signer ssh.Signer) (string, string, int, error) {
+func runSSHCommandViaBastion(cmd, user, bastion, host string, signer ssh.Signer) (string, string, int, error) {
 	// Setup the config, dial the server, and open a session.
 	config := &ssh.ClientConfig{
 		User:            user,
@@ -297,7 +295,7 @@ func runSSHCommandViaBastion(ctx context.Context, cmd, user, bastion, host strin
 	}
 	bastionClient, err := ssh.Dial("tcp", bastion, config)
 	if err != nil {
-		err = wait.PollUntilContextTimeout(ctx, 5*time.Second, 20*time.Second, false, func(ctx context.Context) (bool, error) {
+		err = wait.Poll(5*time.Second, 20*time.Second, func() (bool, error) {
 			fmt.Printf("error dialing %s@%s: '%v', retrying\n", user, bastion, err)
 			if bastionClient, err = ssh.Dial("tcp", bastion, config); err != nil {
 				return false, err
@@ -306,26 +304,26 @@ func runSSHCommandViaBastion(ctx context.Context, cmd, user, bastion, host strin
 		})
 	}
 	if err != nil {
-		return "", "", 0, fmt.Errorf("error getting SSH client to %s@%s: %w", user, bastion, err)
+		return "", "", 0, fmt.Errorf("error getting SSH client to %s@%s: %v", user, bastion, err)
 	}
 	defer bastionClient.Close()
 
 	conn, err := bastionClient.Dial("tcp", host)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("error dialing %s from bastion: %w", host, err)
+		return "", "", 0, fmt.Errorf("error dialing %s from bastion: %v", host, err)
 	}
 	defer conn.Close()
 
 	ncc, chans, reqs, err := ssh.NewClientConn(conn, host, config)
 	if err != nil {
-		return "", "", 0, fmt.Errorf("error creating forwarding connection %s from bastion: %w", host, err)
+		return "", "", 0, fmt.Errorf("error creating forwarding connection %s from bastion: %v", host, err)
 	}
 	client := ssh.NewClient(ncc, chans, reqs)
 	defer client.Close()
 
 	session, err := client.NewSession()
 	if err != nil {
-		return "", "", 0, fmt.Errorf("error creating session to %s@%s from bastion: %w", user, host, err)
+		return "", "", 0, fmt.Errorf("error creating session to %s@%s from bastion: '%v'", user, host, err)
 	}
 	defer session.Close()
 
@@ -345,7 +343,7 @@ func runSSHCommandViaBastion(ctx context.Context, cmd, user, bastion, host strin
 		} else {
 			// Some other kind of error happened (e.g. an IOError); consider the
 			// SSH unsuccessful.
-			err = fmt.Errorf("failed running `%s` on %s@%s: %w", cmd, user, host, err)
+			err = fmt.Errorf("failed running `%s` on %s@%s: '%v'", cmd, user, host, err)
 		}
 	}
 	return bout.String(), berr.String(), code, err
@@ -361,7 +359,7 @@ func LogResult(result Result) {
 }
 
 // IssueSSHCommandWithResult tries to execute a SSH command and returns the execution result
-func IssueSSHCommandWithResult(ctx context.Context, cmd, provider string, node *v1.Node) (*Result, error) {
+func IssueSSHCommandWithResult(cmd, provider string, node *v1.Node) (*Result, error) {
 	framework.Logf("Getting external IP address for %s", node.Name)
 	host := ""
 	for _, a := range node.Status.Addresses {
@@ -386,7 +384,7 @@ func IssueSSHCommandWithResult(ctx context.Context, cmd, provider string, node *
 	}
 
 	framework.Logf("SSH %q on %s(%s)", cmd, node.Name, host)
-	result, err := SSH(ctx, cmd, host, provider)
+	result, err := SSH(cmd, host, provider)
 	LogResult(result)
 
 	if result.Code != 0 || err != nil {
@@ -398,8 +396,8 @@ func IssueSSHCommandWithResult(ctx context.Context, cmd, provider string, node *
 }
 
 // IssueSSHCommand tries to execute a SSH command
-func IssueSSHCommand(ctx context.Context, cmd, provider string, node *v1.Node) error {
-	_, err := IssueSSHCommandWithResult(ctx, cmd, provider, node)
+func IssueSSHCommand(cmd, provider string, node *v1.Node) error {
+	_, err := IssueSSHCommandWithResult(cmd, provider, node)
 	if err != nil {
 		return err
 	}
@@ -421,11 +419,11 @@ func nodeAddresses(nodelist *v1.NodeList, addrType v1.NodeAddressType) []string 
 }
 
 // waitListSchedulableNodes is a wrapper around listing nodes supporting retries.
-func waitListSchedulableNodes(ctx context.Context, c clientset.Interface) (*v1.NodeList, error) {
+func waitListSchedulableNodes(c clientset.Interface) (*v1.NodeList, error) {
 	var nodes *v1.NodeList
 	var err error
-	if wait.PollUntilContextTimeout(ctx, pollNodeInterval, singleCallTimeout, true, func(ctx context.Context) (bool, error) {
-		nodes, err = c.CoreV1().Nodes().List(ctx, metav1.ListOptions{FieldSelector: fields.Set{
+	if wait.PollImmediate(pollNodeInterval, singleCallTimeout, func() (bool, error) {
+		nodes, err = c.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{FieldSelector: fields.Set{
 			"spec.unschedulable": "false",
 		}.AsSelector().String()})
 		if err != nil {
@@ -439,8 +437,8 @@ func waitListSchedulableNodes(ctx context.Context, c clientset.Interface) (*v1.N
 }
 
 // waitListSchedulableNodesOrDie is a wrapper around listing nodes supporting retries.
-func waitListSchedulableNodesOrDie(ctx context.Context, c clientset.Interface) *v1.NodeList {
-	nodes, err := waitListSchedulableNodes(ctx, c)
+func waitListSchedulableNodesOrDie(c clientset.Interface) *v1.NodeList {
+	nodes, err := waitListSchedulableNodes(c)
 	if err != nil {
 		expectNoError(err, "Non-retryable failure or timed out while listing nodes for e2e cluster.")
 	}

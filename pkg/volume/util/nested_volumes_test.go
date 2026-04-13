@@ -17,11 +17,12 @@ limitations under the License.
 package util
 
 import (
+	"io/ioutil"
 	"os"
 	"path/filepath"
 	"testing"
 
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -30,7 +31,7 @@ import (
 type testCases struct {
 	name     string
 	err      bool
-	expected sets.Set[string]
+	expected sets.String
 	volname  string
 	pod      v1.Pod
 }
@@ -45,7 +46,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 		{
 			name:     "Simple Pod",
 			err:      false,
-			expected: sets.New[string](),
+			expected: sets.NewString(),
 			volname:  "vol1",
 			pod: v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -66,7 +67,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 		{
 			name:     "Simple Nested Pod",
 			err:      false,
-			expected: sets.New[string]("nested"),
+			expected: sets.NewString("nested"),
 			volname:  "vol1",
 			pod: v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -88,7 +89,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 		{
 			name:     "Unsorted Nested Pod",
 			err:      false,
-			expected: sets.New[string]("nested", "nested2", "nested-vol", "nested.vol"),
+			expected: sets.NewString("nested", "nested2", "nested-vol", "nested.vol"),
 			volname:  "vol1",
 			pod: v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -117,7 +118,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 		{
 			name:     "Multiple vol1 mounts Pod",
 			err:      false,
-			expected: sets.New[string]("nested", "nested2"),
+			expected: sets.NewString("nested", "nested2"),
 			volname:  "vol1",
 			pod: v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
@@ -143,7 +144,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 			name:     "Big Pod",
 			err:      false,
 			volname:  "vol1",
-			expected: sets.New[string](filepath.Join("sub1", "sub2", "sub3"), filepath.Join("sub1", "sub2", "sub4"), filepath.Join("sub1", "sub2", "sub6"), "sub"),
+			expected: sets.NewString("sub1/sub2/sub3", "sub1/sub2/sub4", "sub1/sub2/sub6", "sub"),
 			pod: v1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
 					Namespace: testNamespace,
@@ -201,7 +202,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 		},
 	}
 	for _, test := range tc {
-		dir, err := os.MkdirTemp("", "TestMakeNestedMountpoints.")
+		dir, err := ioutil.TempDir("", "TestMakeNestedMountpoints.")
 		if err != nil {
 			t.Errorf("Unexpected error trying to create temp directory: %v", err)
 			return
@@ -227,7 +228,7 @@ func TestGetNestedMountpoints(t *testing.T) {
 				continue
 			}
 		}
-		actual := sets.New[string](dirs...)
+		actual := sets.NewString(dirs...)
 		if !test.expected.Equal(actual) {
 			t.Errorf("%v: unexpected nested directories created:\nexpected: %v\n     got: %v", test.name, test.expected, actual)
 		}

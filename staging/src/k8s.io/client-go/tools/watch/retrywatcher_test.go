@@ -26,18 +26,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
+	"github.com/davecgh/go-spew/spew"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
-	"k8s.io/utils/dump"
 )
 
 func init() {
@@ -55,7 +54,7 @@ func (o testObject) GetObjectKind() schema.ObjectKind { return schema.EmptyObjec
 func (o testObject) DeepCopyObject() runtime.Object   { return o }
 func (o testObject) GetResourceVersion() string       { return o.resourceVersion }
 
-func withCounter(w cache.Watcher) (*uint32, cache.WatcherWithContext) {
+func withCounter(w cache.Watcher) (*uint32, cache.Watcher) {
 	var counter uint32
 	return &counter, &cache.ListWatch{
 		WatchFunc: func(options metav1.ListOptions) (watch.Interface, error) {
@@ -290,42 +289,6 @@ func TestRetryWatcher(t *testing.T) {
 			},
 		},
 		{
-			name:      "fails on Forbidden",
-			initialRV: "5",
-			watchClient: &cache.ListWatch{
-				WatchFunc: func() func(options metav1.ListOptions) (watch.Interface, error) {
-					return func(options metav1.ListOptions) (watch.Interface, error) {
-						return nil, apierrors.NewForbidden(schema.GroupResource{}, "", errors.New("unknown"))
-					}
-				}(),
-			},
-			watchCount: 1,
-			expected: []watch.Event{
-				{
-					Type:   watch.Error,
-					Object: &apierrors.NewForbidden(schema.GroupResource{}, "", errors.New("unknown")).ErrStatus,
-				},
-			},
-		},
-		{
-			name:      "fails on Unauthorized",
-			initialRV: "5",
-			watchClient: &cache.ListWatch{
-				WatchFunc: func() func(options metav1.ListOptions) (watch.Interface, error) {
-					return func(options metav1.ListOptions) (watch.Interface, error) {
-						return nil, apierrors.NewUnauthorized("")
-					}
-				}(),
-			},
-			watchCount: 1,
-			expected: []watch.Event{
-				{
-					Type:   watch.Error,
-					Object: &apierrors.NewUnauthorized("").ErrStatus,
-				},
-			},
-		},
-		{
 			name:      "recovers from timeout error",
 			initialRV: "5",
 			watchClient: &cache.ListWatch{
@@ -548,12 +511,12 @@ func TestRetryWatcher(t *testing.T) {
 	}
 
 	for _, tc := range tt {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
-			_, ctx := ktesting.NewTestContext(t)
 			t.Parallel()
 
 			atomicCounter, watchFunc := withCounter(tc.watchClient)
-			watcher, err := newRetryWatcher(ctx, tc.initialRV, watchFunc, time.Duration(0))
+			watcher, err := newRetryWatcher(tc.initialRV, watchFunc, time.Duration(0))
 			if err != nil {
 				t.Fatalf("failed to create a RetryWatcher: %v", err)
 			}
@@ -567,7 +530,7 @@ func TestRetryWatcher(t *testing.T) {
 			for i := 0; i < len(tc.expected); i++ {
 				event, ok := <-watcher.ResultChan()
 				if !ok {
-					t.Errorf("expected event %s, but channel is closed", dump.Pretty(tc.expected[i]))
+					t.Error(spew.Errorf("expected event %#+v, but channel is closed"), tc.expected[i])
 					break
 				}
 
@@ -581,7 +544,7 @@ func TestRetryWatcher(t *testing.T) {
 			select {
 			case event, ok := <-watcher.ResultChan():
 				if ok {
-					t.Errorf("Unexpected event received after reading all the expected ones: %s", dump.Pretty(event))
+					t.Error(spew.Errorf("Unexpected event received after reading all the expected ones: %#+v", event))
 				}
 			case <-time.After(10 * time.Millisecond):
 				break
@@ -594,14 +557,14 @@ func TestRetryWatcher(t *testing.T) {
 				counter = atomic.LoadUint32(atomicCounter)
 				return counter == tc.watchCount, nil
 			})
-			if wait.Interrupted(err) {
+			if err == wait.ErrWaitTimeout {
 				t.Errorf("expected %d watcher starts, but it has started %d times", tc.watchCount, counter)
 			} else if err != nil {
 				t.Fatal(err)
 			}
 
 			if !reflect.DeepEqual(tc.expected, got) {
-				t.Fatalf("expected %s, got %s;\ndiff: %s", dump.Pretty(tc.expected), dump.Pretty(got), cmp.Diff(tc.expected, got))
+				t.Fatal(spew.Errorf("expected %#+v, got %#+v;\ndiff: %s", tc.expected, got, diff.ObjectReflectDiff(tc.expected, got)))
 			}
 		})
 	}
@@ -622,8 +585,6 @@ func TestRetryWatcherToFinishWithUnreadEvents(t *testing.T) {
 	// Give the watcher a chance to get to sending events (blocking)
 	time.Sleep(10 * time.Millisecond)
 
-	watcher.Stop()
-	// Verify a second stop does not cause a panic
 	watcher.Stop()
 
 	maxTime := time.Second

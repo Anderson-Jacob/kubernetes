@@ -21,53 +21,44 @@ import (
 	"sort"
 	"strings"
 
-	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/klog/v2"
+	"github.com/pkg/errors"
 
-	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	"k8s.io/klog/v2"
 )
 
-// ArgumentsToCommand takes two Arg slices, one with the base arguments and one
-// with optional override arguments. In the return list, base arguments will precede
-// override arguments. If an argument is present in the overrides, it will cause
-// all instances of the same argument in the base list to be discarded, leaving
-// only the instances of this argument in the overrides to be applied.
-func ArgumentsToCommand(base, overrides []kubeadmapi.Arg) []string {
-	// Sort only the base.
-	sortArgsSlice(&base)
+// BuildArgumentListFromMap takes two string-string maps, one with the base arguments and one
+// with optional override arguments. In the return list override arguments will precede base
+// arguments
+func BuildArgumentListFromMap(baseArguments map[string]string, overrideArguments map[string]string) []string {
+	var command []string
+	var keys []string
 
-	// Collect all overrides in a set.
-	overrideArgs := sets.New[string]()
-	for _, arg := range overrides {
-		overrideArgs.Insert(arg.Name)
+	argsMap := make(map[string]string)
+
+	for k, v := range baseArguments {
+		argsMap[k] = v
 	}
 
-	// Append only the base args that do not have overrides.
-	args := make([]kubeadmapi.Arg, 0, len(base)+len(overrides))
-	for _, arg := range base {
-		if !overrideArgs.Has(arg.Name) {
-			args = append(args, arg)
-		}
+	for k, v := range overrideArguments {
+		argsMap[k] = v
 	}
 
-	// Append the overrides.
-	args = append(args, overrides...)
+	for k := range argsMap {
+		keys = append(keys, k)
+	}
 
-	command := make([]string, len(args))
-	for i, arg := range args {
-		command[i] = fmt.Sprintf("--%s=%s", arg.Name, arg.Value)
+	sort.Strings(keys)
+	for _, k := range keys {
+		command = append(command, fmt.Sprintf("--%s=%s", k, argsMap[k]))
 	}
 
 	return command
 }
 
-// ArgumentsFromCommand parses a CLI command in the form "--foo=bar" to an Arg slice.
-// This function's primary purpose is to parse the kubeadm-flags.env file, but can remain unused
-// for some releases.
-func ArgumentsFromCommand(command []string) []kubeadmapi.Arg {
-	args := []kubeadmapi.Arg{}
-	for i, arg := range command {
+// ParseArgumentListToMap parses a CLI argument list in the form "--foo=bar" to a string-string map
+func ParseArgumentListToMap(arguments []string) map[string]string {
+	resultingMap := map[string]string{}
+	for i, arg := range arguments {
 		key, val, err := parseArgument(arg)
 
 		// Ignore if the first argument doesn't satisfy the criteria, it's most often the binary name
@@ -79,12 +70,24 @@ func ArgumentsFromCommand(command []string) []kubeadmapi.Arg {
 			continue
 		}
 
-		args = append(args, kubeadmapi.Arg{Name: key, Value: val})
+		resultingMap[key] = val
 	}
+	return resultingMap
+}
 
-	sortArgsSlice(&args)
+// ReplaceArgument gets a command list; converts it to a map for easier modification, runs the provided function that
+// returns a new modified map, and then converts the map back to a command string slice
+func ReplaceArgument(command []string, argMutateFunc func(map[string]string) map[string]string) []string {
+	argMap := ParseArgumentListToMap(command)
 
-	return args
+	// Save the first command (the executable) if we're sure it's not an argument (i.e. no --)
+	var newCommand []string
+	if len(command) > 0 && !strings.HasPrefix(command[0], "--") {
+		newCommand = append(newCommand, command[0])
+	}
+	newArgMap := argMutateFunc(argMap)
+	newCommand = append(newCommand, BuildArgumentListFromMap(newArgMap, map[string]string{})...)
+	return newCommand
 }
 
 // parseArgument parses the argument "--foo=bar" to "foo" and "bar"
@@ -109,15 +112,4 @@ func parseArgument(arg string) (string, string, error) {
 	}
 
 	return keyvalSlice[0], keyvalSlice[1], nil
-}
-
-// sortArgsSlice sorts a slice of Args alpha-numerically.
-func sortArgsSlice(argsPtr *[]kubeadmapi.Arg) {
-	args := *argsPtr
-	sort.Slice(args, func(i, j int) bool {
-		if args[i].Name == args[j].Name {
-			return args[i].Value < args[j].Value
-		}
-		return args[i].Name < args[j].Name
-	})
 }

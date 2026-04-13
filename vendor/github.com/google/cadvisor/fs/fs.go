@@ -13,15 +13,17 @@
 // limitations under the License.
 
 //go:build linux
+// +build linux
 
 // Provides Filesystem Stats
 package fs
 
 import (
 	"bufio"
-	"errors"
 	"fmt"
+	"io/ioutil"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -29,9 +31,11 @@ import (
 	"strings"
 	"syscall"
 
+	zfs "github.com/mistifyio/go-zfs"
 	mount "github.com/moby/sys/mountinfo"
 
 	"github.com/google/cadvisor/devicemapper"
+	"github.com/google/cadvisor/utils"
 
 	"k8s.io/klog/v2"
 )
@@ -40,7 +44,6 @@ const (
 	LabelSystemRoot          = "root"
 	LabelDockerImages        = "docker-images"
 	LabelCrioImages          = "crio-images"
-	LabelCrioContainers      = "crio-containers"
 	DriverStatusPoolName     = "Pool Name"
 	DriverStatusDataLoopFile = "Data loop file"
 )
@@ -143,7 +146,7 @@ func getFsUUIDToDeviceNameMap() (map[string]string, error) {
 		return make(map[string]string), nil
 	}
 
-	files, err := os.ReadDir(dir)
+	files, err := ioutil.ReadDir(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -168,21 +171,28 @@ func getFsUUIDToDeviceNameMap() (map[string]string, error) {
 func processMounts(mounts []*mount.Info, excludedMountpointPrefixes []string) map[string]partition {
 	partitions := make(map[string]partition)
 
+	supportedFsType := map[string]bool{
+		// all ext and nfs systems are checked through prefix
+		// because there are a number of families (e.g., ext3, ext4, nfs3, nfs4...)
+		"btrfs":   true,
+		"overlay": true,
+		"tmpfs":   true,
+		"xfs":     true,
+		"zfs":     true,
+	}
+
 	for _, mnt := range mounts {
-		// Use plugin system to determine if filesystem is supported
-		plugin := GetPluginForFsType(mnt.FSType)
-		if plugin == nil {
+		if !strings.HasPrefix(mnt.FSType, "ext") && !strings.HasPrefix(mnt.FSType, "nfs") &&
+			!supportedFsType[mnt.FSType] {
 			continue
 		}
-
-		// Avoid bind mounts, but allow tmpfs duplicates (handled by plugin's ProcessMount)
+		// Avoid bind mounts, exclude tmpfs.
 		if _, ok := partitions[mnt.Source]; ok {
 			if mnt.FSType != "tmpfs" {
 				continue
 			}
 		}
 
-		// Check for excluded mountpoint prefixes
 		hasPrefix := false
 		for _, prefix := range excludedMountpointPrefixes {
 			if strings.HasPrefix(mnt.Mountpoint, prefix) {
@@ -194,21 +204,32 @@ func processMounts(mounts []*mount.Info, excludedMountpointPrefixes []string) ma
 			continue
 		}
 
-		// Let plugin process the mount (handles filesystem-specific modifications)
-		include, processedMnt, err := plugin.ProcessMount(mnt)
-		if err != nil {
-			klog.Warningf("error processing mount for %s: %v", mnt.FSType, err)
-			continue
+		// using mountpoint to replace device once fstype it tmpfs
+		if mnt.FSType == "tmpfs" {
+			mnt.Source = mnt.Mountpoint
 		}
-		if !include {
-			continue
+		// btrfs fix: following workaround fixes wrong btrfs Major and Minor Ids reported in /proc/self/mountinfo.
+		// instead of using values from /proc/self/mountinfo we use stat to get Ids from btrfs mount point
+		if mnt.FSType == "btrfs" && mnt.Major == 0 && strings.HasPrefix(mnt.Source, "/dev/") {
+			major, minor, err := getBtrfsMajorMinorIds(mnt)
+			if err != nil {
+				klog.Warningf("%s", err)
+			} else {
+				mnt.Major = major
+				mnt.Minor = minor
+			}
 		}
 
-		partitions[processedMnt.Source] = partition{
-			fsType:     processedMnt.FSType,
-			mountpoint: processedMnt.Mountpoint,
-			major:      uint(processedMnt.Major),
-			minor:      uint(processedMnt.Minor),
+		// overlay fix: Making mount source unique for all overlay mounts, using the mount's major and minor ids.
+		if mnt.FSType == "overlay" {
+			mnt.Source = fmt.Sprintf("%s_%d-%d", mnt.Source, mnt.Major, mnt.Minor)
+		}
+
+		partitions[mnt.Source] = partition{
+			fsType:     mnt.FSType,
+			mountpoint: mnt.Mountpoint,
+			major:      uint(mnt.Major),
+			minor:      uint(mnt.Minor),
 		}
 	}
 
@@ -275,37 +296,14 @@ func (i *RealFsInfo) addDockerImagesLabel(context Context, mounts []*mount.Info)
 }
 
 func (i *RealFsInfo) addCrioImagesLabel(context Context, mounts []*mount.Info) {
-	labelCrioImageOrContainers := LabelCrioContainers
-	// If imagestore is not specified, let's fall back to the original case.
-	// Everything will be stored in crio-images
-	if context.Crio.ImageStore == "" {
-		labelCrioImageOrContainers = LabelCrioImages
-	}
 	if context.Crio.Root != "" {
 		crioPath := context.Crio.Root
 		crioImagePaths := map[string]struct{}{
 			"/": {},
 		}
-		imageOrContainerPath := context.Crio.Driver + "-containers"
-		if context.Crio.ImageStore == "" {
-			// If ImageStore is not specified then we will assume ImageFs is complete separate.
-			// No need to split the image store.
-			imageOrContainerPath = context.Crio.Driver + "-images"
-
+		for _, dir := range []string{"devicemapper", "btrfs", "aufs", "overlay", "zfs"} {
+			crioImagePaths[path.Join(crioPath, dir+"-images")] = struct{}{}
 		}
-		crioImagePaths[path.Join(crioPath, imageOrContainerPath)] = struct{}{}
-		for crioPath != "/" && crioPath != "." {
-			crioImagePaths[crioPath] = struct{}{}
-			crioPath = filepath.Dir(crioPath)
-		}
-		i.updateContainerImagesPath(labelCrioImageOrContainers, mounts, crioImagePaths)
-	}
-	if context.Crio.ImageStore != "" {
-		crioPath := context.Crio.ImageStore
-		crioImagePaths := map[string]struct{}{
-			"/": {},
-		}
-		crioImagePaths[path.Join(crioPath, context.Crio.Driver+"-images")] = struct{}{}
 		for crioPath != "/" && crioPath != "." {
 			crioImagePaths[crioPath] = struct{}{}
 			crioPath = filepath.Dir(crioPath)
@@ -389,112 +387,60 @@ func (i *RealFsInfo) GetFsInfoForPath(mountSet map[string]struct{}) ([]Fs, error
 	if err != nil {
 		return nil, err
 	}
-	// statsCache stores cached filesystem stats by cache key for plugins that implement FsCachingPlugin
-	statsCache := make(map[string]Fs)
 	for device, partition := range i.partitions {
 		_, hasMount := mountSet[partition.mountpoint]
 		_, hasDevice := deviceSet[device]
 		if mountSet == nil || (hasMount && !hasDevice) {
 			var (
-				statsErr error
-				fs       Fs
+				err error
+				fs  Fs
 			)
-
-			// Use plugin system to get filesystem stats
-			plugin := GetPluginForFsType(partition.fsType)
-			if plugin == nil {
-				klog.V(4).Infof("no plugin found for filesystem type: %v", partition.fsType)
-				continue
-			}
-
-			partInfo := PartitionInfo{
-				Mountpoint: partition.mountpoint,
-				Major:      partition.major,
-				Minor:      partition.minor,
-				FsType:     partition.fsType,
-				BlockSize:  partition.blockSize,
-			}
-
-			// Check if plugin supports caching and if we have a cached value
-			var cacheKey string
-			if cachingPlugin, ok := plugin.(FsCachingPlugin); ok {
-				cacheKey = cachingPlugin.CacheKey(partInfo)
-				if cacheKey != "" {
-					if cachedFs, found := statsCache[cacheKey]; found {
-						fs = cachedFs
-						// Skip stats fetching, use cached value
-						deviceSet[device] = struct{}{}
-						fs.DeviceInfo = DeviceInfo{
-							Device: device,
-							Major:  uint(partition.major),
-							Minor:  uint(partition.minor),
-						}
-						if val, ok := diskStatsMap[device]; ok {
-							fs.DiskStats = val
-						} else {
-							for k, v := range diskStatsMap {
-								if v.MajorNum == uint64(partition.major) && v.MinorNum == uint64(partition.minor) {
-									fs.DiskStats = diskStatsMap[k]
-									break
-								}
-							}
-						}
-						filesystems = append(filesystems, fs)
-						continue
-					}
+			switch partition.fsType {
+			case DeviceMapper.String():
+				fs.Capacity, fs.Free, fs.Available, err = getDMStats(device, partition.blockSize)
+				klog.V(5).Infof("got devicemapper fs capacity stats: capacity: %v free: %v available: %v:", fs.Capacity, fs.Free, fs.Available)
+				fs.Type = DeviceMapper
+			case ZFS.String():
+				if _, devzfs := os.Stat("/dev/zfs"); os.IsExist(devzfs) {
+					fs.Capacity, fs.Free, fs.Available, err = getZfstats(device)
+					fs.Type = ZFS
+					break
+				}
+				// if /dev/zfs is not present default to VFS
+				fallthrough
+			default:
+				var inodes, inodesFree uint64
+				if utils.FileExists(partition.mountpoint) {
+					fs.Capacity, fs.Free, fs.Available, inodes, inodesFree, err = getVfsStats(partition.mountpoint)
+					fs.Inodes = &inodes
+					fs.InodesFree = &inodesFree
+					fs.Type = VFS
+				} else {
+					klog.V(4).Infof("unable to determine file system type, partition mountpoint does not exist: %v", partition.mountpoint)
 				}
 			}
-
-			stats, statsErr := plugin.GetStats(device, partInfo)
-			if statsErr != nil {
-				// Handle fallback to VFS for plugins that request it
-				if errors.Is(statsErr, ErrFallbackToVFS) {
-					vfsPlugin := GetPluginForFsType("ext4") // VFS handles ext*
-					if vfsPlugin != nil {
-						stats, statsErr = vfsPlugin.GetStats(device, partInfo)
-					}
-				}
-				if statsErr != nil {
-					klog.V(4).Infof("Stat fs failed for %s. Error: %v", partition.fsType, statsErr)
-					continue
-				}
-			}
-
-			if stats == nil {
-				klog.V(4).Infof("no stats returned for %s at %s", partition.fsType, partition.mountpoint)
-				continue
-			}
-
-			fs.Capacity = stats.Capacity
-			fs.Free = stats.Free
-			fs.Available = stats.Available
-			fs.Inodes = stats.Inodes
-			fs.InodesFree = stats.InodesFree
-			fs.Type = stats.Type
-
-			// Store in cache if plugin supports caching
-			if cacheKey != "" {
-				statsCache[cacheKey] = fs
-			}
-
-			deviceSet[device] = struct{}{}
-			fs.DeviceInfo = DeviceInfo{
-				Device: device,
-				Major:  uint(partition.major),
-				Minor:  uint(partition.minor),
-			}
-
-			if val, ok := diskStatsMap[device]; ok {
-				fs.DiskStats = val
+			if err != nil {
+				klog.V(4).Infof("Stat fs failed. Error: %v", err)
 			} else {
-				for k, v := range diskStatsMap {
-					if v.MajorNum == uint64(partition.major) && v.MinorNum == uint64(partition.minor) {
-						fs.DiskStats = diskStatsMap[k]
-						break
+				deviceSet[device] = struct{}{}
+				fs.DeviceInfo = DeviceInfo{
+					Device: device,
+					Major:  uint(partition.major),
+					Minor:  uint(partition.minor),
+				}
+
+				if val, ok := diskStatsMap[device]; ok {
+					fs.DiskStats = val
+				} else {
+					for k, v := range diskStatsMap {
+						if v.MajorNum == uint64(partition.major) && v.MinorNum == uint64(partition.minor) {
+							fs.DiskStats = diskStatsMap[k]
+							break
+						}
 					}
 				}
+				filesystems = append(filesystems, fs)
 			}
-			filesystems = append(filesystems, fs)
 		}
 	}
 	return filesystems, nil
@@ -670,7 +616,7 @@ func GetDirUsage(dir string) (UsageInfo, error) {
 
 	rootStat, ok := rootInfo.Sys().(*syscall.Stat_t)
 	if !ok {
-		return usage, fmt.Errorf("unsupported fileinfo for getting inode usage of %q", dir)
+		return usage, fmt.Errorf("unsuported fileinfo for getting inode usage of %q", dir)
 	}
 
 	rootDevID := rootStat.Dev
@@ -725,12 +671,25 @@ func (i *RealFsInfo) GetDirUsage(dir string) (UsageInfo, error) {
 	return GetDirUsage(dir)
 }
 
+func getVfsStats(path string) (total uint64, free uint64, avail uint64, inodes uint64, inodesFree uint64, err error) {
+	var s syscall.Statfs_t
+	if err = syscall.Statfs(path, &s); err != nil {
+		return 0, 0, 0, 0, 0, err
+	}
+	total = uint64(s.Frsize) * s.Blocks
+	free = uint64(s.Frsize) * s.Bfree
+	avail = uint64(s.Frsize) * s.Bavail
+	inodes = uint64(s.Files)
+	inodesFree = uint64(s.Ffree)
+	return total, free, avail, inodes, inodesFree, nil
+}
+
 // Devicemapper thin provisioning is detailed at
 // https://www.kernel.org/doc/Documentation/device-mapper/thin-provisioning.txt
 func dockerDMDevice(driverStatus map[string]string, dmsetup devicemapper.DmsetupClient) (string, uint, uint, uint, error) {
 	poolName, ok := driverStatus[DriverStatusPoolName]
 	if !ok || len(poolName) == 0 {
-		return "", 0, 0, 0, fmt.Errorf("could not get dm pool name")
+		return "", 0, 0, 0, fmt.Errorf("Could not get dm pool name")
 	}
 
 	out, err := dmsetup.Table(poolName)
@@ -753,7 +712,7 @@ func parseDMTable(dmTable string) (uint, uint, uint, error) {
 	dmFields := strings.Fields(dmTable)
 
 	if len(dmFields) < 8 {
-		return 0, 0, 0, fmt.Errorf("invalid dmsetup status output: %s", dmTable)
+		return 0, 0, 0, fmt.Errorf("Invalid dmsetup status output: %s", dmTable)
 	}
 
 	major, err := strconv.ParseUint(dmFields[5], 10, 32)
@@ -770,6 +729,56 @@ func parseDMTable(dmTable string) (uint, uint, uint, error) {
 	}
 
 	return uint(major), uint(minor), uint(dataBlkSize), nil
+}
+
+func getDMStats(poolName string, dataBlkSize uint) (uint64, uint64, uint64, error) {
+	out, err := exec.Command("dmsetup", "status", poolName).Output()
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	used, total, err := parseDMStatus(string(out))
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	used *= 512 * uint64(dataBlkSize)
+	total *= 512 * uint64(dataBlkSize)
+	free := total - used
+
+	return total, free, free, nil
+}
+
+func parseDMStatus(dmStatus string) (uint64, uint64, error) {
+	dmStatus = strings.Replace(dmStatus, "/", " ", -1)
+	dmFields := strings.Fields(dmStatus)
+
+	if len(dmFields) < 8 {
+		return 0, 0, fmt.Errorf("Invalid dmsetup status output: %s", dmStatus)
+	}
+
+	used, err := strconv.ParseUint(dmFields[6], 10, 64)
+	if err != nil {
+		return 0, 0, err
+	}
+	total, err := strconv.ParseUint(dmFields[7], 10, 64)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	return used, total, nil
+}
+
+// getZfstats returns ZFS mount stats using zfsutils
+func getZfstats(poolName string) (uint64, uint64, uint64, error) {
+	dataset, err := zfs.GetDataset(poolName)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	total := dataset.Used + dataset.Avail + dataset.Usedbydataset
+
+	return total, dataset.Avail, dataset.Avail, nil
 }
 
 // Get major and minor Ids for a mount point using btrfs as filesystem.

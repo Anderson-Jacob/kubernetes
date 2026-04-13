@@ -48,9 +48,9 @@ type ConditionController struct {
 	crdSynced cache.InformerSynced
 
 	// To allow injection for testing.
-	syncFn func(ctx context.Context, key string) error
+	syncFn func(key string) error
 
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 
 	// last generation this controller updated the condition per CRD name (to avoid two
 	// different version of the apiextensions-apiservers in HA to fight for the right message)
@@ -64,13 +64,10 @@ func NewConditionController(
 	crdClient client.CustomResourceDefinitionsGetter,
 ) *ConditionController {
 	c := &ConditionController{
-		crdClient: crdClient,
-		crdLister: crdInformer.Lister(),
-		crdSynced: crdInformer.Informer().HasSynced,
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "non_structural_schema_condition_controller"},
-		),
+		crdClient:          crdClient,
+		crdLister:          crdInformer.Lister(),
+		crdSynced:          crdInformer.Informer().HasSynced,
+		queue:              workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "non_structural_schema_condition_controller"),
 		lastSeenGeneration: map[string]int64{},
 	}
 
@@ -132,7 +129,7 @@ func calculateCondition(in *apiextensionsv1.CustomResourceDefinition) *apiextens
 	return cond
 }
 
-func (c *ConditionController) sync(ctx context.Context, key string) error {
+func (c *ConditionController) sync(key string) error {
 	inCustomResourceDefinition, err := c.crdLister.Get(key)
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -169,7 +166,7 @@ func (c *ConditionController) sync(ctx context.Context, key string) error {
 		apiextensionshelpers.SetCRDCondition(crd, *cond)
 	}
 
-	_, err = c.crdClient.CustomResourceDefinitions().UpdateStatus(ctx, crd, metav1.UpdateOptions{})
+	_, err = c.crdClient.CustomResourceDefinitions().UpdateStatus(context.TODO(), crd, metav1.UpdateOptions{})
 	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 		// deleted or changed in the meantime, we'll get called again
 		return nil
@@ -188,45 +185,38 @@ func (c *ConditionController) sync(ctx context.Context, key string) error {
 }
 
 // Run starts the controller.
-//
-//logcheck:context // RunWithContext should be used instead of Run in code which supports contextual logging.
 func (c *ConditionController) Run(workers int, stopCh <-chan struct{}) {
-	c.RunWithContext(workers, wait.ContextForChannel(stopCh))
-}
-
-// RunWithContext is a context-aware version of Run.
-func (c *ConditionController) RunWithContext(workers int, ctx context.Context) {
 	defer utilruntime.HandleCrash()
 	defer c.queue.ShutDown()
 
 	klog.Infof("Starting NonStructuralSchemaConditionController")
 	defer klog.Infof("Shutting down NonStructuralSchemaConditionController")
 
-	if !cache.WaitForCacheSync(ctx.Done(), c.crdSynced) {
+	if !cache.WaitForCacheSync(stopCh, c.crdSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		go wait.UntilWithContext(ctx, c.runWorker, time.Second)
+		go wait.Until(c.runWorker, time.Second, stopCh)
 	}
 
-	<-ctx.Done()
+	<-stopCh
 }
 
-func (c *ConditionController) runWorker(ctx context.Context) {
-	for c.processNextWorkItem(ctx) {
+func (c *ConditionController) runWorker() {
+	for c.processNextWorkItem() {
 	}
 }
 
 // processNextWorkItem deals with one key off the queue.  It returns false when it's time to quit.
-func (c *ConditionController) processNextWorkItem(ctx context.Context) bool {
+func (c *ConditionController) processNextWorkItem() bool {
 	key, quit := c.queue.Get()
 	if quit {
 		return false
 	}
 	defer c.queue.Done(key)
 
-	err := c.syncFn(ctx, key)
+	err := c.syncFn(key.(string))
 	if err == nil {
 		c.queue.Forget(key)
 		return true

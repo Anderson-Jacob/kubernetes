@@ -17,15 +17,14 @@ limitations under the License.
 package datapol
 
 import (
-	"crypto/x509"
-	"net/http"
+	"fmt"
 	"reflect"
 )
 
-var (
-	httpHeader      = reflect.TypeOf(http.Header{})
-	httpCookie      = reflect.TypeOf(http.Cookie{})
-	x509Certificate = reflect.TypeOf(x509.Certificate{})
+const (
+	httpHeader      = "net/http.Header"
+	httpCookie      = "net/http.Cookie"
+	x509Certificate = "crypto/x509.Certificate"
 )
 
 // GlobalDatapolicyMapping returns the list of sensitive datatypes are embedded
@@ -35,7 +34,8 @@ func GlobalDatapolicyMapping(v interface{}) []string {
 }
 
 func byType(t reflect.Type) []string {
-	switch t {
+	// Use string representation of the type to prevent taking a depency on the actual type.
+	switch fmt.Sprintf("%s.%s", t.PkgPath(), t.Name()) {
 	case httpHeader:
 		return []string{"password", "token"}
 	case httpCookie:
@@ -45,4 +45,5 @@ func byType(t reflect.Type) []string {
 	default:
 		return nil
 	}
+
 }

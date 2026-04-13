@@ -17,7 +17,6 @@ limitations under the License.
 package node
 
 import (
-	"context"
 	"strings"
 	"time"
 
@@ -31,13 +30,11 @@ import (
 )
 
 const (
-	etcHostsPodName             = "test-pod"
-	etcHostsHostNetworkPodName  = "test-host-network-pod"
-	etcHostsPartialContent      = "# Kubernetes-managed hosts file."
-	etcHostsPathLinux           = "/etc/hosts"
-	etcHostsPathWindows         = `C:\Windows\System32\drivers\etc\hosts`
-	etcHostsOriginalPathLinux   = "/etc/hosts-original"
-	etcHostsOriginalPathWindows = `C:\Windows\System32\drivers\etc\hosts-original`
+	etcHostsPodName            = "test-pod"
+	etcHostsHostNetworkPodName = "test-host-network-pod"
+	etcHostsPartialContent     = "# Kubernetes-managed hosts file."
+	etcHostsPath               = "/etc/hosts"
+	etcHostsOriginalPath       = "/etc/hosts-original"
 )
 
 // KubeletManagedHostConfig defines the types for running managed etc hosts test cases
@@ -49,7 +46,7 @@ type KubeletManagedHostConfig struct {
 
 var _ = SIGDescribe("KubeletManagedEtcHosts", func() {
 	f := framework.NewDefaultFramework("e2e-kubelet-etc-hosts")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 	config := &KubeletManagedHostConfig{
 		f: f,
 	}
@@ -61,10 +58,11 @@ var _ = SIGDescribe("KubeletManagedEtcHosts", func() {
 			1. The Pod with hostNetwork=false MUST have /etc/hosts of containers managed by the Kubelet.
 			2. The Pod with hostNetwork=false but the container mounts /etc/hosts file from the host. The /etc/hosts file MUST not be managed by the Kubelet.
 			3. The Pod with hostNetwork=true , /etc/hosts file MUST not be managed by the Kubelet.
+		This test is marked LinuxOnly since Windows cannot mount individual files in Containers.
 	*/
-	framework.ConformanceIt("should test kubelet managed /etc/hosts file", f.WithNodeConformance(), func(ctx context.Context) {
+	framework.ConformanceIt("should test kubelet managed /etc/hosts file [LinuxOnly] [NodeConformance]", func() {
 		ginkgo.By("Setting up the test")
-		config.setup(ctx)
+		config.setup()
 
 		ginkgo.By("Running the test")
 		config.verifyEtcHosts()
@@ -84,22 +82,22 @@ func (config *KubeletManagedHostConfig) verifyEtcHosts() {
 	assertManagedStatus(config, etcHostsHostNetworkPodName, false, "busybox-2")
 }
 
-func (config *KubeletManagedHostConfig) setup(ctx context.Context) {
+func (config *KubeletManagedHostConfig) setup() {
 	ginkgo.By("Creating hostNetwork=false pod")
-	config.createPodWithoutHostNetwork(ctx)
+	config.createPodWithoutHostNetwork()
 
 	ginkgo.By("Creating hostNetwork=true pod")
-	config.createPodWithHostNetwork(ctx)
+	config.createPodWithHostNetwork()
 }
 
-func (config *KubeletManagedHostConfig) createPodWithoutHostNetwork(ctx context.Context) {
+func (config *KubeletManagedHostConfig) createPodWithoutHostNetwork() {
 	podSpec := config.createPodSpec(etcHostsPodName)
-	config.pod = e2epod.NewPodClient(config.f).CreateSync(ctx, podSpec)
+	config.pod = e2epod.NewPodClient(config.f).CreateSync(podSpec)
 }
 
-func (config *KubeletManagedHostConfig) createPodWithHostNetwork(ctx context.Context) {
+func (config *KubeletManagedHostConfig) createPodWithHostNetwork() {
 	podSpec := config.createPodSpecWithHostNetwork(etcHostsHostNetworkPodName)
-	config.hostNetworkPod = e2epod.NewPodClient(config.f).CreateSync(ctx, podSpec)
+	config.hostNetworkPod = e2epod.NewPodClient(config.f).CreateSync(podSpec)
 }
 
 func assertManagedStatus(
@@ -113,7 +111,6 @@ func assertManagedStatus(
 
 	retryCount := 0
 	etcHostsContent := ""
-	etcHostsPath, etcHostsOriginalPath := getEtcHostsPath()
 
 	for startTime := time.Now(); time.Since(startTime) < retryTimeout; {
 		etcHostsContent = config.getFileContents(podName, name, etcHostsPath)
@@ -157,7 +154,6 @@ func (config *KubeletManagedHostConfig) getFileContents(podName, containerName, 
 func (config *KubeletManagedHostConfig) createPodSpec(podName string) *v1.Pod {
 	hostPathType := new(v1.HostPathType)
 	*hostPathType = v1.HostPathType(string(v1.HostPathFileOrCreate))
-	etcHostsPath, etcHostsOriginalPath := getEtcHostsPath()
 	mounts := []v1.VolumeMount{
 		{
 			Name:      "host-etc-hosts",
@@ -201,7 +197,6 @@ func (config *KubeletManagedHostConfig) createPodSpec(podName string) *v1.Pod {
 func (config *KubeletManagedHostConfig) createPodSpecWithHostNetwork(podName string) *v1.Pod {
 	hostPathType := new(v1.HostPathType)
 	*hostPathType = v1.HostPathType(string(v1.HostPathFileOrCreate))
-	etcHostsPath, etcHostsOriginalPath := getEtcHostsPath()
 	mounts := []v1.VolumeMount{
 		{
 			Name:      "host-etc-hosts",
@@ -233,11 +228,4 @@ func (config *KubeletManagedHostConfig) createPodSpecWithHostNetwork(podName str
 		},
 	}
 	return pod
-}
-
-func getEtcHostsPath() (string, string) {
-	if framework.NodeOSDistroIs("windows") {
-		return etcHostsPathWindows, etcHostsOriginalPathWindows
-	}
-	return etcHostsPathLinux, etcHostsOriginalPathLinux
 }

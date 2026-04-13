@@ -25,8 +25,8 @@ import (
 )
 
 func main() {
-	ctx := genericapiserver.SetupSignalContext()
-	cmd := server.NewServerCommand(ctx, os.Stdout, os.Stderr)
+	stopCh := genericapiserver.SetupSignalHandler()
+	cmd := server.NewServerCommand(os.Stdout, os.Stderr, stopCh)
 	code := cli.Run(cmd)
 	os.Exit(code)
 }

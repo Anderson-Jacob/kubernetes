@@ -21,24 +21,22 @@ import (
 	"testing"
 
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
-	"k8s.io/kubernetes/test/utils/ktesting"
 )
 
 func TestMetricCollection(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	dsw := cache.NewDesiredStateOfWorld()
 	asw := cache.NewActualStateOfWorld()
 	fakePlugin := cache.PluginInfo{
 		SocketPath: fmt.Sprintf("fake/path/plugin.sock"),
 	}
 	// Add one plugin to DesiredStateOfWorld
-	err := dsw.AddOrUpdatePlugin(tCtx, fakePlugin.SocketPath)
+	err := dsw.AddOrUpdatePlugin(fakePlugin.SocketPath)
 	if err != nil {
 		t.Fatalf("AddOrUpdatePlugin failed. Expected: <no error> Actual: <%v>", err)
 	}
 
 	// Add one plugin to ActualStateOfWorld
-	err = asw.AddPlugin(tCtx, fakePlugin)
+	err = asw.AddPlugin(fakePlugin)
 	if err != nil {
 		t.Fatalf("AddOrUpdatePlugin failed. Expected: <no error> Actual: <%v>", err)
 	}

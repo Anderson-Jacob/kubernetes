@@ -17,6 +17,7 @@ limitations under the License.
 package cm
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -25,29 +26,27 @@ import (
 	"sync"
 	"time"
 
-	libcontainercgroups "github.com/opencontainers/cgroups"
-	"github.com/opencontainers/cgroups/fscommon"
-	libcontainercgroupmanager "github.com/opencontainers/cgroups/manager"
-	cgroupsystemd "github.com/opencontainers/cgroups/systemd"
+	libcontainercgroups "github.com/opencontainers/runc/libcontainer/cgroups"
+	"github.com/opencontainers/runc/libcontainer/cgroups/fscommon"
+	"github.com/opencontainers/runc/libcontainer/cgroups/manager"
+	cgroupsystemd "github.com/opencontainers/runc/libcontainer/cgroups/systemd"
+	libcontainerconfigs "github.com/opencontainers/runc/libcontainer/configs"
 	"k8s.io/klog/v2"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
+	cmutil "k8s.io/kubernetes/pkg/kubelet/cm/util"
 	"k8s.io/kubernetes/pkg/kubelet/metrics"
 )
 
 const (
 	// systemdSuffix is the cgroup name suffix for systemd
 	systemdSuffix string = ".slice"
-	// Cgroup2MemoryMin is memory.min for cgroup v2
-	Cgroup2MemoryMin string = "memory.min"
-	// Cgroup2MemoryLow is memory.low for cgroup v2
-	Cgroup2MemoryLow string = "memory.low"
-	// Cgroup2MemoryHigh is memory.high for cgroup v2
-	Cgroup2MemoryHigh      string = "memory.high"
-	Cgroup2MaxCpuLimit     string = "max"
-	Cgroup2MaxSwapFilename string = "memory.swap.max"
+	// MemoryMin is memory.min for cgroup v2
+	MemoryMin string = "memory.min"
+	// MemoryHigh is memory.high for cgroup v2
+	MemoryHigh string = "memory.high"
 )
 
 var RootCgroupName = CgroupName([]string{})
@@ -136,11 +135,11 @@ type CgroupSubsystems struct {
 	MountPoints map[string]string
 }
 
-// cgroupCommon implements common tasks
-// that are valid for both cgroup v1 and v2.
-// This prevents duplicating the code between
-// v1 and v2 specific implementations.
-type cgroupCommon struct {
+// cgroupManagerImpl implements the CgroupManager interface.
+// Its a stateless object which can be used to
+// update,create or delete any number of cgroups
+// It relies on runc/libcontainer cgroup managers.
+type cgroupManagerImpl struct {
 	// subsystems holds information about all the
 	// mounted cgroup subsystems on the node
 	subsystems *CgroupSubsystems
@@ -149,20 +148,12 @@ type cgroupCommon struct {
 	useSystemd bool
 }
 
-// Make sure that cgroupV1impl and cgroupV2impl implement the CgroupManager interface
-var _ CgroupManager = &cgroupV1impl{}
-var _ CgroupManager = &cgroupV2impl{}
+// Make sure that cgroupManagerImpl implements the CgroupManager interface
+var _ CgroupManager = &cgroupManagerImpl{}
 
 // NewCgroupManager is a factory method that returns a CgroupManager
-func NewCgroupManager(logger klog.Logger, cs *CgroupSubsystems, cgroupDriver string) CgroupManager {
-	if libcontainercgroups.IsCgroup2UnifiedMode() {
-		return NewCgroupV2Manager(logger, cs, cgroupDriver)
-	}
-	return NewCgroupV1Manager(logger, cs, cgroupDriver)
-}
-
-func newCgroupCommon(logger klog.Logger, cs *CgroupSubsystems, cgroupDriver string) cgroupCommon {
-	return cgroupCommon{
+func NewCgroupManager(cs *CgroupSubsystems, cgroupDriver string) CgroupManager {
+	return &cgroupManagerImpl{
 		subsystems: cs,
 		useSystemd: cgroupDriver == "systemd",
 	}
@@ -170,7 +161,7 @@ func newCgroupCommon(logger klog.Logger, cs *CgroupSubsystems, cgroupDriver stri
 
 // Name converts the cgroup to the driver specific value in cgroupfs form.
 // This always returns a valid cgroupfs path even when systemd driver is in use!
-func (m *cgroupCommon) Name(name CgroupName) string {
+func (m *cgroupManagerImpl) Name(name CgroupName) string {
 	if m.useSystemd {
 		return name.ToSystemd()
 	}
@@ -178,7 +169,7 @@ func (m *cgroupCommon) Name(name CgroupName) string {
 }
 
 // CgroupName converts the literal cgroupfs name on the host to an internal identifier.
-func (m *cgroupCommon) CgroupName(name string) CgroupName {
+func (m *cgroupManagerImpl) CgroupName(name string) CgroupName {
 	if m.useSystemd {
 		return ParseSystemdToCgroupName(name)
 	}
@@ -186,7 +177,7 @@ func (m *cgroupCommon) CgroupName(name string) CgroupName {
 }
 
 // buildCgroupPaths builds a path to each cgroup subsystem for the specified name.
-func (m *cgroupCommon) buildCgroupPaths(name CgroupName) map[string]string {
+func (m *cgroupManagerImpl) buildCgroupPaths(name CgroupName) map[string]string {
 	cgroupFsAdaptedName := m.Name(name)
 	cgroupPaths := make(map[string]string, len(m.subsystems.MountPoints))
 	for key, val := range m.subsystems.MountPoints {
@@ -195,15 +186,21 @@ func (m *cgroupCommon) buildCgroupPaths(name CgroupName) map[string]string {
 	return cgroupPaths
 }
 
+// buildCgroupUnifiedPath builds a path to the specified name.
+func (m *cgroupManagerImpl) buildCgroupUnifiedPath(name CgroupName) string {
+	cgroupFsAdaptedName := m.Name(name)
+	return path.Join(cmutil.CgroupRoot, cgroupFsAdaptedName)
+}
+
 // libctCgroupConfig converts CgroupConfig to libcontainer's Cgroup config.
-func (m *cgroupCommon) libctCgroupConfig(logger klog.Logger, in *CgroupConfig, needResources bool) *libcontainercgroups.Cgroup {
-	config := &libcontainercgroups.Cgroup{
+func (m *cgroupManagerImpl) libctCgroupConfig(in *CgroupConfig, needResources bool) *libcontainerconfigs.Cgroup {
+	config := &libcontainerconfigs.Cgroup{
 		Systemd: m.useSystemd,
 	}
 	if needResources {
-		config.Resources = m.toResources(logger, in.ResourceParameters)
+		config.Resources = m.toResources(in.ResourceParameters)
 	} else {
-		config.Resources = &libcontainercgroups.Resources{}
+		config.Resources = &libcontainerconfigs.Resources{}
 	}
 
 	if !config.Systemd {
@@ -234,16 +231,69 @@ func (m *cgroupCommon) libctCgroupConfig(logger klog.Logger, in *CgroupConfig, n
 	return config
 }
 
-// Destroy destroys the specified cgroup
-func (m *cgroupCommon) Destroy(logger klog.Logger, cgroupConfig *CgroupConfig) error {
+// Validate checks if all subsystem cgroups already exist
+func (m *cgroupManagerImpl) Validate(name CgroupName) error {
+	if libcontainercgroups.IsCgroup2UnifiedMode() {
+		cgroupPath := m.buildCgroupUnifiedPath(name)
+		neededControllers := getSupportedUnifiedControllers()
+		enabledControllers, err := readUnifiedControllers(cgroupPath)
+		if err != nil {
+			return fmt.Errorf("could not read controllers for cgroup %q: %w", name, err)
+		}
+		difference := neededControllers.Difference(enabledControllers)
+		if difference.Len() > 0 {
+			return fmt.Errorf("cgroup %q has some missing controllers: %v", name, strings.Join(difference.List(), ", "))
+		}
+		return nil // valid V2 cgroup
+	}
 
+	// Get map of all cgroup paths on the system for the particular cgroup
+	cgroupPaths := m.buildCgroupPaths(name)
+
+	// the presence of alternative control groups not known to runc confuses
+	// the kubelet existence checks.
+	// ideally, we would have a mechanism in runc to support Exists() logic
+	// scoped to the set control groups it understands.  this is being discussed
+	// in https://github.com/opencontainers/runc/issues/1440
+	// once resolved, we can remove this code.
+	allowlistControllers := sets.NewString("cpu", "cpuacct", "cpuset", "memory", "systemd", "pids")
+
+	if _, ok := m.subsystems.MountPoints["hugetlb"]; ok {
+		allowlistControllers.Insert("hugetlb")
+	}
+	var missingPaths []string
+	// If even one cgroup path doesn't exist, then the cgroup doesn't exist.
+	for controller, path := range cgroupPaths {
+		// ignore mounts we don't care about
+		if !allowlistControllers.Has(controller) {
+			continue
+		}
+		if !libcontainercgroups.PathExists(path) {
+			missingPaths = append(missingPaths, path)
+		}
+	}
+
+	if len(missingPaths) > 0 {
+		return fmt.Errorf("cgroup %q has some missing paths: %v", name, strings.Join(missingPaths, ", "))
+	}
+
+	return nil // valid V1 cgroup
+}
+
+// Exists checks if all subsystem cgroups already exist
+func (m *cgroupManagerImpl) Exists(name CgroupName) bool {
+	return m.Validate(name) == nil
+}
+
+// Destroy destroys the specified cgroup
+func (m *cgroupManagerImpl) Destroy(cgroupConfig *CgroupConfig) error {
 	start := time.Now()
 	defer func() {
 		metrics.CgroupManagerDuration.WithLabelValues("destroy").Observe(metrics.SinceInSeconds(start))
 	}()
 
-	libcontainerCgroupConfig := m.libctCgroupConfig(logger, cgroupConfig, false)
-	manager, err := libcontainercgroupmanager.New(libcontainerCgroupConfig)
+	libcontainerCgroupConfig := m.libctCgroupConfig(cgroupConfig, false)
+	manager, err := manager.New(libcontainerCgroupConfig)
 	if err != nil {
 		return err
 	}
@@ -256,17 +306,8 @@ func (m *cgroupCommon) Destroy(logger klog.Logger, cgroupConfig *CgroupConfig) e
 	return nil
 }
 
-func (m *cgroupCommon) SetCgroupConfig(logger klog.Logger, name CgroupName, resourceConfig *ResourceConfig) error {
-	containerConfig := &CgroupConfig{
-		Name:               name,
-		ResourceParameters: resourceConfig,
-	}
-
-	return m.Update(logger, containerConfig)
-}
-
-// getCPUWeight converts from the range [2, 262144] to [1, 10000]
-func getCPUWeight(cpuShares *uint64) uint64 {
+// getCpuWeight converts from the range [2, 262144] to [1, 10000]
+func getCpuWeight(cpuShares *uint64) uint64 {
 	if cpuShares == nil {
 		return 0
 	}
@@ -276,13 +317,39 @@ func getCPUWeight(cpuShares *uint64) uint64 {
 	return 1 + ((*cpuShares-2)*9999)/262142
 }
 
+// readUnifiedControllers reads the controllers available at the specified cgroup
+func readUnifiedControllers(path string) (sets.String, error) {
+	controllersFileContent, err := os.ReadFile(filepath.Join(path, "cgroup.controllers"))
+	if err != nil {
+		return nil, err
+	}
+	controllers := strings.Fields(string(controllersFileContent))
+	return sets.NewString(controllers...), nil
+}
+
 var (
 	availableRootControllersOnce sync.Once
-	availableRootControllers     sets.Set[string]
+	availableRootControllers     sets.String
 )
 
-func (m *cgroupCommon) toResources(logger klog.Logger, resourceConfig *ResourceConfig) *libcontainercgroups.Resources {
-	resources := &libcontainercgroups.Resources{
+// getSupportedUnifiedControllers returns a set of supported controllers when running on cgroup v2
+func getSupportedUnifiedControllers() sets.String {
+	// This is the set of controllers used by the Kubelet
+	supportedControllers := sets.NewString("cpu", "cpuset", "memory", "hugetlb", "pids")
+	// Memoize the set of controllers that are present in the root cgroup
+	availableRootControllersOnce.Do(func() {
+		var err error
+		availableRootControllers, err = readUnifiedControllers(cmutil.CgroupRoot)
+		if err != nil {
+			panic(fmt.Errorf("cannot read cgroup controllers at %s", cmutil.CgroupRoot))
+		}
+	})
+	// Return the set of controllers that are supported both by the Kubelet and by the kernel
+	return supportedControllers.Intersection(availableRootControllers)
+}
+
+func (m *cgroupManagerImpl) toResources(resourceConfig *ResourceConfig) *libcontainerconfigs.Resources {
+	resources := &libcontainerconfigs.Resources{
 		SkipDevices:     true,
 		SkipFreezeOnSet: true,
 	}
@@ -292,27 +359,24 @@ func (m *cgroupCommon) toResources(logger klog.Logger, resourceConfig *ResourceC
 	if resourceConfig.Memory != nil {
 		resources.Memory = *resourceConfig.Memory
 	}
-	if resourceConfig.CPUShares != nil {
+	if resourceConfig.CpuShares != nil {
 		if libcontainercgroups.IsCgroup2UnifiedMode() {
-			resources.CpuWeight = getCPUWeight(resourceConfig.CPUShares)
+			resources.CpuWeight = getCpuWeight(resourceConfig.CpuShares)
 		} else {
-			resources.CpuShares = *resourceConfig.CPUShares
+			resources.CpuShares = *resourceConfig.CpuShares
 		}
 	}
-	if resourceConfig.CPUQuota != nil {
-		resources.CpuQuota = *resourceConfig.CPUQuota
+	if resourceConfig.CpuQuota != nil {
+		resources.CpuQuota = *resourceConfig.CpuQuota
 	}
-	if resourceConfig.CPUPeriod != nil {
-		resources.CpuPeriod = *resourceConfig.CPUPeriod
+	if resourceConfig.CpuPeriod != nil {
+		resources.CpuPeriod = *resourceConfig.CpuPeriod
 	}
 	if resourceConfig.PidsLimit != nil {
-		resources.PidsLimit = resourceConfig.PidsLimit
-	}
-	if !resourceConfig.CPUSet.IsEmpty() {
-		resources.CpusetCpus = resourceConfig.CPUSet.String()
+		resources.PidsLimit = *resourceConfig.PidsLimit
 	}
 
-	m.maybeSetHugetlb(logger, resourceConfig, resources)
+	m.maybeSetHugetlb(resourceConfig, resources)
 
 	// Ideally unified is used for all the resources when running on cgroup v2.
 	// It doesn't make difference for the memory.max limit, but for e.g. the cpu controller
@@ -326,27 +390,27 @@ func (m *cgroupCommon) toResources(logger klog.Logger, resourceConfig *ResourceC
 	return resources
 }
 
-func (m *cgroupCommon) maybeSetHugetlb(logger klog.Logger, resourceConfig *ResourceConfig, resources *libcontainercgroups.Resources) {
+func (m *cgroupManagerImpl) maybeSetHugetlb(resourceConfig *ResourceConfig, resources *libcontainerconfigs.Resources) {
 	// Check if hugetlb is supported.
 	if libcontainercgroups.IsCgroup2UnifiedMode() {
 		if !getSupportedUnifiedControllers().Has("hugetlb") {
-			logger.V(6).Info("Optional subsystem not supported: hugetlb")
+			klog.V(6).InfoS("Optional subsystem not supported: hugetlb")
 			return
 		}
 	} else if _, ok := m.subsystems.MountPoints["hugetlb"]; !ok {
-		logger.V(6).Info("Optional subsystem not supported: hugetlb")
+		klog.V(6).InfoS("Optional subsystem not supported: hugetlb")
 		return
 	}
 
 	// For each page size enumerated, set that value.
-	pageSizes := sets.New[string]()
+	pageSizes := sets.NewString()
 	for pageSize, limit := range resourceConfig.HugePageLimit {
 		sizeString, err := v1helper.HugePageUnitSizeFromByteSize(pageSize)
 		if err != nil {
-			logger.Info("Invalid pageSize", "err", err)
+			klog.InfoS("Invalid pageSize", "err", err)
 			continue
 		}
-		resources.HugetlbLimit = append(resources.HugetlbLimit, &libcontainercgroups.HugepageLimit{
+		resources.HugetlbLimit = append(resources.HugetlbLimit, &libcontainerconfigs.HugepageLimit{
 			Pagesize: sizeString,
 			Limit:    uint64(limit),
 		})
@@ -357,7 +421,7 @@ func (m *cgroupCommon) maybeSetHugetlb(logger klog.Logger, resourceConfig *Resou
 		if pageSizes.Has(pageSize) {
 			continue
 		}
-		resources.HugetlbLimit = append(resources.HugetlbLimit, &libcontainercgroups.HugepageLimit{
+		resources.HugetlbLimit = append(resources.HugetlbLimit, &libcontainerconfigs.HugepageLimit{
 			Pagesize: pageSize,
 			Limit:    uint64(0),
 		})
@@ -365,14 +429,14 @@ func (m *cgroupCommon) maybeSetHugetlb(logger klog.Logger, resourceConfig *Resou
 }
 
 // Update updates the cgroup with the specified Cgroup Configuration
-func (m *cgroupCommon) Update(logger klog.Logger, cgroupConfig *CgroupConfig) error {
+func (m *cgroupManagerImpl) Update(cgroupConfig *CgroupConfig) error {
 	start := time.Now()
 	defer func() {
 		metrics.CgroupManagerDuration.WithLabelValues("update").Observe(metrics.SinceInSeconds(start))
 	}()
 
-	libcontainerCgroupConfig := m.libctCgroupConfig(logger, cgroupConfig, true)
-	manager, err := libcontainercgroupmanager.New(libcontainerCgroupConfig)
+	libcontainerCgroupConfig := m.libctCgroupConfig(cgroupConfig, true)
+	manager, err := manager.New(libcontainerCgroupConfig)
 	if err != nil {
 		return fmt.Errorf("failed to create cgroup manager: %v", err)
 	}
@@ -380,14 +444,14 @@ func (m *cgroupCommon) Update(logger klog.Logger, cgroupConfig *CgroupConfig) er
 }
 
 // Create creates the specified cgroup
-func (m *cgroupCommon) Create(logger klog.Logger, cgroupConfig *CgroupConfig) error {
+func (m *cgroupManagerImpl) Create(cgroupConfig *CgroupConfig) error {
 	start := time.Now()
 	defer func() {
 		metrics.CgroupManagerDuration.WithLabelValues("create").Observe(metrics.SinceInSeconds(start))
 	}()
 
-	libcontainerCgroupConfig := m.libctCgroupConfig(logger, cgroupConfig, true)
-	manager, err := libcontainercgroupmanager.New(libcontainerCgroupConfig)
+	libcontainerCgroupConfig := m.libctCgroupConfig(cgroupConfig, true)
+	manager, err := manager.New(libcontainerCgroupConfig)
 	if err != nil {
 		return err
 	}
@@ -412,12 +476,12 @@ func (m *cgroupCommon) Create(logger klog.Logger, cgroupConfig *CgroupConfig) er
 }
 
 // Scans through all subsystems to find pids associated with specified cgroup.
-func (m *cgroupCommon) Pids(logger klog.Logger, name CgroupName) []int {
+func (m *cgroupManagerImpl) Pids(name CgroupName) []int {
 	// we need the driver specific name
 	cgroupFsName := m.Name(name)
 
 	// Get a list of processes that we need to kill
-	pidsToKill := sets.New[int]()
+	pidsToKill := sets.NewInt()
 	var pids []int
 	for _, val := range m.subsystems.MountPoints {
 		dir := path.Join(val, cgroupFsName)
@@ -437,7 +501,7 @@ func (m *cgroupCommon) Pids(logger klog.Logger, name CgroupName) []int {
 		// WalkFunc which is called for each file and directory in the pod cgroup dir
 		visitor := func(path string, info os.FileInfo, err error) error {
 			if err != nil {
-				logger.V(4).Info("Cgroup manager encountered error scanning cgroup path", "path", path, "err", err)
+				klog.V(4).InfoS("Cgroup manager encountered error scanning cgroup path", "path", path, "err", err)
 				return filepath.SkipDir
 			}
 			if !info.IsDir() {
@@ -445,7 +509,7 @@ func (m *cgroupCommon) Pids(logger klog.Logger, name CgroupName) []int {
 			}
 			pids, err = getCgroupProcs(path)
 			if err != nil {
-				logger.V(4).Info("Cgroup manager encountered error getting procs for cgroup path", "path", path, "err", err)
+				klog.V(4).InfoS("Cgroup manager encountered error getting procs for cgroup path", "path", path, "err", err)
 				return filepath.SkipDir
 			}
 			pidsToKill.Insert(pids...)
@@ -455,33 +519,41 @@ func (m *cgroupCommon) Pids(logger klog.Logger, name CgroupName) []int {
 		// container cgroups haven't been GCed yet. Get attached processes to
 		// all such unwanted containers under the pod cgroup
 		if err = filepath.Walk(dir, visitor); err != nil {
-			logger.V(4).Info("Cgroup manager encountered error scanning pids for directory", "path", dir, "err", err)
+			klog.V(4).InfoS("Cgroup manager encountered error scanning pids for directory", "path", dir, "err", err)
 		}
 	}
-	return sets.List(pidsToKill)
+	return pidsToKill.List()
 }
 
 // ReduceCPULimits reduces the cgroup's cpu shares to the lowest possible value
-func (m *cgroupCommon) ReduceCPULimits(logger klog.Logger, cgroupName CgroupName) error {
+func (m *cgroupManagerImpl) ReduceCPULimits(cgroupName CgroupName) error {
 	// Set lowest possible CpuShares value for the cgroup
 	minimumCPUShares := uint64(MinShares)
 	resources := &ResourceConfig{
-		CPUShares: &minimumCPUShares,
+		CpuShares: &minimumCPUShares,
 	}
 	containerConfig := &CgroupConfig{
 		Name:               cgroupName,
 		ResourceParameters: resources,
 	}
-	return m.Update(logger, containerConfig)
+	return m.Update(containerConfig)
 }
 
-func readCgroupMemoryConfig(cgroupPath string, memLimitFile string) (*ResourceConfig, error) {
-	memLimit, err := fscommon.GetCgroupParamUint(cgroupPath, memLimitFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read %s for cgroup %v: %v", memLimitFile, cgroupPath, err)
+// MemoryUsage returns the current memory usage of the specified cgroup,
+// as read from cgroupfs.
+func (m *cgroupManagerImpl) MemoryUsage(name CgroupName) (int64, error) {
+	var path, file string
+	if libcontainercgroups.IsCgroup2UnifiedMode() {
+		path = m.buildCgroupUnifiedPath(name)
+		file = "memory.current"
+	} else {
+		mp, ok := m.subsystems.MountPoints["memory"]
+		if !ok { // should not happen
+			return -1, errors.New("no cgroup v1 mountpoint for memory controller found")
+		}
+		path = mp + "/" + m.Name(name)
+		file = "memory.usage_in_bytes"
 	}
-	mLim := int64(memLimit)
-	//TODO(vinaykul,InPlacePodVerticalScaling): Add memory request support
-	return &ResourceConfig{Memory: &mLim}, nil
-
+	val, err := fscommon.GetCgroupParamUint(path, file)
+	return int64(val), err
 }

@@ -14,12 +14,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-//go:generate mockery
+//go:generate mockgen -source=runtime.go -destination=testing/runtime_mock.go -package=testing Runtime
 package container
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -28,14 +27,11 @@ import (
 	"time"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/client-go/util/flowcontrol"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/credentialprovider"
-	kubelettypes "k8s.io/kubernetes/pkg/kubelet/types"
 	"k8s.io/kubernetes/pkg/volume"
 )
 
@@ -55,8 +51,6 @@ type Version interface {
 type ImageSpec struct {
 	// ID of the image.
 	Image string
-	// Runtime handler used to pull this image
-	RuntimeHandler string
 	// The annotations for the image.
 	// This should be passed to CRI during image pulls and returned when images are listed.
 	Annotations []Annotation
@@ -76,7 +70,7 @@ type Runtime interface {
 	Type() string
 
 	// Version returns the version information of the container runtime.
-	Version(ctx context.Context) (Version, error)
+	Version() (Version, error)
 
 	// APIVersion returns the cached API version information of the container
 	// runtime. Implementation is expected to update this cache periodically.
@@ -85,14 +79,11 @@ type Runtime interface {
 	APIVersion() (Version, error)
 	// Status returns the status of the runtime. An error is returned if the Status
 	// function itself fails, nil otherwise.
-	Status(ctx context.Context) (*RuntimeStatus, error)
+	Status() (*RuntimeStatus, error)
 	// GetPods returns a list of containers grouped by pods. The boolean parameter
 	// specifies whether the runtime returns all containers including those already
 	// exited and dead containers (used for garbage collection).
-	GetPods(ctx context.Context, all bool) ([]*Pod, error)
-	// GetPod fetches the current sandboxes & containers for a pod.
-	// Returns ErrPodNotFound when no sandboxes are found for the requested pod.
-	GetPod(ctx context.Context, podUID types.UID) (*Pod, error)
+	GetPods(all bool) ([]*Pod, error)
 	// GarbageCollect removes dead containers using the specified container gc policy
 	// If allSourcesReady is not true, it means that kubelet doesn't have the
 	// complete list of pods from all available sources (e.g., apiserver, http,
@@ -102,18 +93,18 @@ type Runtime interface {
 	// that are terminated, but not deleted will be evicted.  Otherwise, only deleted pods
 	// will be GC'd.
 	// TODO: Revisit this method and make it cleaner.
-	GarbageCollect(ctx context.Context, gcPolicy GCPolicy, allSourcesReady bool, evictNonDeletedPods bool) error
+	GarbageCollect(gcPolicy GCPolicy, allSourcesReady bool, evictNonDeletedPods bool) error
 	// SyncPod syncs the running pod into the desired pod.
-	SyncPod(ctx context.Context, pod *v1.Pod, podStatus *PodStatus, pullSecrets []v1.Secret, backOff *flowcontrol.Backoff, restartAllContainers bool) PodSyncResult
+	SyncPod(pod *v1.Pod, podStatus *PodStatus, pullSecrets []v1.Secret, backOff *flowcontrol.Backoff) PodSyncResult
 	// KillPod kills all the containers of a pod. Pod may be nil, running pod must not be.
 	// TODO(random-liu): Return PodSyncResult in KillPod.
 	// gracePeriodOverride if specified allows the caller to override the pod default grace period.
 	// only hard kill paths are allowed to specify a gracePeriodOverride in the kubelet in order to not corrupt user data.
 	// it is useful when doing SIGKILL for hard eviction scenarios, or max grace period during soft eviction scenarios.
-	KillPod(ctx context.Context, pod *v1.Pod, runningPod Pod, gracePeriodOverride *int64) error
+	KillPod(pod *v1.Pod, runningPod Pod, gracePeriodOverride *int64) error
 	// GetPodStatus retrieves the status of the pod, including the
 	// information of all containers in the pod that are visible in Runtime.
-	GetPodStatus(ctx context.Context, pod *Pod) (*PodStatus, error)
+	GetPodStatus(uid types.UID, name, namespace string) (*PodStatus, error)
 	// TODO(vmarmol): Unify pod and containerID args.
 	// GetContainerLogs returns logs of a specific container. By
 	// default, it returns a snapshot of the container log. Set 'follow' to true to
@@ -121,85 +112,53 @@ type Runtime interface {
 	// "100" or "all") to tail the log.
 	GetContainerLogs(ctx context.Context, pod *v1.Pod, containerID ContainerID, logOptions *v1.PodLogOptions, stdout, stderr io.Writer) (err error)
 	// DeleteContainer deletes a container. If the container is still running, an error is returned.
-	DeleteContainer(ctx context.Context, containerID ContainerID) error
+	DeleteContainer(containerID ContainerID) error
 	// ImageService provides methods to image-related methods.
 	ImageService
 	// UpdatePodCIDR sends a new podCIDR to the runtime.
 	// This method just proxies a new runtimeConfig with the updated
 	// CIDR value down to the runtime shim.
-	UpdatePodCIDR(ctx context.Context, podCIDR string) error
+	UpdatePodCIDR(podCIDR string) error
 	// CheckpointContainer tells the runtime to checkpoint a container
 	// and store the resulting archive to the checkpoint directory.
-	CheckpointContainer(ctx context.Context, options *runtimeapi.CheckpointContainerRequest) error
-	// Generate pod status from the CRI event
-	GeneratePodStatus(event *runtimeapi.ContainerEventResponse) *PodStatus
-	// ListMetricDescriptors gets the descriptors for the metrics that will be returned in ListPodSandboxMetrics.
-	// This list should be static at startup: either the client and server restart together when
-	// adding or removing metrics descriptors, or they should not change.
-	// Put differently, if ListPodSandboxMetrics references a name that is not described in the initial
-	// ListMetricDescriptors call, then the metric will not be broadcasted.
-	ListMetricDescriptors(ctx context.Context) ([]*runtimeapi.MetricDescriptor, error)
-	// ListPodSandboxMetrics retrieves the metrics for all pod sandboxes.
-	ListPodSandboxMetrics(ctx context.Context) ([]*runtimeapi.PodSandboxMetrics, error)
-	// GetContainerStatus returns the status for the container.
-	GetContainerStatus(ctx context.Context, podUID types.UID, id ContainerID) (*Status, error)
-	// GetContainerSwapBehavior reports whether a container could be swappable.
-	// This is used to decide whether to handle InPlacePodVerticalScaling for containers.
-	GetContainerSwapBehavior(pod *v1.Pod, container *v1.Container) kubelettypes.SwapBehavior
-	// IsPodResizeInProgress checks whether the given pod is in the process of resizing
-	// (allocated resources != actuated resources).
-	IsPodResizeInProgress(allocatedPod *v1.Pod, podStatus *PodStatus) bool
-	// UpdateActuatedPodLevelResources updates pod-level resources in actuatedState
-	UpdateActuatedPodLevelResources(actuatedPod *v1.Pod) error
+	CheckpointContainer(options *runtimeapi.CheckpointContainerRequest) error
 }
-
-var (
-	// ErrPodNotFound is returned by GetPod when no sandboxes are found for the requested pod.
-	ErrPodNotFound = errors.New("pod sandboxes not found")
-)
 
 // StreamingRuntime is the interface implemented by runtimes that handle the serving of the
 // streaming calls (exec/attach/port-forward) themselves. In this case, Kubelet should redirect to
 // the runtime server.
 type StreamingRuntime interface {
-	GetExec(ctx context.Context, id ContainerID, cmd []string, stdin, stdout, stderr, tty bool) (*url.URL, error)
-	GetAttach(ctx context.Context, id ContainerID, stdin, stdout, stderr, tty bool) (*url.URL, error)
-	GetPortForward(ctx context.Context, podName, podNamespace string, podUID types.UID, ports []int32) (*url.URL, error)
+	GetExec(id ContainerID, cmd []string, stdin, stdout, stderr, tty bool) (*url.URL, error)
+	GetAttach(id ContainerID, stdin, stdout, stderr, tty bool) (*url.URL, error)
+	GetPortForward(podName, podNamespace string, podUID types.UID, ports []int32) (*url.URL, error)
 }
 
 // ImageService interfaces allows to work with image service.
 type ImageService interface {
 	// PullImage pulls an image from the network to local storage using the supplied
-	// secrets if necessary.
-	// It returns a reference (digest or ID) to the pulled image and the credentials
-	// that were used to pull the image. If the returned credentials are nil, the
-	// pull was anonymous.
-	PullImage(ctx context.Context, image ImageSpec, credentials []credentialprovider.TrackedAuthConfig, podSandboxConfig *runtimeapi.PodSandboxConfig) (string, *credentialprovider.TrackedAuthConfig, error)
+	// secrets if necessary. It returns a reference (digest or ID) to the pulled image.
+	PullImage(image ImageSpec, pullSecrets []v1.Secret, podSandboxConfig *runtimeapi.PodSandboxConfig) (string, error)
 	// GetImageRef gets the reference (digest or ID) of the image which has already been in
 	// the local storage. It returns ("", nil) if the image isn't in the local storage.
-	GetImageRef(ctx context.Context, image ImageSpec) (string, error)
+	GetImageRef(image ImageSpec) (string, error)
 	// ListImages gets all images currently on the machine.
-	ListImages(ctx context.Context) ([]Image, error)
+	ListImages() ([]Image, error)
 	// RemoveImage removes the specified image.
-	RemoveImage(ctx context.Context, image ImageSpec) error
+	RemoveImage(image ImageSpec) error
 	// ImageStats returns Image statistics.
-	ImageStats(ctx context.Context) (*ImageStats, error)
-	// ImageFsInfo returns a list of file systems for containers/images
-	ImageFsInfo(ctx context.Context) (*runtimeapi.ImageFsInfoResponse, error)
-	// GetImageSize returns the size of the image
-	GetImageSize(ctx context.Context, image ImageSpec) (uint64, error)
+	ImageStats() (*ImageStats, error)
 }
 
 // Attacher interface allows to attach a container.
 type Attacher interface {
-	AttachContainer(ctx context.Context, id ContainerID, stdin io.Reader, stdout, stderr io.WriteCloser, tty bool, resize <-chan remotecommand.TerminalSize) (err error)
+	AttachContainer(id ContainerID, stdin io.Reader, stdout, stderr io.WriteCloser, tty bool, resize <-chan remotecommand.TerminalSize) (err error)
 }
 
 // CommandRunner interface allows to run command in a container.
 type CommandRunner interface {
 	// RunInContainer synchronously executes the command in the container, and returns the output.
 	// If the command completes with a non-0 exit code, a k8s.io/utils/exec.ExitError will be returned.
-	RunInContainer(ctx context.Context, id ContainerID, cmd []string, timeout time.Duration) ([]byte, error)
+	RunInContainer(id ContainerID, cmd []string, timeout time.Duration) ([]byte, error)
 }
 
 // Pod is a group of containers.
@@ -218,11 +177,8 @@ type Pod struct {
 	// List of sandboxes associated with this pod. The sandboxes are converted
 	// to Container temporarily to avoid substantial changes to other
 	// components. This is only populated by kuberuntime.
-	// Sandboxes are sorted by creation time, newest -> oldest.
 	// TODO: use the runtimeApi.PodSandbox type directly.
 	Sandboxes []*Container
-	// Timestamp is the time that this Pod object was read from the runtime.
-	Timestamp time.Time
 }
 
 // PodPair contains both runtime#Pod and api#Pod
@@ -252,10 +208,7 @@ func BuildContainerID(typ, ID string) ContainerID {
 func ParseContainerID(containerID string) ContainerID {
 	var id ContainerID
 	if err := id.ParseString(containerID); err != nil {
-		// Use klog.TODO() because we currently do not have a proper logger to pass in.
-		// This should be replaced with an appropriate logger when refactoring this function to accept a logger parameter.
-		logger := klog.TODO()
-		logger.Error(err, "Parsing containerID failed")
+		klog.ErrorS(err, "Parsing containerID failed")
 	}
 	return id
 }
@@ -290,6 +243,17 @@ func (c *ContainerID) UnmarshalJSON(data []byte) error {
 	return c.ParseString(string(data))
 }
 
+// DockerID is an ID of docker container. It is a type to make it clear when we're working with docker container Ids
+type DockerID string
+
+// ContainerID converts DockerID into a ContainerID.
+func (id DockerID) ContainerID() ContainerID {
+	return ContainerID{
+		Type: "docker",
+		ID:   string(id),
+	}
+}
+
 // State represents the state of a container
 type State string
 
@@ -303,9 +267,6 @@ const (
 	// ContainerStateUnknown encompasses all the states that we currently don't care about (like restarting, paused, dead).
 	ContainerStateUnknown State = "unknown"
 )
-
-// ContainerReasonStatusUnknown indicates a container the status of the container cannot be determined.
-const ContainerReasonStatusUnknown string = "ContainerStatusUnknown"
 
 // Container provides the runtime information for a container, such as ID, hash,
 // state of the container.
@@ -321,19 +282,11 @@ type Container struct {
 	Image string
 	// The id of the image used by the container.
 	ImageID string
-	// The digested reference of the image used by the container.
-	ImageRef string
-	// Runtime handler used to pull the image if any.
-	ImageRuntimeHandler string
 	// Hash of the container, used for comparison. Optional for containers
 	// not managed by kubelet.
 	Hash uint64
 	// State is the state of the container.
 	State State
-	// ID of the sandbox to which this container belongs.
-	PodSandboxID string
-	// Creation time of the container in nanoseconds.
-	CreatedAt int64
 }
 
 // PodStatus represents the status of the pod and its containers.
@@ -349,30 +302,12 @@ type PodStatus struct {
 	IPs []string
 	// Status of containers in the pod.
 	ContainerStatuses []*Status
-	// Statuses of containers of the active sandbox in the pod.
-	ActiveContainerStatuses []*Status
 	// Status of the pod sandbox.
 	// Only for kuberuntime now, other runtime may keep it nil.
 	SandboxStatuses []*runtimeapi.PodSandboxStatus
-	// Timestamp at which container and pod statuses were recorded
-	TimeStamp time.Time
-}
-
-// ContainerResources represents the Resources allocated to the running container.
-type ContainerResources struct {
-	// CPU capacity reserved for the container
-	CPURequest *resource.Quantity
-	// CPU limit enforced on the container
-	CPULimit *resource.Quantity
-	// Memory capaacity reserved for the container
-	MemoryRequest *resource.Quantity
-	// Memory limit enforced on the container
-	MemoryLimit *resource.Quantity
 }
 
 // Status represents the status of a container.
-//
-// Status does not contain VolumeMap because CRI API is unaware of volume names.
 type Status struct {
 	// ID of the container.
 	ID ContainerID
@@ -393,10 +328,6 @@ type Status struct {
 	Image string
 	// ID of the image.
 	ImageID string
-	// The digested reference of the image used by the container.
-	ImageRef string
-	// Runtime handler used to pull the image if any.
-	ImageRuntimeHandler string
 	// Hash of the container, used for comparison.
 	Hash uint64
 	// Number of times that the container has been restarted.
@@ -406,35 +337,6 @@ type Status struct {
 	// Message written by the container before exiting (stored in
 	// TerminationMessagePath).
 	Message string
-	// CPU and memory resources for this container
-	Resources *ContainerResources
-	// User identity information of the first process of this container
-	User *ContainerUser
-	// Mounts are the volume mounts of the container
-	Mounts []Mount
-	// StopSignal is used to show the container's effective stop signal in the Status
-	StopSignal *v1.Signal
-}
-
-// ContainerUser represents user identity information
-type ContainerUser struct {
-	// Linux holds user identity information of the first process of the containers in Linux.
-	// Note that this field cannot be set when spec.os.name is windows.
-	Linux *LinuxContainerUser
-
-	// Windows holds user identity information of the first process of the containers in Windows
-	// This is just reserved for future use.
-	// Windows *WindowsContainerUser
-}
-
-// LinuxContainerUser represents user identity information in Linux containers
-type LinuxContainerUser struct {
-	// UID is the primary uid of the first process in the container
-	UID int64
-	// GID is the primary gid of the first process in the container
-	GID int64
-	// SupplementalGroups are the supplemental groups attached to the first process in the container
-	SupplementalGroups []int64
 }
 
 // FindContainerStatusByName returns container status in the pod status with the given name.
@@ -499,22 +401,11 @@ type Mount struct {
 	HostPath string
 	// Whether the mount is read-only.
 	ReadOnly bool
-	// Whether the mount is recursive read-only.
-	// Must not be true if ReadOnly is false.
-	RecursiveReadOnly bool
 	// Whether the mount needs SELinux relabeling
 	SELinuxRelabel bool
 	// Requested propagation mode
 	Propagation runtimeapi.MountPropagation
-	// Image is set if an OCI volume as image ID or digest should get mounted (special case).
-	Image *runtimeapi.ImageSpec
-	// ImageSubPath is set if an image volume sub path should get mounted. This
-	// field is only required if the above Image is set.
-	ImageSubPath string
 }
-
-// ImageVolumes is a map of image specs by volume name.
-type ImageVolumes = map[string]*runtimeapi.ImageSpec
 
 // PortMapping contains information about the port mapping.
 type PortMapping struct {
@@ -538,13 +429,6 @@ type DeviceInfo struct {
 	Permissions string
 }
 
-// CDIDevice contains information about CDI device
-type CDIDevice struct {
-	// Name is a fully qualified device name according to
-	// https://github.com/cncf-tags/container-device-interface/blob/e66544063aa7760c4ea6330ce9e6c757f8e61df2/README.md?plain=1#L9-L15
-	Name string
-}
-
 // RunContainerOptions specify the options which are necessary for running containers
 type RunContainerOptions struct {
 	// The environment variables list.
@@ -553,8 +437,6 @@ type RunContainerOptions struct {
 	Mounts []Mount
 	// The host devices mapped into the containers.
 	Devices []DeviceInfo
-	// The CDI devices for the container
-	CDIDevices []CDIDevice
 	// The annotations for the container
 	// These annotations are generated by other components (i.e.,
 	// not users). Currently, only device plugins populate the annotations.
@@ -565,6 +447,14 @@ type RunContainerOptions struct {
 	PodContainerDir string
 	// The type of container rootfs
 	ReadOnly bool
+	// hostname for pod containers
+	Hostname string
+	// EnableHostUserNamespace sets userns=host when users request host namespaces (pid, ipc, net),
+	// are using non-namespaced capabilities (mknod, sys_time, sys_module), the pod contains a privileged container,
+	// or using host path volumes.
+	// This should only be enabled when the container runtime is performing user remapping AND if the
+	// experimental behavior is desired.
+	EnableHostUserNamespace bool
 }
 
 // VolumeInfo contains information about the volume.
@@ -601,10 +491,6 @@ const (
 type RuntimeStatus struct {
 	// Conditions is an array of current observed runtime conditions.
 	Conditions []RuntimeCondition
-	// Handlers is an array of current available handlers
-	Handlers []RuntimeHandler
-	// Features is the set of features implemented by the runtime
-	Features *RuntimeFeatures
 }
 
 // GetRuntimeCondition gets a specified runtime condition from the runtime status.
@@ -621,32 +507,10 @@ func (r *RuntimeStatus) GetRuntimeCondition(t RuntimeConditionType) *RuntimeCond
 // String formats the runtime status into human readable string.
 func (r *RuntimeStatus) String() string {
 	var ss []string
-	var sh []string
 	for _, c := range r.Conditions {
 		ss = append(ss, c.String())
 	}
-	for _, h := range r.Handlers {
-		sh = append(sh, h.String())
-	}
-	return fmt.Sprintf("Runtime Conditions: %s; Handlers: %s, Features: %s", strings.Join(ss, ", "), strings.Join(sh, ", "), r.Features.String())
-}
-
-// RuntimeHandler contains condition information for the runtime handler.
-type RuntimeHandler struct {
-	// Name is the handler name.
-	Name string
-	// SupportsRecursiveReadOnlyMounts is true if the handler has support for
-	// recursive read-only mounts.
-	SupportsRecursiveReadOnlyMounts bool
-	// SupportsUserNamespaces is true if the handler has support for
-	// user namespaces.
-	SupportsUserNamespaces bool
-}
-
-// String formats the runtime handler into human readable string.
-func (h *RuntimeHandler) String() string {
-	return fmt.Sprintf("Name=%s SupportsRecursiveReadOnlyMounts: %v SupportsUserNamespaces: %v",
-		h.Name, h.SupportsRecursiveReadOnlyMounts, h.SupportsUserNamespaces)
+	return fmt.Sprintf("Runtime Conditions: %s", strings.Join(ss, ", "))
 }
 
 // RuntimeCondition contains condition information for the runtime.
@@ -664,20 +528,6 @@ type RuntimeCondition struct {
 // String formats the runtime condition into human readable string.
 func (c *RuntimeCondition) String() string {
 	return fmt.Sprintf("%s=%t reason:%s message:%s", c.Type, c.Status, c.Reason, c.Message)
-}
-
-// RuntimeFeatures contains the set of features implemented by the runtime
-type RuntimeFeatures struct {
-	SupplementalGroupsPolicy  bool
-	UserNamespacesHostNetwork bool
-}
-
-// String formats the runtime condition into a human readable string.
-func (f *RuntimeFeatures) String() string {
-	if f == nil {
-		return "nil"
-	}
-	return fmt.Sprintf("SupplementalGroupsPolicy: %v UserNamespacesHostNetwork: %v", f.SupplementalGroupsPolicy, f.UserNamespacesHostNetwork)
 }
 
 // Pods represents the list of pods

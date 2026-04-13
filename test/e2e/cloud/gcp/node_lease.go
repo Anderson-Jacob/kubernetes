@@ -35,21 +35,20 @@ import (
 	"github.com/onsi/gomega"
 )
 
-var _ = SIGDescribe(framework.WithDisruptive(), "NodeLease", func() {
+var _ = SIGDescribe("[Disruptive]NodeLease", func() {
 	f := framework.NewDefaultFramework("node-lease-test")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
-	var systemPodsNo int
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
+	var systemPodsNo int32
 	var c clientset.Interface
 	var ns string
 	var group string
 
-	ginkgo.BeforeEach(func(ctx context.Context) {
-		e2eskipper.SkipUnlessProviderIs("gce")
+	ginkgo.BeforeEach(func() {
 		c = f.ClientSet
 		ns = f.Namespace.Name
-		systemPods, err := e2epod.GetPodsInNamespace(ctx, c, ns, map[string]string{})
+		systemPods, err := e2epod.GetPodsInNamespace(c, ns, map[string]string{})
 		framework.ExpectNoError(err)
-		systemPodsNo = len(systemPods)
+		systemPodsNo = int32(len(systemPods))
 		if strings.Contains(framework.TestContext.CloudConfig.NodeInstanceGroup, ",") {
 			framework.Failf("Test dose not support cluster setup with more than one MIG: %s", framework.TestContext.CloudConfig.NodeInstanceGroup)
 		} else {
@@ -62,12 +61,12 @@ var _ = SIGDescribe(framework.WithDisruptive(), "NodeLease", func() {
 
 		ginkgo.BeforeEach(func() {
 			skipped = true
-			e2eskipper.SkipUnlessProviderIs("gce", "aws")
+			e2eskipper.SkipUnlessProviderIs("gce", "gke", "aws")
 			e2eskipper.SkipUnlessNodeCountIsAtLeast(2)
 			skipped = false
 		})
 
-		ginkgo.AfterEach(func(ctx context.Context) {
+		ginkgo.AfterEach(func() {
 			if skipped {
 				return
 			}
@@ -76,35 +75,46 @@ var _ = SIGDescribe(framework.WithDisruptive(), "NodeLease", func() {
 			if err := framework.ResizeGroup(group, int32(framework.TestContext.CloudConfig.NumNodes)); err != nil {
 				framework.Failf("Couldn't restore the original node instance group size: %v", err)
 			}
-
+			// In GKE, our current tunneling setup has the potential to hold on to a broken tunnel (from a
+			// rebooted/deleted node) for up to 5 minutes before all tunnels are dropped and recreated.
+			// Most tests make use of some proxy feature to verify functionality. So, if a reboot test runs
+			// right before a test that tries to get logs, for example, we may get unlucky and try to use a
+			// closed tunnel to a node that was recently rebooted. There's no good way to framework.Poll for proxies
+			// being closed, so we sleep.
+			//
+			// TODO(cjcullen) reduce this sleep (#19314)
+			if framework.ProviderIs("gke") {
+				ginkgo.By("waiting 5 minutes for all dead tunnels to be dropped")
+				time.Sleep(5 * time.Minute)
+			}
 			if err := framework.WaitForGroupSize(group, int32(framework.TestContext.CloudConfig.NumNodes)); err != nil {
 				framework.Failf("Couldn't restore the original node instance group size: %v", err)
 			}
 
-			if err := e2enode.WaitForReadyNodes(ctx, c, framework.TestContext.CloudConfig.NumNodes, 10*time.Minute); err != nil {
+			if err := e2enode.WaitForReadyNodes(c, framework.TestContext.CloudConfig.NumNodes, 10*time.Minute); err != nil {
 				framework.Failf("Couldn't restore the original cluster size: %v", err)
 			}
 			// Many e2e tests assume that the cluster is fully healthy before they start.  Wait until
 			// the cluster is restored to health.
 			ginkgo.By("waiting for system pods to successfully restart")
-			err := e2epod.WaitForPodsRunningReady(ctx, c, metav1.NamespaceSystem, systemPodsNo, framework.PodReadyBeforeTimeout)
+			err := e2epod.WaitForPodsRunningReady(c, metav1.NamespaceSystem, systemPodsNo, 0, framework.PodReadyBeforeTimeout, map[string]string{})
 			framework.ExpectNoError(err)
 		})
 
-		ginkgo.It("node lease should be deleted when corresponding node is deleted", func(ctx context.Context) {
+		ginkgo.It("node lease should be deleted when corresponding node is deleted", func() {
 			leaseClient := c.CoordinationV1().Leases(v1.NamespaceNodeLease)
-			err := e2enode.WaitForReadyNodes(ctx, c, framework.TestContext.CloudConfig.NumNodes, 10*time.Minute)
+			err := e2enode.WaitForReadyNodes(c, framework.TestContext.CloudConfig.NumNodes, 10*time.Minute)
 			framework.ExpectNoError(err)
 
 			ginkgo.By("verify node lease exists for every nodes")
-			originalNodes, err := e2enode.GetReadySchedulableNodes(ctx, c)
+			originalNodes, err := e2enode.GetReadySchedulableNodes(c)
 			framework.ExpectNoError(err)
-			gomega.Expect(originalNodes.Items).To(gomega.HaveLen(framework.TestContext.CloudConfig.NumNodes))
+			framework.ExpectEqual(len(originalNodes.Items), framework.TestContext.CloudConfig.NumNodes)
 
-			gomega.Eventually(ctx, func() error {
+			gomega.Eventually(func() error {
 				pass := true
 				for _, node := range originalNodes.Items {
-					if _, err := leaseClient.Get(ctx, node.ObjectMeta.Name, metav1.GetOptions{}); err != nil {
+					if _, err := leaseClient.Get(context.TODO(), node.ObjectMeta.Name, metav1.GetOptions{}); err != nil {
 						framework.Logf("Try to get lease of node %s, but got error: %v", node.ObjectMeta.Name, err)
 						pass = false
 					}
@@ -121,40 +131,36 @@ var _ = SIGDescribe(framework.WithDisruptive(), "NodeLease", func() {
 			framework.ExpectNoError(err)
 			err = framework.WaitForGroupSize(group, targetNumNodes)
 			framework.ExpectNoError(err)
-			err = e2enode.WaitForReadyNodes(ctx, c, framework.TestContext.CloudConfig.NumNodes-1, 10*time.Minute)
+			err = e2enode.WaitForReadyNodes(c, framework.TestContext.CloudConfig.NumNodes-1, 10*time.Minute)
 			framework.ExpectNoError(err)
-			targetNodes, err := e2enode.GetReadySchedulableNodes(ctx, c)
+			targetNodes, err := e2enode.GetReadySchedulableNodes(c)
 			framework.ExpectNoError(err)
-			gomega.Expect(targetNodes.Items).To(gomega.HaveLen(int(targetNumNodes)))
+			framework.ExpectEqual(len(targetNodes.Items), int(targetNumNodes))
 
 			ginkgo.By("verify node lease is deleted for the deleted node")
 			var deletedNodeName string
 			for _, originalNode := range originalNodes.Items {
 				originalNodeName := originalNode.ObjectMeta.Name
-				var found bool
 				for _, targetNode := range targetNodes.Items {
 					if originalNodeName == targetNode.ObjectMeta.Name {
-						found = true
-						break
+						continue
 					}
 				}
-				if !found {
-					deletedNodeName = originalNodeName
-					break
-				}
+				deletedNodeName = originalNodeName
+				break
 			}
-			gomega.Expect(deletedNodeName).NotTo(gomega.BeEmpty())
-			gomega.Eventually(ctx, func() error {
-				if _, err := leaseClient.Get(ctx, deletedNodeName, metav1.GetOptions{}); err == nil {
+			framework.ExpectNotEqual(deletedNodeName, "")
+			gomega.Eventually(func() error {
+				if _, err := leaseClient.Get(context.TODO(), deletedNodeName, metav1.GetOptions{}); err == nil {
 					return fmt.Errorf("node lease is not deleted yet for node %q", deletedNodeName)
 				}
 				return nil
 			}, 1*time.Minute, 5*time.Second).Should(gomega.BeNil())
 
 			ginkgo.By("verify node leases still exist for remaining nodes")
-			gomega.Eventually(ctx, func() error {
+			gomega.Eventually(func() error {
 				for _, node := range targetNodes.Items {
-					if _, err := leaseClient.Get(ctx, node.ObjectMeta.Name, metav1.GetOptions{}); err != nil {
+					if _, err := leaseClient.Get(context.TODO(), node.ObjectMeta.Name, metav1.GetOptions{}); err != nil {
 						return err
 					}
 				}

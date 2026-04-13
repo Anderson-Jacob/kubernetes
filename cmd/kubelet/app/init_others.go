@@ -1,4 +1,5 @@
 //go:build !windows
+// +build !windows
 
 /*
 Copyright 2018 The Kubernetes Authors.
@@ -18,8 +19,6 @@ limitations under the License.
 
 package app
 
-import "context"
-
-func initForOS(ctx context.Context, service bool, priorityClass string) error {
+func initForOS(service bool, priorityClass string) error {
 	return nil
 }

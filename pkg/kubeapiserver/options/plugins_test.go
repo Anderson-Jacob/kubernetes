@@ -22,9 +22,9 @@ import (
 )
 
 func TestAdmissionPluginOrder(t *testing.T) {
-	// Sanity check that the order of admission ends with mutating(policy, webhook), validating(policy, webhook), quota, deny.
+	// Ensure the last four admission plugins listed are webhooks, quota, and deny
 	allplugins := strings.Join(AllOrderedPlugins, ",")
-	expectSuffix := ",MutatingAdmissionPolicy,MutatingAdmissionWebhook,ValidatingAdmissionPolicy,ValidatingAdmissionWebhook,ResourceQuota,AlwaysDeny"
+	expectSuffix := ",MutatingAdmissionWebhook,ValidatingAdmissionWebhook,ResourceQuota,AlwaysDeny"
 	if !strings.HasSuffix(allplugins, expectSuffix) {
 		t.Fatalf("AllOrderedPlugins must end with ...%s", expectSuffix)
 	}

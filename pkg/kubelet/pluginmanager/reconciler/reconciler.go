@@ -20,7 +20,6 @@ limitations under the License.
 package reconciler
 
 import (
-	"context"
 	"sync"
 	"time"
 
@@ -48,15 +47,18 @@ type Reconciler interface {
 
 // NewReconciler returns a new instance of Reconciler.
 //
-// operationExecutor - used to trigger register/unregister operations safely
-// (prevents more than one operation from being triggered on the same
-// socket path)
-//
 // loopSleepDuration - the amount of time the reconciler loop sleeps between
-// successive executions
+//
+//	successive executions
+//	syncDuration - the amount of time the syncStates sleeps between
+//	successive executions
+//
+// operationExecutor - used to trigger register/unregister operations safely
+//
+//	(prevents more than one operation from being triggered on the same
+//	socket path)
 //
 // desiredStateOfWorld - cache containing the desired state of the world
-//
 // actualStateOfWorld - cache containing the actual state of the world
 func NewReconciler(
 	operationExecutor operationexecutor.OperationExecutor,
@@ -84,12 +86,8 @@ type reconciler struct {
 var _ Reconciler = &reconciler{}
 
 func (rc *reconciler) Run(stopCh <-chan struct{}) {
-	// Use context.TODO() because we currently do not have a proper context to pass in.
-	// Replace this with an appropriate context when refactoring this function to accept a context parameter.
-	ctx := context.TODO()
-
 	wait.Until(func() {
-		rc.reconcile(ctx)
+		rc.reconcile()
 	},
 		rc.loopSleepDuration,
 		stopCh)
@@ -113,8 +111,7 @@ func (rc *reconciler) getHandlers() map[string]cache.PluginHandler {
 	return copyHandlers
 }
 
-func (rc *reconciler) reconcile(ctx context.Context) {
-	logger := klog.FromContext(ctx)
+func (rc *reconciler) reconcile() {
 	// Unregisterations are triggered before registrations
 
 	// Ensure plugins that should be unregistered are unregistered.
@@ -128,8 +125,8 @@ func (rc *reconciler) reconcile(ctx context.Context) {
 			// Iterate through desired state of world plugins and see if there's any plugin
 			// with the same socket path but different timestamp.
 			for _, dswPlugin := range rc.desiredStateOfWorld.GetPluginsToRegister() {
-				if dswPlugin.SocketPath == registeredPlugin.SocketPath && dswPlugin.UUID != registeredPlugin.UUID {
-					logger.V(5).Info("An updated version of plugin has been found, unregistering the plugin first before reregistering", "plugin", registeredPlugin)
+				if dswPlugin.SocketPath == registeredPlugin.SocketPath && dswPlugin.Timestamp != registeredPlugin.Timestamp {
+					klog.V(5).InfoS("An updated version of plugin has been found, unregistering the plugin first before reregistering", "plugin", registeredPlugin)
 					unregisterPlugin = true
 					break
 				}
@@ -137,34 +134,34 @@ func (rc *reconciler) reconcile(ctx context.Context) {
 		}
 
 		if unregisterPlugin {
-			logger.V(5).Info("Starting operationExecutor.UnregisterPlugin", "plugin", registeredPlugin)
-			err := rc.operationExecutor.UnregisterPlugin(ctx, registeredPlugin, rc.actualStateOfWorld)
+			klog.V(5).InfoS("Starting operationExecutor.UnregisterPlugin", "plugin", registeredPlugin)
+			err := rc.operationExecutor.UnregisterPlugin(registeredPlugin, rc.actualStateOfWorld)
 			if err != nil &&
 				!goroutinemap.IsAlreadyExists(err) &&
 				!exponentialbackoff.IsExponentialBackoff(err) {
 				// Ignore goroutinemap.IsAlreadyExists and exponentialbackoff.IsExponentialBackoff errors, they are expected.
 				// Log all other errors.
-				logger.Error(err, "OperationExecutor.UnregisterPlugin failed", "plugin", registeredPlugin)
+				klog.ErrorS(err, "OperationExecutor.UnregisterPlugin failed", "plugin", registeredPlugin)
 			}
 			if err == nil {
-				logger.V(1).Info("OperationExecutor.UnregisterPlugin started", "plugin", registeredPlugin)
+				klog.V(1).InfoS("OperationExecutor.UnregisterPlugin started", "plugin", registeredPlugin)
 			}
 		}
 	}
 
 	// Ensure plugins that should be registered are registered
 	for _, pluginToRegister := range rc.desiredStateOfWorld.GetPluginsToRegister() {
-		if !rc.actualStateOfWorld.PluginExistsWithCorrectUUID(pluginToRegister) {
-			logger.V(5).Info("Starting operationExecutor.RegisterPlugin", "plugin", pluginToRegister)
-			err := rc.operationExecutor.RegisterPlugin(ctx, pluginToRegister.SocketPath, pluginToRegister.UUID, rc.getHandlers(), rc.actualStateOfWorld)
+		if !rc.actualStateOfWorld.PluginExistsWithCorrectTimestamp(pluginToRegister) {
+			klog.V(5).InfoS("Starting operationExecutor.RegisterPlugin", "plugin", pluginToRegister)
+			err := rc.operationExecutor.RegisterPlugin(pluginToRegister.SocketPath, pluginToRegister.Timestamp, rc.getHandlers(), rc.actualStateOfWorld)
 			if err != nil &&
 				!goroutinemap.IsAlreadyExists(err) &&
 				!exponentialbackoff.IsExponentialBackoff(err) {
 				// Ignore goroutinemap.IsAlreadyExists and exponentialbackoff.IsExponentialBackoff errors, they are expected.
-				logger.Error(err, "OperationExecutor.RegisterPlugin failed", "plugin", pluginToRegister)
+				klog.ErrorS(err, "OperationExecutor.RegisterPlugin failed", "plugin", pluginToRegister)
 			}
 			if err == nil {
-				logger.V(1).Info("OperationExecutor.RegisterPlugin started", "plugin", pluginToRegister)
+				klog.V(1).InfoS("OperationExecutor.RegisterPlugin started", "plugin", pluginToRegister)
 			}
 		}
 	}

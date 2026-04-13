@@ -64,8 +64,9 @@ import (
 	"k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
 	rl "k8s.io/client-go/tools/leaderelection/resourcelock"
-	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
+
+	"k8s.io/klog/v2"
 )
 
 const (
@@ -99,11 +100,6 @@ func NewLeaderElector(lec LeaderElectionConfig) (*LeaderElector, error) {
 	if lec.Lock == nil {
 		return nil, fmt.Errorf("Lock must not be nil.")
 	}
-	id := lec.Lock.Identity()
-	if id == "" {
-		return nil, fmt.Errorf("Lock identity is empty")
-	}
-
 	le := LeaderElector{
 		config:  lec,
 		clock:   clock.RealClock{},
@@ -159,10 +155,6 @@ type LeaderElectionConfig struct {
 
 	// Name is the name of the resource lock for debugging
 	Name string
-
-	// Coordinated will use the Coordinated Leader Election feature
-	// WARNING: Coordinated leader election is ALPHA.
-	Coordinated bool
 }
 
 // LeaderCallbacks are callbacks that are triggered during certain
@@ -173,10 +165,7 @@ type LeaderElectionConfig struct {
 type LeaderCallbacks struct {
 	// OnStartedLeading is called when a LeaderElector client starts leading
 	OnStartedLeading func(context.Context)
-	// OnStoppedLeading is called when a LeaderElector client stops leading.
-	// This callback is always called when the LeaderElector exits, even if it did not start leading.
-	// Users should not assume that OnStoppedLeading is only called after OnStartedLeading.
-	// see: https://github.com/kubernetes/kubernetes/pull/127675#discussion_r1780059887
+	// OnStoppedLeading is called when a LeaderElector client stops leading
 	OnStoppedLeading func()
 	// OnNewLeader is called when the client observes a leader that is
 	// not the previously observed leader. This includes the first observed
@@ -199,8 +188,8 @@ type LeaderElector struct {
 	// clock is wrapper around time to allow for less flaky testing
 	clock clock.Clock
 
-	// used to lock the observedRecord and the observedTime
-	observedRecordLock sync.RWMutex
+	// used to lock the observedRecord
+	observedRecordLock sync.Mutex
 
 	metrics leaderMetricsAdapter
 }
@@ -209,8 +198,10 @@ type LeaderElector struct {
 // before leader election loop is stopped by ctx or it has
 // stopped holding the leader lease
 func (le *LeaderElector) Run(ctx context.Context) {
-	defer runtime.HandleCrashWithContext(ctx)
-	defer le.config.Callbacks.OnStoppedLeading()
+	defer runtime.HandleCrash()
+	defer func() {
+		le.config.Callbacks.OnStoppedLeading()
+	}()
 
 	if !le.acquire(ctx) {
 		return // ctx signalled done
@@ -254,171 +245,65 @@ func (le *LeaderElector) acquire(ctx context.Context) bool {
 	defer cancel()
 	succeeded := false
 	desc := le.config.Lock.Describe()
-	logger := klog.FromContext(ctx)
-	logger.Info("Attempting to acquire leader lease...", "lock", desc)
-	wait.JitterUntilWithContext(ctx, func(ctx context.Context) {
-		if !le.config.Coordinated {
-			succeeded = le.tryAcquireOrRenew(ctx)
-		} else {
-			succeeded = le.tryCoordinatedRenew(ctx)
-		}
+	klog.Infof("attempting to acquire leader lease %v...", desc)
+	wait.JitterUntil(func() {
+		succeeded = le.tryAcquireOrRenew(ctx)
 		le.maybeReportTransition()
 		if !succeeded {
-			logger.V(4).Info("Failed to acquire lease", "lock", desc)
+			klog.V(4).Infof("failed to acquire lease %v", desc)
 			return
 		}
 		le.config.Lock.RecordEvent("became leader")
 		le.metrics.leaderOn(le.config.Name)
-		logger.Info("Successfully acquired lease", "lock", desc)
+		klog.Infof("successfully acquired lease %v", desc)
 		cancel()
-	}, le.config.RetryPeriod, JitterFactor, true)
+	}, le.config.RetryPeriod, JitterFactor, true, ctx.Done())
 	return succeeded
 }
 
 // renew loops calling tryAcquireOrRenew and returns immediately when tryAcquireOrRenew fails or ctx signals done.
 func (le *LeaderElector) renew(ctx context.Context) {
-	defer le.config.Lock.RecordEvent("stopped leading")
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	logger := klog.FromContext(ctx)
-	wait.UntilWithContext(ctx, func(ctx context.Context) {
-		err := wait.PollUntilContextTimeout(ctx, le.config.RetryPeriod, le.config.RenewDeadline, true, func(ctx context.Context) (done bool, err error) {
-			// PollUntilContextTimeout invokes condition even when the context is canceled when immediate=true.
-			// Short-circuit this to prevent unnecessary processing and error log messages.
-			if err := ctx.Err(); err != nil {
-				return false, err
-			}
-			if !le.config.Coordinated {
-				return le.tryAcquireOrRenew(ctx), nil
-			} else {
-				return le.tryCoordinatedRenew(ctx), nil
-			}
-		})
+	wait.Until(func() {
+		timeoutCtx, timeoutCancel := context.WithTimeout(ctx, le.config.RenewDeadline)
+		defer timeoutCancel()
+		err := wait.PollImmediateUntil(le.config.RetryPeriod, func() (bool, error) {
+			return le.tryAcquireOrRenew(timeoutCtx), nil
+		}, timeoutCtx.Done())
+
 		le.maybeReportTransition()
 		desc := le.config.Lock.Describe()
 		if err == nil {
-			logger.V(5).Info("Successfully renewed lease", "lock", desc)
+			klog.V(5).Infof("successfully renewed lease %v", desc)
 			return
 		}
+		le.config.Lock.RecordEvent("stopped leading")
 		le.metrics.leaderOff(le.config.Name)
-		logger.Info("Failed to renew lease", "lock", desc, "err", err)
+		klog.Infof("failed to renew lease %v: %v", desc, err)
 		cancel()
-	}, le.config.RetryPeriod)
+	}, le.config.RetryPeriod, ctx.Done())
 
 	// if we hold the lease, give it up
 	if le.config.ReleaseOnCancel {
-		le.release(logger)
+		le.release()
 	}
 }
 
 // release attempts to release the leader lease if we have acquired it.
-func (le *LeaderElector) release(logger klog.Logger) bool {
-	ctx := context.Background()
-	timeoutCtx, timeoutCancel := context.WithTimeout(ctx, le.config.RenewDeadline)
-	defer timeoutCancel()
-	// update the resourceVersion of lease
-	oldLeaderElectionRecord, _, err := le.config.Lock.Get(timeoutCtx)
-	if err != nil {
-		if !errors.IsNotFound(err) {
-			logger.Error(err, "error retrieving resource lock", "lock", le.config.Lock.Describe())
-			return false
-		}
-		logger.Info("lease lock not found", "lock", le.config.Lock.Describe())
-		return false
-	}
-
+func (le *LeaderElector) release() bool {
 	if !le.IsLeader() {
 		return true
 	}
-	now := metav1.NewTime(le.clock.Now())
+	now := metav1.Now()
 	leaderElectionRecord := rl.LeaderElectionRecord{
-		LeaderTransitions:    oldLeaderElectionRecord.LeaderTransitions,
+		LeaderTransitions:    le.observedRecord.LeaderTransitions,
 		LeaseDurationSeconds: 1,
 		RenewTime:            now,
 		AcquireTime:          now,
 	}
-	if err := le.config.Lock.Update(timeoutCtx, leaderElectionRecord); err != nil {
-		logger.Error(err, "Failed to release lease", "lock", le.config.Lock.Describe())
-		return false
-	}
-
-	le.setObservedRecord(&leaderElectionRecord)
-	return true
-}
-
-// tryCoordinatedRenew checks if it acquired a lease and tries to renew the
-// lease if it has already been acquired. Returns true on success else returns
-// false.
-func (le *LeaderElector) tryCoordinatedRenew(ctx context.Context) bool {
-	logger := klog.FromContext(ctx)
-	now := metav1.NewTime(le.clock.Now())
-	leaderElectionRecord := rl.LeaderElectionRecord{
-		HolderIdentity:       le.config.Lock.Identity(),
-		LeaseDurationSeconds: int(le.config.LeaseDuration / time.Second),
-		RenewTime:            now,
-		AcquireTime:          now,
-	}
-
-	// 1. obtain the electionRecord
-	oldLeaderElectionRecord, oldLeaderElectionRawRecord, err := le.config.Lock.Get(ctx)
-	if err != nil {
-		if !errors.IsNotFound(err) {
-			logger.Error(err, "Error retrieving lease lock", "lock", le.config.Lock.Describe())
-			return false
-		}
-		logger.Info("Lease lock not found", "lock", le.config.Lock.Describe(), "err", err)
-		return false
-	}
-
-	// 2. Record obtained, check the Identity & Time
-	if !bytes.Equal(le.observedRawRecord, oldLeaderElectionRawRecord) {
-		le.setObservedRecord(oldLeaderElectionRecord)
-
-		le.observedRawRecord = oldLeaderElectionRawRecord
-	}
-
-	le.observedRecordLock.RLock()
-	obsTime := le.observedTime
-	le.observedRecordLock.RUnlock()
-
-	hasExpired := obsTime.Add(time.Second * time.Duration(oldLeaderElectionRecord.LeaseDurationSeconds)).Before(now.Time)
-	if hasExpired {
-		logger.Info("Lease has expired", "lock", le.config.Lock.Describe())
-		return false
-	}
-
-	if !le.IsLeader() {
-		logger.V(6).Info("Lease is held and has not yet expired", "lock", le.config.Lock.Describe(), "holder", oldLeaderElectionRecord.HolderIdentity)
-		return false
-	}
-
-	// 2b. If the lease has been marked as "end of term", don't renew it
-	if le.IsLeader() && oldLeaderElectionRecord.PreferredHolder != "" {
-		logger.V(4).Info("Lease is marked as 'end of term'", "lock", le.config.Lock.Describe())
-		// TODO: Instead of letting lease expire, the holder may deleted it directly
-		// This will not be compatible with all controllers, so it needs to be opt-in behavior.
-		// We must ensure all code guarded by this lease has successfully completed
-		// prior to releasing or there may be two processes
-		// simultaneously acting on the critical path.
-		// Usually once this returns false, the process is terminated..
-		// xref: OnStoppedLeading
-		return false
-	}
-
-	// 3. We're going to try to update. The leaderElectionRecord is set to it's default
-	// here. Let's correct it before updating.
-	if le.IsLeader() {
-		leaderElectionRecord.AcquireTime = oldLeaderElectionRecord.AcquireTime
-		leaderElectionRecord.LeaderTransitions = oldLeaderElectionRecord.LeaderTransitions
-		leaderElectionRecord.Strategy = oldLeaderElectionRecord.Strategy
-		le.metrics.slowpathExercised(le.config.Name)
-	} else {
-		leaderElectionRecord.LeaderTransitions = oldLeaderElectionRecord.LeaderTransitions + 1
-	}
-
-	// update the lock itself
-	if err = le.config.Lock.Update(ctx, leaderElectionRecord); err != nil {
-		logger.Error(err, "Failed to update lock", "lock", le.config.Lock.Describe())
+	if err := le.config.Lock.Update(context.TODO(), leaderElectionRecord); err != nil {
+		klog.Errorf("Failed to release lock: %v", err)
 		return false
 	}
 
@@ -430,8 +315,7 @@ func (le *LeaderElector) tryCoordinatedRenew(ctx context.Context) bool {
 // else it tries to renew the lease if it has already been acquired. Returns true
 // on success else returns false.
 func (le *LeaderElector) tryAcquireOrRenew(ctx context.Context) bool {
-	logger := klog.FromContext(ctx)
-	now := metav1.NewTime(le.clock.Now())
+	now := metav1.Now()
 	leaderElectionRecord := rl.LeaderElectionRecord{
 		HolderIdentity:       le.config.Lock.Identity(),
 		LeaseDurationSeconds: int(le.config.LeaseDuration / time.Second),
@@ -439,30 +323,15 @@ func (le *LeaderElector) tryAcquireOrRenew(ctx context.Context) bool {
 		AcquireTime:          now,
 	}
 
-	// 1. fast path for the leader to update optimistically assuming that the record observed
-	// last time is the current version.
-	if le.IsLeader() && le.isLeaseValid(now.Time) {
-		oldObservedRecord := le.getObservedRecord()
-		leaderElectionRecord.AcquireTime = oldObservedRecord.AcquireTime
-		leaderElectionRecord.LeaderTransitions = oldObservedRecord.LeaderTransitions
-
-		err := le.config.Lock.Update(ctx, leaderElectionRecord)
-		if err == nil {
-			le.setObservedRecord(&leaderElectionRecord)
-			return true
-		}
-		logger.V(2).Info("Failed to update lease optimistically, falling back to slow path", "lock", le.config.Lock.Describe(), "err", err)
-	}
-
-	// 2. obtain or create the ElectionRecord
+	// 1. obtain or create the ElectionRecord
 	oldLeaderElectionRecord, oldLeaderElectionRawRecord, err := le.config.Lock.Get(ctx)
 	if err != nil {
 		if !errors.IsNotFound(err) {
-			logger.Error(err, "Error retrieving lease lock", "lock", le.config.Lock.Describe())
+			klog.Errorf("error retrieving resource lock %v: %v", le.config.Lock.Describe(), err)
 			return false
 		}
 		if err = le.config.Lock.Create(ctx, leaderElectionRecord); err != nil {
-			logger.Error(err, "Error initially creating lease lock", "lock", le.config.Lock.Describe())
+			klog.Errorf("error initially creating leader election record: %v", err)
 			return false
 		}
 
@@ -471,30 +340,31 @@ func (le *LeaderElector) tryAcquireOrRenew(ctx context.Context) bool {
 		return true
 	}
 
-	// 3. Record obtained, check the Identity & Time
+	// 2. Record obtained, check the Identity & Time
 	if !bytes.Equal(le.observedRawRecord, oldLeaderElectionRawRecord) {
 		le.setObservedRecord(oldLeaderElectionRecord)
 
 		le.observedRawRecord = oldLeaderElectionRawRecord
 	}
-	if len(oldLeaderElectionRecord.HolderIdentity) > 0 && le.isLeaseValid(now.Time) && !le.IsLeader() {
-		logger.V(4).Info("Lease is held by and has not yet expired", "lock", le.config.Lock.Describe(), "holder", oldLeaderElectionRecord.HolderIdentity)
+	if len(oldLeaderElectionRecord.HolderIdentity) > 0 &&
+		le.observedTime.Add(le.config.LeaseDuration).After(now.Time) &&
+		!le.IsLeader() {
+		klog.V(4).Infof("lock is held by %v and has not yet expired", oldLeaderElectionRecord.HolderIdentity)
 		return false
 	}
 
-	// 4. We're going to try to update. The leaderElectionRecord is set to it's default
+	// 3. We're going to try to update. The leaderElectionRecord is set to it's default
 	// here. Let's correct it before updating.
 	if le.IsLeader() {
 		leaderElectionRecord.AcquireTime = oldLeaderElectionRecord.AcquireTime
 		leaderElectionRecord.LeaderTransitions = oldLeaderElectionRecord.LeaderTransitions
-		le.metrics.slowpathExercised(le.config.Name)
 	} else {
 		leaderElectionRecord.LeaderTransitions = oldLeaderElectionRecord.LeaderTransitions + 1
 	}
 
 	// update the lock itself
 	if err = le.config.Lock.Update(ctx, leaderElectionRecord); err != nil {
-		logger.Error(err, "Failed to update lease", "lock", le.config.Lock.Describe())
+		klog.Errorf("Failed to update lock: %v", err)
 		return false
 	}
 
@@ -521,24 +391,11 @@ func (le *LeaderElector) Check(maxTolerableExpiredLease time.Duration) error {
 	// If we are more than timeout seconds after the lease duration that is past the timeout
 	// on the lease renew. Time to start reporting ourselves as unhealthy. We should have
 	// died but conditions like deadlock can prevent this. (See #70819)
-	le.observedRecordLock.RLock()
-	lastObservation := le.observedTime
-	leaseDuration := le.config.LeaseDuration
-	le.observedRecordLock.RUnlock()
-
-	if le.clock.Since(lastObservation) > leaseDuration+maxTolerableExpiredLease {
+	if le.clock.Since(le.observedTime) > le.config.LeaseDuration+maxTolerableExpiredLease {
 		return fmt.Errorf("failed election to renew leadership on lease %s", le.config.Name)
 	}
 
 	return nil
-}
-
-func (le *LeaderElector) isLeaseValid(now time.Time) bool {
-	// Lock to safely read both the time and the record
-	le.observedRecordLock.RLock()
-	defer le.observedRecordLock.RUnlock()
-
-	return le.observedTime.Add(time.Second * time.Duration(le.observedRecord.LeaseDurationSeconds)).After(now)
 }
 
 // setObservedRecord will set a new observedRecord and update observedTime to the current time.
@@ -554,8 +411,8 @@ func (le *LeaderElector) setObservedRecord(observedRecord *rl.LeaderElectionReco
 // getObservedRecord returns observersRecord.
 // Protect critical sections with lock.
 func (le *LeaderElector) getObservedRecord() rl.LeaderElectionRecord {
-	le.observedRecordLock.RLock()
-	defer le.observedRecordLock.RUnlock()
+	le.observedRecordLock.Lock()
+	defer le.observedRecordLock.Unlock()
 
 	return le.observedRecord
 }

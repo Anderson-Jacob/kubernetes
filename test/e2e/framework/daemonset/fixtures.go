@@ -19,16 +19,14 @@ package daemonset
 import (
 	"context"
 	"fmt"
-	"k8s.io/klog/v2"
 
 	appsv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
-	"k8s.io/kubectl/pkg/util/podutils"
+	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller/daemon"
 	"k8s.io/kubernetes/test/e2e/framework"
-	"k8s.io/kubernetes/test/utils/format"
 )
 
 func NewDaemonSet(dsName, image string, labels map[string]string, volumes []v1.Volume, mounts []v1.VolumeMount, ports []v1.ContainerPort, args ...string) *appsv1.DaemonSet {
@@ -64,30 +62,29 @@ func NewDaemonSet(dsName, image string, labels map[string]string, volumes []v1.V
 	}
 }
 
-func CheckRunningOnAllNodes(ctx context.Context, f *framework.Framework, ds *appsv1.DaemonSet) (bool, error) {
-	nodeNames := SchedulableNodes(ctx, f.ClientSet, ds)
-	return CheckDaemonPodOnNodes(f, ds, nodeNames)(ctx)
+func CheckRunningOnAllNodes(f *framework.Framework, ds *appsv1.DaemonSet) (bool, error) {
+	nodeNames := SchedulableNodes(f.ClientSet, ds)
+	return CheckDaemonPodOnNodes(f, ds, nodeNames)()
 }
 
 // CheckPresentOnNodes will check that the daemonset will be present on at least the given number of
 // schedulable nodes.
-func CheckPresentOnNodes(ctx context.Context, c clientset.Interface, ds *appsv1.DaemonSet, ns string, numNodes int) (bool, error) {
-	nodeNames := SchedulableNodes(ctx, c, ds)
+func CheckPresentOnNodes(c clientset.Interface, ds *appsv1.DaemonSet, ns string, numNodes int) (bool, error) {
+	nodeNames := SchedulableNodes(c, ds)
 	if len(nodeNames) < numNodes {
 		return false, nil
 	}
-	return checkDaemonPodStateOnNodes(ctx, c, ds, ns, nodeNames, func(pod *v1.Pod) bool {
+	return checkDaemonPodStateOnNodes(c, ds, ns, nodeNames, func(pod *v1.Pod) bool {
 		return pod.Status.Phase != v1.PodPending
 	})
 }
 
-func SchedulableNodes(ctx context.Context, c clientset.Interface, ds *appsv1.DaemonSet) []string {
-	logger := klog.FromContext(ctx)
-	nodeList, err := c.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+func SchedulableNodes(c clientset.Interface, ds *appsv1.DaemonSet) []string {
+	nodeList, err := c.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
 	framework.ExpectNoError(err)
 	nodeNames := make([]string, 0)
 	for _, node := range nodeList.Items {
-		shouldRun, _ := daemon.NodeShouldRunDaemonPod(logger, &node, ds)
+		shouldRun, _ := daemon.NodeShouldRunDaemonPod(&node, ds)
 		if !shouldRun {
 			framework.Logf("DaemonSet pods can't tolerate node %s with taints %+v, skip checking this node", node.Name, node.Spec.Taints)
 			continue
@@ -97,16 +94,16 @@ func SchedulableNodes(ctx context.Context, c clientset.Interface, ds *appsv1.Dae
 	return nodeNames
 }
 
-func CheckDaemonPodOnNodes(f *framework.Framework, ds *appsv1.DaemonSet, nodeNames []string) func(ctx context.Context) (bool, error) {
-	return func(ctx context.Context) (bool, error) {
-		return checkDaemonPodStateOnNodes(ctx, f.ClientSet, ds, f.Namespace.Name, nodeNames, func(pod *v1.Pod) bool {
-			return podutils.IsPodAvailable(pod, ds.Spec.MinReadySeconds, metav1.Now())
+func CheckDaemonPodOnNodes(f *framework.Framework, ds *appsv1.DaemonSet, nodeNames []string) func() (bool, error) {
+	return func() (bool, error) {
+		return checkDaemonPodStateOnNodes(f.ClientSet, ds, f.Namespace.Name, nodeNames, func(pod *v1.Pod) bool {
+			return podutil.IsPodAvailable(pod, ds.Spec.MinReadySeconds, metav1.Now())
 		})
 	}
 }
 
-func checkDaemonPodStateOnNodes(ctx context.Context, c clientset.Interface, ds *appsv1.DaemonSet, ns string, nodeNames []string, stateChecker func(*v1.Pod) bool) (bool, error) {
-	podList, err := c.CoreV1().Pods(ns).List(ctx, metav1.ListOptions{})
+func checkDaemonPodStateOnNodes(c clientset.Interface, ds *appsv1.DaemonSet, ns string, nodeNames []string, stateChecker func(*v1.Pod) bool) (bool, error) {
+	podList, err := c.CoreV1().Pods(ns).List(context.TODO(), metav1.ListOptions{})
 	if err != nil {
 		framework.Logf("could not get the pod list: %v", err)
 		return false, nil
@@ -142,20 +139,14 @@ func checkDaemonPodStateOnNodes(ctx context.Context, c clientset.Interface, ds *
 	return len(nodesToPodCount) == len(nodeNames), nil
 }
 
-// CheckDaemonStatus ensures that eventually the daemon set has the desired
-// number of pods scheduled and ready. It returns a descriptive error if that
-// state is not reached in the amount of time it takes to start
-// pods. f.Timeouts.PodStart can be changed to influence that timeout.
-func CheckDaemonStatus(ctx context.Context, f *framework.Framework, dsName string) error {
-	return framework.Gomega().Eventually(ctx, framework.GetObject(f.ClientSet.AppsV1().DaemonSets(f.Namespace.Name).Get, dsName, metav1.GetOptions{})).
-		WithTimeout(f.Timeouts.PodStart).
-		Should(framework.MakeMatcher(func(ds *appsv1.DaemonSet) (failure func() string, err error) {
-			desired, scheduled, ready := ds.Status.DesiredNumberScheduled, ds.Status.CurrentNumberScheduled, ds.Status.NumberReady
-			if desired == scheduled && scheduled == ready {
-				return nil, nil
-			}
-			return func() string {
-				return fmt.Sprintf("Expected daemon set to reach state where all desired pods are scheduled and ready. Got instead DesiredScheduled: %d, CurrentScheduled: %d, Ready: %d\n%s", desired, scheduled, ready, format.Object(ds, 1))
-			}, nil
-		}))
+func CheckDaemonStatus(f *framework.Framework, dsName string) error {
+	ds, err := f.ClientSet.AppsV1().DaemonSets(f.Namespace.Name).Get(context.TODO(), dsName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	desired, scheduled, ready := ds.Status.DesiredNumberScheduled, ds.Status.CurrentNumberScheduled, ds.Status.NumberReady
+	if desired != scheduled && desired != ready {
+		return fmt.Errorf("error in daemon status. DesiredScheduled: %d, CurrentScheduled: %d, Ready: %d", desired, scheduled, ready)
+	}
+	return nil
 }

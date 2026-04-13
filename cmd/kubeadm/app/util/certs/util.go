@@ -21,10 +21,8 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"net"
-	"path/filepath"
-	"slices"
+	"path"
 	"testing"
-	"time"
 
 	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/keyutil"
@@ -39,20 +37,7 @@ func SetupCertificateAuthority(t *testing.T) (*x509.Certificate, crypto.Signer) 
 		Config: certutil.Config{CommonName: "kubernetes"},
 	})
 	if err != nil {
-		t.Fatalf("Failure while generating CA certificate and key: %v", err)
-	}
-
-	return caCert, caKey
-}
-
-// SetupIntermediateCertificateAuthority is a utility function for kubeadm testing that creates a
-// Intermediate CertificateAuthority cert/key pair
-func SetupIntermediateCertificateAuthority(t *testing.T, parentCert *x509.Certificate, parentKey crypto.Signer, cn string) (*x509.Certificate, crypto.Signer) {
-	caCert, caKey, err := pkiutil.NewIntermediateCertificateAuthority(parentCert, parentKey, &pkiutil.CertConfig{
-		Config: certutil.Config{CommonName: cn},
-	})
-	if err != nil {
-		t.Fatalf("Failure while generating intermediate CA certificate and key: %v", err)
+		t.Fatalf("failure while generating CA certificate and key: %v", err)
 	}
 
 	return caCert, caKey
@@ -66,26 +51,6 @@ func AssertCertificateIsSignedByCa(t *testing.T, cert *x509.Certificate, signing
 	}
 }
 
-// AssertCertificateHasNotBefore is a utility function for kubeadm testing that asserts if a given certificate has
-// the expected NotBefore. Truncate (round) expectedNotBefore to 1 second, since the certificate stores
-// with seconds as the maximum precision.
-func AssertCertificateHasNotBefore(t *testing.T, cert *x509.Certificate, expectedNotBefore time.Time) {
-	truncated := expectedNotBefore.Truncate(time.Second)
-	if !cert.NotBefore.Equal(truncated) {
-		t.Errorf("cert has NotBefore %v, expected %v", cert.NotBefore, truncated)
-	}
-}
-
-// AssertCertificateHasNotAfter is a utility function for kubeadm testing that asserts if a given certificate has
-// the expected NotAfter. Truncate (round) expectedNotAfter to 1 second, since the certificate stores
-// with seconds as the maximum precision.
-func AssertCertificateHasNotAfter(t *testing.T, cert *x509.Certificate, expectedNotAfter time.Time) {
-	truncated := expectedNotAfter.Truncate(time.Second)
-	if !cert.NotAfter.Equal(truncated) {
-		t.Errorf("cert has NotAfter %v, expected %v", cert.NotAfter, truncated)
-	}
-}
-
 // AssertCertificateHasCommonName is a utility function for kubeadm testing that asserts if a given certificate has
 // the expected SubjectCommonName
 func AssertCertificateHasCommonName(t *testing.T, cert *x509.Certificate, commonName string) {
@@ -95,11 +60,8 @@ func AssertCertificateHasCommonName(t *testing.T, cert *x509.Certificate, common
 }
 
 // AssertCertificateHasOrganizations is a utility function for kubeadm testing that asserts if a given certificate has
-// and only has the expected Subject.Organization
+// the expected Subject.Organization
 func AssertCertificateHasOrganizations(t *testing.T, cert *x509.Certificate, organizations ...string) {
-	if len(cert.Subject.Organization) != len(organizations) {
-		t.Fatalf("cert contains a different number of Subject.Organization, expected %v, got %v", organizations, cert.Subject.Organization)
-	}
 	for _, organization := range organizations {
 		found := false
 		for i := range cert.Subject.Organization {
@@ -116,8 +78,10 @@ func AssertCertificateHasOrganizations(t *testing.T, cert *x509.Certificate, org
 // AssertCertificateHasClientAuthUsage is a utility function for kubeadm testing that asserts if a given certificate has
 // the expected ExtKeyUsageClientAuth
 func AssertCertificateHasClientAuthUsage(t *testing.T, cert *x509.Certificate) {
-	if slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
-		return
+	for i := range cert.ExtKeyUsage {
+		if cert.ExtKeyUsage[i] == x509.ExtKeyUsageClientAuth {
+			return
+		}
 	}
 	t.Error("cert has not ClientAuth usage as expected")
 }
@@ -125,8 +89,10 @@ func AssertCertificateHasClientAuthUsage(t *testing.T, cert *x509.Certificate) {
 // AssertCertificateHasServerAuthUsage is a utility function for kubeadm testing that asserts if a given certificate has
 // the expected ExtKeyUsageServerAuth
 func AssertCertificateHasServerAuthUsage(t *testing.T, cert *x509.Certificate) {
-	if slices.Contains(cert.ExtKeyUsage, x509.ExtKeyUsageServerAuth) {
-		return
+	for i := range cert.ExtKeyUsage {
+		if cert.ExtKeyUsage[i] == x509.ExtKeyUsageServerAuth {
+			return
+		}
 	}
 	t.Error("cert is not a ServerAuth")
 }
@@ -135,7 +101,13 @@ func AssertCertificateHasServerAuthUsage(t *testing.T, cert *x509.Certificate) {
 // the expected DNSNames
 func AssertCertificateHasDNSNames(t *testing.T, cert *x509.Certificate, DNSNames ...string) {
 	for _, DNSName := range DNSNames {
-		found := slices.Contains(cert.DNSNames, DNSName)
+		found := false
+		for _, val := range cert.DNSNames {
+			if val == DNSName {
+				found = true
+				break
+			}
+		}
 
 		if !found {
 			t.Errorf("cert does not contain DNSName %s", DNSName)
@@ -258,7 +230,7 @@ func WritePKIFiles(t *testing.T, dir string, files PKIFiles) {
 	for filename, body := range files {
 		switch body := body.(type) {
 		case *x509.Certificate:
-			if err := certutil.WriteCert(filepath.Join(dir, filename), pkiutil.EncodeCertPEM(body)); err != nil {
+			if err := certutil.WriteCert(path.Join(dir, filename), pkiutil.EncodeCertPEM(body)); err != nil {
 				t.Errorf("unable to write certificate to file %q: [%v]", dir, err)
 			}
 		case *rsa.PublicKey:
@@ -266,7 +238,7 @@ func WritePKIFiles(t *testing.T, dir string, files PKIFiles) {
 			if err != nil {
 				t.Errorf("unable to write public key to file %q: [%v]", filename, err)
 			}
-			if err := keyutil.WriteKey(filepath.Join(dir, filename), publicKeyBytes); err != nil {
+			if err := keyutil.WriteKey(path.Join(dir, filename), publicKeyBytes); err != nil {
 				t.Errorf("unable to write public key to file %q: [%v]", filename, err)
 			}
 		case *rsa.PrivateKey:
@@ -274,7 +246,7 @@ func WritePKIFiles(t *testing.T, dir string, files PKIFiles) {
 			if err != nil {
 				t.Errorf("unable to write private key to file %q: [%v]", filename, err)
 			}
-			if err := keyutil.WriteKey(filepath.Join(dir, filename), privateKey); err != nil {
+			if err := keyutil.WriteKey(path.Join(dir, filename), privateKey); err != nil {
 				t.Errorf("unable to write private key to file %q: [%v]", filename, err)
 			}
 		}

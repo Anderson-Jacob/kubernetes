@@ -12,21 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build linux
-
 // Handler for containerd containers.
 package containerd
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/containerd/errdefs"
-	"github.com/opencontainers/cgroups"
+	"github.com/google/cadvisor/container/containerd/errdefs"
+	"github.com/opencontainers/runc/libcontainer/cgroups"
+	"golang.org/x/net/context"
+
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 
 	"github.com/google/cadvisor/container"
@@ -52,7 +51,6 @@ type containerdContainerHandler struct {
 	includedMetrics container.MetricSet
 
 	libcontainerHandler *containerlibcontainer.Handler
-	client              ContainerdClient
 }
 
 var _ container.ContainerHandler = &containerdContainerHandler{}
@@ -128,14 +126,7 @@ func newContainerdContainerHandler(
 		Aliases:   []string{id, name},
 	}
 
-	// Containers that don't have their own network -- this includes
-	// containers running in Kubernetes pods that use the network of the
-	// infrastructure container -- does not need their stats to be
-	// reported. This stops metrics being reported multiple times for each
-	// container in a pod.
-	metrics := common.RemoveNetMetrics(includedMetrics, cntr.Labels["io.cri-containerd.kind"] != "sandbox")
-
-	libcontainerHandler := containerlibcontainer.NewHandler(cgroupManager, rootfs, int(taskPid), metrics)
+	libcontainerHandler := containerlibcontainer.NewHandler(cgroupManager, rootfs, int(taskPid), includedMetrics)
 
 	handler := &containerdContainerHandler{
 		machineInfoFactory:  machineInfoFactory,
@@ -143,10 +134,9 @@ func newContainerdContainerHandler(
 		fsInfo:              fsInfo,
 		envs:                make(map[string]string),
 		labels:              cntr.Labels,
-		includedMetrics:     metrics,
+		includedMetrics:     includedMetrics,
 		reference:           containerReference,
 		libcontainerHandler: libcontainerHandler,
-		client:              client,
 	}
 	// Add the name and bare ID as aliases of the container.
 	handler.image = cntr.Image
@@ -174,12 +164,22 @@ func (h *containerdContainerHandler) ContainerReference() (info.ContainerReferen
 	return h.reference, nil
 }
 
+func (h *containerdContainerHandler) needNet() bool {
+	// Since containerd does not handle networking ideally we need to return based
+	// on includedMetrics list. Here the assumption is the presence of cri-containerd
+	// label
+	if h.includedMetrics.Has(container.NetworkUsageMetrics) {
+		//TODO change it to exported cri-containerd constants
+		return h.labels["io.cri-containerd.kind"] == "sandbox"
+	}
+	return false
+}
+
 func (h *containerdContainerHandler) GetSpec() (info.ContainerSpec, error) {
 	// TODO: Since we dont collect disk usage stats for containerd, we set hasFilesystem
 	// to false. Revisit when we support disk usage stats for containerd
 	hasFilesystem := false
-	hasNet := h.includedMetrics.Has(container.NetworkUsageMetrics)
-	spec, err := common.GetSpec(h.cgroupPaths, h.machineInfoFactory, hasNet, hasFilesystem)
+	spec, err := common.GetSpec(h.cgroupPaths, h.machineInfoFactory, h.needNet(), hasFilesystem)
 	spec.Labels = h.labels
 	spec.Envs = h.envs
 	spec.Image = h.image
@@ -203,6 +203,13 @@ func (h *containerdContainerHandler) GetStats() (*info.ContainerStats, error) {
 	stats, err := h.libcontainerHandler.GetStats()
 	if err != nil {
 		return stats, err
+	}
+	// Clean up stats for containers that don't have their own network - this
+	// includes containers running in Kubernetes pods that use the network of the
+	// infrastructure container. This stops metrics being reported multiple times
+	// for each container in a pod.
+	if !h.needNet() {
+		stats.Network = info.NetworkStats{}
 	}
 
 	// Get filesystem stats.
@@ -251,13 +258,4 @@ func (h *containerdContainerHandler) Cleanup() {
 func (h *containerdContainerHandler) GetContainerIPAddress() string {
 	// containerd doesnt take care of networking.So it doesnt maintain networking states
 	return ""
-}
-
-func (h *containerdContainerHandler) GetExitCode() (int, error) {
-	ctx := context.Background()
-	exitStatus, err := h.client.TaskExitStatus(ctx, h.reference.Id)
-	if err != nil {
-		return -1, err
-	}
-	return int(exitStatus), nil
 }

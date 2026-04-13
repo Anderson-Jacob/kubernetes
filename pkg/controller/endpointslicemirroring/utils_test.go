@@ -21,7 +21,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	discovery "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -29,7 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestNewEndpointSlice(t *testing.T) {
@@ -64,7 +64,7 @@ func TestNewEndpointSlice(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
 						discovery.LabelServiceName: endpoints.Name,
-						discovery.LabelManagedBy:   ControllerName,
+						discovery.LabelManagedBy:   controllerName,
 					},
 					Annotations:     map[string]string{},
 					GenerateName:    fmt.Sprintf("%s-", endpoints.Name),
@@ -86,7 +86,7 @@ func TestNewEndpointSlice(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: map[string]string{
 						discovery.LabelServiceName: endpoints.Name,
-						discovery.LabelManagedBy:   ControllerName,
+						discovery.LabelManagedBy:   controllerName,
 					},
 					Annotations:     map[string]string{"foo": "bar"},
 					GenerateName:    fmt.Sprintf("%s-", endpoints.Name),
@@ -109,7 +109,7 @@ func TestNewEndpointSlice(t *testing.T) {
 					Labels: map[string]string{
 						"foo":                      "bar",
 						discovery.LabelServiceName: endpoints.Name,
-						discovery.LabelManagedBy:   ControllerName,
+						discovery.LabelManagedBy:   controllerName,
 					},
 					Annotations:     map[string]string{},
 					GenerateName:    fmt.Sprintf("%s-", endpoints.Name),
@@ -134,7 +134,7 @@ func TestNewEndpointSlice(t *testing.T) {
 					Labels: map[string]string{
 						"foo":                      "bar",
 						discovery.LabelServiceName: endpoints.Name,
-						discovery.LabelManagedBy:   ControllerName,
+						discovery.LabelManagedBy:   controllerName,
 					},
 					Annotations:     map[string]string{"foo2": "bar2"},
 					GenerateName:    fmt.Sprintf("%s-", endpoints.Name),
@@ -162,7 +162,7 @@ func TestNewEndpointSlice(t *testing.T) {
 					Labels: map[string]string{
 						"foo":                      "bar",
 						discovery.LabelServiceName: endpoints.Name,
-						discovery.LabelManagedBy:   ControllerName,
+						discovery.LabelManagedBy:   controllerName,
 					},
 					Annotations:     map[string]string{"foo2": "bar2"},
 					GenerateName:    fmt.Sprintf("%s-", endpoints.Name),
@@ -193,7 +193,7 @@ func TestAddressToEndpoint(t *testing.T) {
 	epAddress := v1.EndpointAddress{
 		IP:       "10.1.2.3",
 		Hostname: "foo",
-		NodeName: ptr.To("node-abc"),
+		NodeName: utilpointer.StringPtr("node-abc"),
 		TargetRef: &v1.ObjectReference{
 			APIVersion: "v1",
 			Kind:       "Pod",
@@ -204,9 +204,9 @@ func TestAddressToEndpoint(t *testing.T) {
 	ready := true
 	expectedEndpoint := discovery.Endpoint{
 		Addresses: []string{"10.1.2.3"},
-		Hostname:  ptr.To("foo"),
+		Hostname:  utilpointer.StringPtr("foo"),
 		Conditions: discovery.EndpointConditions{
-			Ready: ptr.To(true),
+			Ready: utilpointer.BoolPtr(true),
 		},
 		TargetRef: &v1.ObjectReference{
 			APIVersion: "v1",
@@ -214,12 +214,11 @@ func TestAddressToEndpoint(t *testing.T) {
 			Namespace:  "default",
 			Name:       "foo",
 		},
-		NodeName: ptr.To("node-abc"),
+		NodeName: utilpointer.StringPtr("node-abc"),
 	}
 
-	ep, addrType := addressToEndpoint(epAddress, ready)
+	ep := addressToEndpoint(epAddress, ready)
 	assert.EqualValues(t, expectedEndpoint, *ep)
-	assert.EqualValues(t, discovery.AddressTypeIPv4, *addrType)
 }
 
 // Test helpers

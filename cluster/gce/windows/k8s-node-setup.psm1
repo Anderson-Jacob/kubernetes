@@ -57,8 +57,8 @@ $GCE_METADATA_SERVER = "169.254.169.254"
 # exist until an initial HNS network has been created on the Windows node - see
 # Add_InitialHnsNetwork().
 $MGMT_ADAPTER_NAME = "vEthernet (Ethernet*"
-$CRICTL_VERSION = 'v1.35.0'
-$CRICTL_SHA512 = '73572c89c62d882c31f5f3d2efef0f20c849a80bb868cbf41679fedd5f8cafa9b9d8d4a50cf78cdb1c739a935fa87e8d6bbb00d5fed04907037ecaf29410f8c3'
+$CRICTL_VERSION = 'v1.25.0'
+$CRICTL_SHA256 = '417ea8f615298732bd4ea271abff897a6e135d8c2c3af028323f4e8071b2e69d'
 
 Import-Module -Force C:\common.psm1
 
@@ -297,12 +297,6 @@ function Set-EnvironmentVars {
     "WINDOWS_ENABLE_HYPERV" = ${kube_env}['WINDOWS_ENABLE_HYPERV']
     "ENABLE_NODE_PROBLEM_DETECTOR" = ${kube_env}['ENABLE_NODE_PROBLEM_DETECTOR']
     "NODEPROBLEMDETECTOR_KUBECONFIG_FILE" = ${kube_env}['WINDOWS_NODEPROBLEMDETECTOR_KUBECONFIG_FILE']
-    "ENABLE_AUTH_PROVIDER_GCP" = ${kube_env}['ENABLE_AUTH_PROVIDER_GCP']
-    "AUTH_PROVIDER_GCP_STORAGE_PATH" = ${kube_env}['AUTH_PROVIDER_GCP_STORAGE_PATH']
-    "AUTH_PROVIDER_GCP_VERSION" = ${kube_env}['AUTH_PROVIDER_GCP_VERSION']
-    "AUTH_PROVIDER_GCP_HASH_WINDOWS_AMD64" = ${kube_env}['AUTH_PROVIDER_GCP_HASH_WINDOWS_AMD64']
-    "AUTH_PROVIDER_GCP_WINDOWS_BIN_DIR" = ${kube_env}['AUTH_PROVIDER_GCP_WINDOWS_BIN_DIR']
-    "AUTH_PROVIDER_GCP_WINDOWS_CONF_FILE" = ${kube_env}['AUTH_PROVIDER_GCP_WINDOWS_CONF_FILE']
 
     "Path" = ${env:Path} + ";" + ${kube_env}['NODE_DIR']
     "KUBE_NETWORK" = "l2bridge".ToLower()
@@ -561,7 +555,7 @@ function Create-NodePki {
 }
 
 # Creates the bootstrap kubelet kubeconfig at $env:BOOTSTRAP_KUBECONFIG.
-# https://kubernetes.io/docs/reference/access-authn-authz/kubelet-tls-bootstrapping/
+# https://kubernetes.io/docs/reference/command-line-tools-reference/kubelet-tls-bootstrapping/
 #
 # Create-NodePki() must be called first.
 #
@@ -1013,6 +1007,7 @@ function Start-WorkerServices {
   # otherwise kubelet and kube-proxy will not be able to run properly.
   $instance_name = "$(Get-InstanceMetadata 'name' | Out-String)"
   $default_kubelet_args = @(`
+      "--pod-infra-container-image=${env:INFRA_CONTAINER}",
       "--hostname-override=${instance_name}"
   )
 
@@ -1129,7 +1124,7 @@ function Verify-WorkerServices {
   $timeout = 12
   $retries = 0
   $retryDelayInSeconds = 5
-
+  
   Log-Output ("Testing node connection to API server...")
   do {
       $retries++
@@ -1137,17 +1132,17 @@ function Verify-WorkerServices {
       $host_status = & "${env:NODE_DIR}\kubectl.exe" get nodes (hostname) -o=custom-columns=:.status.conditions[4].type | Out-String
       Start-Sleep $retryDelayInSeconds
   } while (((-Not $nodes_list) -or (-Not $nodes_list.contains((hostname))) -or (-Not $host_status.contains("Ready")))-and ($retries -le $timeout))
-
+  
   If (-Not $nodes_list){
       Throw ("Node: '$(hostname)' failed to connect to API server")
-
+  
   }ElseIf (-Not $nodes_list.contains((hostname))) {
       Throw ("Node: '$(hostname)' failed to join the cluster; NODES: '`n $($nodes_list)'")
 
   }ELseIf (-Not $host_status.contains("Ready")) {
       Throw ("Node: '$(hostname)' is not in Ready state")
   }
-
+  
   Log-Output ("Node: $(hostname) successfully joined cluster `n NODES: `n $($nodes_list)")
   Verify_GceMetadataServerRouteIsPresent
 
@@ -1159,13 +1154,15 @@ function DownloadAndInstall-Crictl {
   if (-not (ShouldWrite-File ${env:NODE_DIR}\crictl.exe)) {
     return
   }
-  $url = ('https://github.com/kubernetes-sigs/cri-tools/releases/download/' +
-          $CRICTL_VERSION + '/crictl-' + $CRICTL_VERSION + '-windows-amd64.tar.gz')
+  $CRI_TOOLS_GCS_BUCKET = 'k8s-artifacts-cri-tools'
+  $url = ('https://storage.googleapis.com/' + $CRI_TOOLS_GCS_BUCKET +
+          '/release/' + $CRICTL_VERSION + '/crictl-' + $CRICTL_VERSION +
+          '-windows-amd64.tar.gz')
   MustDownload-File `
       -URLs $url `
       -OutFile ${env:NODE_DIR}\crictl.tar.gz `
-      -Hash $CRICTL_SHA512 `
-      -Algorithm SHA512
+      -Hash $CRICTL_SHA256 `
+      -Algorithm SHA256
   tar xzvf ${env:NODE_DIR}\crictl.tar.gz -C ${env:NODE_DIR}
 }
 
@@ -1540,21 +1537,10 @@ function DownloadAndInstall-NodeProblemDetector {
 #   CA_CERT
 #   NODE_PROBLEM_DETECTOR_TOKEN
 function Create-NodeProblemDetectorKubeConfig {
-  if ("${env:ENABLE_NODE_PROBLEM_DETECTOR}" -eq "standalone") {
-    if (-not [string]::IsNullOrEmpty(${kube_env]['NODE_PROBLEM_DETECTOR_TOKEN']})) {
-      Log-Output "Create-NodeProblemDetectorKubeConfig using Node Problem Detector token"
-      Create-Kubeconfig -Name 'node-problem-detector' `
-        -Path ${env:NODEPROBLEMDETECTOR_KUBECONFIG_FILE} `
-        -Token ${kube_env}['NODE_PROBLEM_DETECTOR_TOKEN']
-    } elseif (Test-Path ${env:BOOTSTRAP_KUBECONFIG}) {
-      Log-Output "Create-NodeProblemDetectorKubeConfig creating kubeconfig from kubelet kubeconfig"
-      Copy-Item ${env:BOOTSTRAP_KUBECONFIG} -Destination ${env:NODEPROBLEMDETECTOR_KUBECONFIG_FILE}
-      Log-Output ("node-problem-detector bootstrap kubeconfig:`n" +
-              "$(Get-Content -Raw ${env:NODEPROBLEMDETECTOR_KUBECONFIG_FILE})")
-    } else {
-      Log-Output "Either NODE_PROBLEM_DETECTOR_TOKEN or ${env:BOOTSTRAP_KUBECONFIG} must be set"
-      exit 1
-    }
+  if (-not [string]::IsNullOrEmpty(${env:NODEPROBLEMDETECTOR_KUBECONFIG_FILE})) {
+    Create-Kubeconfig -Name 'node-problem-detector' `
+      -Path ${env:NODEPROBLEMDETECTOR_KUBECONFIG_FILE} `
+      -Token ${kube_env}['NODE_PROBLEM_DETECTOR_TOKEN']
   }
 }
 
@@ -2299,52 +2285,6 @@ $FLUENTD_CONFIG = @'
   </record>
 </filter>
 '@
-
-# Downloads the out-of-tree kubelet image credential provider binaries.
-function DownloadAndInstall-AuthProviderGcpBinary {
-  if ("${env:ENABLE_AUTH_PROVIDER_GCP}" -eq "true") {
-    $filename = 'auth-provider-gcp.exe'
-    if (ShouldWrite-File ${env:AUTH_PROVIDER_GCP_WINDOWS_BIN_DIR}\$filename) {
-      Log-Output "Installing auth provider gcp binaries"
-      $tmp_dir = 'C:\k8s_tmp'
-      New-Item -Force -ItemType 'directory' $tmp_dir | Out-Null
-      $url = "${env:AUTH_PROVIDER_GCP_STORAGE_PATH}/${env:AUTH_PROVIDER_GCP_VERSION}/auth-provider-gcp/windows/amd64/$filename"
-      MustDownload-File -Hash $AUTH_PROVIDER_GCP_HASH_WINDOWS_AMD64 -Algorithm SHA512 -OutFile $tmp_dir\$filename -URLs $url
-      Move-Item -Force $tmp_dir\$filename ${env:AUTH_PROVIDER_GCP_WINDOWS_BIN_DIR}
-      Remove-Item -Force -Recurse $tmp_dir
-    } else {
-      Log-Output "Skipping auth provider gcp binaries installation, auth-provider-gcp.exe file already exists."
-    }
-  }
-}
-
-# Creates config file for the out-of-tree kubelet image credential provider.
-function Create-AuthProviderGcpConfig {
-  if ("${env:ENABLE_AUTH_PROVIDER_GCP}" -eq "true") {
-    if (ShouldWrite-File ${env:AUTH_PROVIDER_GCP_WINDOWS_CONF_FILE}) {
-      Log-Output "Creating auth provider gcp config file"
-      Set-Content ${env:AUTH_PROVIDER_GCP_WINDOWS_CONF_FILE} @'
-kind: CredentialProviderConfig
-apiVersion: kubelet.config.k8s.io/v1
-providers:
-  - name: auth-provider-gcp.exe
-    apiVersion: credentialprovider.kubelet.k8s.io/v1
-    matchImages:
-    - "container.cloud.google.com"
-    - "gcr.io"
-    - "*.gcr.io"
-    - "*.pkg.dev"
-    args:
-    - get-credentials
-    - --v=3
-    defaultCacheDuration: 1m
-'@
-    } else {
-      Log-Output "Skipping auth provider gcp config file creation, it already exists"
-    }
-  }
-}
-
 
 # Export all public functions:
 Export-ModuleMember -Function *-*

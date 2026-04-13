@@ -24,11 +24,10 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/pkg/errors"
+
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
-	utiltesting "k8s.io/client-go/util/testing"
-
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
 )
 
 var testKnownTargets = []string{
@@ -119,7 +118,7 @@ func TestCreatePatchSet(t *testing.T) {
 		name             string
 		targetName       string
 		patchType        types.PatchType
-		expectedPatchSet *PatchSet
+		expectedPatchSet *patchSet
 		data             string
 	}{
 		{
@@ -128,7 +127,7 @@ func TestCreatePatchSet(t *testing.T) {
 			targetName: "etcd",
 			patchType:  types.StrategicMergePatchType,
 			data:       "foo: bar\n---\nfoo: baz\n",
-			expectedPatchSet: &PatchSet{
+			expectedPatchSet: &patchSet{
 				targetName: "etcd",
 				patchType:  types.StrategicMergePatchType,
 				patches:    []string{`{"foo":"bar"}`, `{"foo":"baz"}`},
@@ -139,7 +138,7 @@ func TestCreatePatchSet(t *testing.T) {
 			targetName: "etcd",
 			patchType:  types.StrategicMergePatchType,
 			data:       `{"foo":"bar"}` + "\n---\n" + `{"foo":"baz"}`,
-			expectedPatchSet: &PatchSet{
+			expectedPatchSet: &patchSet{
 				targetName: "etcd",
 				patchType:  types.StrategicMergePatchType,
 				patches:    []string{`{"foo":"bar"}`, `{"foo":"baz"}`},
@@ -150,7 +149,7 @@ func TestCreatePatchSet(t *testing.T) {
 			targetName: "etcd",
 			patchType:  types.StrategicMergePatchType,
 			data:       `{"foo":"bar"}` + "\n---\n     ---\n" + `{"foo":"baz"}`,
-			expectedPatchSet: &PatchSet{
+			expectedPatchSet: &patchSet{
 				targetName: "etcd",
 				patchType:  types.StrategicMergePatchType,
 				patches:    []string{`{"foo":"bar"}`, `{"foo":"baz"}`},
@@ -160,7 +159,7 @@ func TestCreatePatchSet(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			ps, _ := CreatePatchSet(tc.targetName, tc.patchType, tc.data)
+			ps, _ := createPatchSet(tc.targetName, tc.patchType, tc.data)
 			if !reflect.DeepEqual(ps, tc.expectedPatchSet) {
 				t.Fatalf("expected patch set:\n%+v\ngot:\n%+v\n", tc.expectedPatchSet, ps)
 			}
@@ -173,7 +172,7 @@ func TestGetPatchSetsForPathMustBeDirectory(t *testing.T) {
 	if err != nil {
 		t.Errorf("error creating temporary file: %v", err)
 	}
-	defer utiltesting.CloseAndRemove(t, tempFile)
+	defer os.Remove(tempFile.Name())
 
 	_, _, _, err = getPatchSetsFromPath(tempFile.Name(), testKnownTargets, io.Discard)
 	var pathErr *os.PathError
@@ -188,7 +187,7 @@ func TestGetPatchSetsForPath(t *testing.T) {
 	tests := []struct {
 		name                 string
 		filesToWrite         []string
-		expectedPatchSets    []*PatchSet
+		expectedPatchSets    []*patchSet
 		expectedPatchFiles   []string
 		expectedIgnoredFiles []string
 		expectedError        bool
@@ -198,7 +197,7 @@ func TestGetPatchSetsForPath(t *testing.T) {
 			name:         "valid: patch files are sorted and non-patch files are ignored",
 			filesToWrite: []string{"kube-scheduler+merge.json", "kube-apiserver+json.yaml", "etcd.yaml", "foo", "bar.json"},
 			patchData:    patchData,
-			expectedPatchSets: []*PatchSet{
+			expectedPatchSets: []*patchSet{
 				{
 					targetName: "etcd",
 					patchType:  types.StrategicMergePatchType,
@@ -224,7 +223,7 @@ func TestGetPatchSetsForPath(t *testing.T) {
 			filesToWrite:         []string{"kube-scheduler.json"},
 			expectedPatchFiles:   []string{},
 			expectedIgnoredFiles: []string{"kube-scheduler.json"},
-			expectedPatchSets:    []*PatchSet{},
+			expectedPatchSets:    []*patchSet{},
 		},
 		{
 			name:          "invalid: bad patch type in filename returns and error",

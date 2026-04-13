@@ -20,15 +20,12 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/component-base/featuregate"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/klog/v2/ktesting"
 	v1 "k8s.io/kube-scheduler/config/v1"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 func TestApplyFeatureGates(t *testing.T) {
@@ -38,196 +35,30 @@ func TestApplyFeatureGates(t *testing.T) {
 		wantConfig *v1.Plugins
 	}{
 		{
-			name: "Feature gate DynamicResourceAllocation disabled",
-			features: map[featuregate.Feature]bool{
-				features.DynamicResourceAllocation: false,
-			},
+			name: "Feature gates disabled",
 			wantConfig: &v1.Plugins{
 				MultiPoint: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: names.SchedulingGates},
 						{Name: names.PrioritySort},
 						{Name: names.NodeUnschedulable},
 						{Name: names.NodeName},
-						{Name: names.TaintToleration, Weight: ptr.To[int32](3)},
-						{Name: names.NodeAffinity, Weight: ptr.To[int32](2)},
+						{Name: names.TaintToleration, Weight: pointer.Int32(3)},
+						{Name: names.NodeAffinity, Weight: pointer.Int32(2)},
 						{Name: names.NodePorts},
-						{Name: names.NodeResourcesFit, Weight: ptr.To[int32](1)},
+						{Name: names.NodeResourcesFit, Weight: pointer.Int32(1)},
 						{Name: names.VolumeRestrictions},
+						{Name: names.EBSLimits},
+						{Name: names.GCEPDLimits},
 						{Name: names.NodeVolumeLimits},
+						{Name: names.AzureDiskLimits},
 						{Name: names.VolumeBinding},
 						{Name: names.VolumeZone},
-						{Name: names.PodTopologySpread, Weight: ptr.To[int32](2)},
-						{Name: names.InterPodAffinity, Weight: ptr.To[int32](2)},
+						{Name: names.PodTopologySpread, Weight: pointer.Int32(2)},
+						{Name: names.InterPodAffinity, Weight: pointer.Int32(2)},
 						{Name: names.DefaultPreemption},
-						{Name: names.NodeResourcesBalancedAllocation, Weight: ptr.To[int32](1)},
-						{Name: names.ImageLocality, Weight: ptr.To[int32](1)},
+						{Name: names.NodeResourcesBalancedAllocation, Weight: pointer.Int32(1)},
+						{Name: names.ImageLocality, Weight: pointer.Int32(1)},
 						{Name: names.DefaultBinder},
-						// NodeDeclaredFeatures not added as we set emmulation version in the test to 1.34 when DRA is disabled.
-					},
-				},
-			},
-		},
-		{
-			name: "Feature gate DynamicResourceAllocation enabled",
-			features: map[featuregate.Feature]bool{
-				features.DynamicResourceAllocation: true,
-			},
-			wantConfig: &v1.Plugins{
-				MultiPoint: v1.PluginSet{
-					Enabled: []v1.Plugin{
-						{Name: names.SchedulingGates},
-						{Name: names.PrioritySort},
-						{Name: names.NodeUnschedulable},
-						{Name: names.NodeName},
-						{Name: names.TaintToleration, Weight: ptr.To[int32](3)},
-						{Name: names.NodeAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.NodePorts},
-						{Name: names.NodeResourcesFit, Weight: ptr.To[int32](1)},
-						{Name: names.VolumeRestrictions},
-						{Name: names.NodeVolumeLimits},
-						{Name: names.VolumeBinding},
-						{Name: names.VolumeZone},
-						{Name: names.PodTopologySpread, Weight: ptr.To[int32](2)},
-						{Name: names.InterPodAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.DynamicResources, Weight: ptr.To[int32](2)},
-						{Name: names.DefaultPreemption},
-						{Name: names.NodeResourcesBalancedAllocation, Weight: ptr.To[int32](1)},
-						{Name: names.ImageLocality, Weight: ptr.To[int32](1)},
-						{Name: names.DefaultBinder},
-						{Name: names.NodeDeclaredFeatures},
-					},
-				},
-			},
-		},
-		{
-			name: "Feature gate NodeDeclaredFeatures enabled",
-			features: map[featuregate.Feature]bool{
-				features.NodeDeclaredFeatures: true,
-			},
-			wantConfig: &v1.Plugins{
-				MultiPoint: v1.PluginSet{
-					Enabled: []v1.Plugin{
-						{Name: names.SchedulingGates},
-						{Name: names.PrioritySort},
-						{Name: names.NodeUnschedulable},
-						{Name: names.NodeName},
-						{Name: names.TaintToleration, Weight: ptr.To[int32](3)},
-						{Name: names.NodeAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.NodePorts},
-						{Name: names.NodeResourcesFit, Weight: ptr.To[int32](1)},
-						{Name: names.VolumeRestrictions},
-						{Name: names.NodeVolumeLimits},
-						{Name: names.VolumeBinding},
-						{Name: names.VolumeZone},
-						{Name: names.PodTopologySpread, Weight: ptr.To[int32](2)},
-						{Name: names.InterPodAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.DynamicResources, Weight: ptr.To[int32](2)},
-						{Name: names.DefaultPreemption},
-						{Name: names.NodeResourcesBalancedAllocation, Weight: ptr.To[int32](1)},
-						{Name: names.ImageLocality, Weight: ptr.To[int32](1)},
-						{Name: names.DefaultBinder},
-						{Name: names.NodeDeclaredFeatures},
-					},
-				},
-			},
-		},
-		{
-			name: "Feature gate NodeDeclaredFeatures disabled",
-			features: map[featuregate.Feature]bool{
-				features.NodeDeclaredFeatures: false,
-			},
-			wantConfig: &v1.Plugins{
-				MultiPoint: v1.PluginSet{
-					Enabled: []v1.Plugin{
-						{Name: names.SchedulingGates},
-						{Name: names.PrioritySort},
-						{Name: names.NodeUnschedulable},
-						{Name: names.NodeName},
-						{Name: names.TaintToleration, Weight: ptr.To[int32](3)},
-						{Name: names.NodeAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.NodePorts},
-						{Name: names.NodeResourcesFit, Weight: ptr.To[int32](1)},
-						{Name: names.VolumeRestrictions},
-						{Name: names.NodeVolumeLimits},
-						{Name: names.VolumeBinding},
-						{Name: names.VolumeZone},
-						{Name: names.PodTopologySpread, Weight: ptr.To[int32](2)},
-						{Name: names.InterPodAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.DynamicResources, Weight: ptr.To[int32](2)},
-						{Name: names.DefaultPreemption},
-						{Name: names.NodeResourcesBalancedAllocation, Weight: ptr.To[int32](1)},
-						{Name: names.ImageLocality, Weight: ptr.To[int32](1)},
-						{Name: names.DefaultBinder},
-					},
-				},
-			},
-		},
-		{
-			name: "Feature gate GangScheduling enabled",
-			features: map[featuregate.Feature]bool{
-				features.GangScheduling:  true,
-				features.GenericWorkload: true,
-			},
-			wantConfig: &v1.Plugins{
-				MultiPoint: v1.PluginSet{
-					Enabled: []v1.Plugin{
-						{Name: names.SchedulingGates},
-						{Name: names.PrioritySort},
-						{Name: names.NodeUnschedulable},
-						{Name: names.NodeName},
-						{Name: names.TaintToleration, Weight: ptr.To[int32](3)},
-						{Name: names.NodeAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.NodePorts},
-						{Name: names.NodeResourcesFit, Weight: ptr.To[int32](1)},
-						{Name: names.VolumeRestrictions},
-						{Name: names.NodeVolumeLimits},
-						{Name: names.VolumeBinding},
-						{Name: names.VolumeZone},
-						{Name: names.PodTopologySpread, Weight: ptr.To[int32](2)},
-						{Name: names.InterPodAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.DynamicResources, Weight: ptr.To[int32](2)},
-						{Name: names.DefaultPreemption},
-						{Name: names.NodeResourcesBalancedAllocation, Weight: ptr.To[int32](1)},
-						{Name: names.ImageLocality, Weight: ptr.To[int32](1)},
-						{Name: names.DefaultBinder},
-						{Name: names.NodeDeclaredFeatures},
-						{Name: names.GangScheduling},
-					},
-				},
-			},
-		},
-		{
-			name: "Feature gate TopologyAwareWorkloadScheduling enabled",
-			features: map[featuregate.Feature]bool{
-				features.GenericWorkload:                 true,
-				features.TopologyAwareWorkloadScheduling: true,
-			},
-			wantConfig: &v1.Plugins{
-				MultiPoint: v1.PluginSet{
-					Enabled: []v1.Plugin{
-						{Name: names.SchedulingGates},
-						{Name: names.PrioritySort},
-						{Name: names.NodeUnschedulable},
-						{Name: names.NodeName},
-						{Name: names.TaintToleration, Weight: ptr.To[int32](3)},
-						{Name: names.NodeAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.NodePorts},
-						{Name: names.NodeResourcesFit, Weight: ptr.To[int32](1)},
-						{Name: names.VolumeRestrictions},
-						{Name: names.NodeVolumeLimits},
-						{Name: names.VolumeBinding},
-						{Name: names.VolumeZone},
-						{Name: names.PodTopologySpread, Weight: ptr.To[int32](2)},
-						{Name: names.InterPodAffinity, Weight: ptr.To[int32](2)},
-						{Name: names.DynamicResources, Weight: ptr.To[int32](2)},
-						{Name: names.DefaultPreemption},
-						{Name: names.NodeResourcesBalancedAllocation, Weight: ptr.To[int32](1)},
-						{Name: names.ImageLocality, Weight: ptr.To[int32](1)},
-						{Name: names.DefaultBinder},
-						{Name: names.NodeDeclaredFeatures},
-						{Name: names.TopologyPlacementGenerator},
-						{Name: names.PodGroupPodsCount, Weight: ptr.To[int32](1)},
 					},
 				},
 			},
@@ -236,10 +67,9 @@ func TestApplyFeatureGates(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if draEnabled, draExists := test.features[features.DynamicResourceAllocation]; draExists && !draEnabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, feature.DefaultFeatureGate, version.MustParse("1.34"))
+			for k, v := range test.features {
+				defer featuregatetesting.SetFeatureGateDuringTest(t, feature.DefaultFeatureGate, k, v)()
 			}
-			featuregatetesting.SetFeatureGatesDuringTest(t, feature.DefaultFeatureGate, test.features)
 
 			gotConfig := getDefaultPlugins()
 			if diff := cmp.Diff(test.wantConfig, gotConfig); diff != "" {
@@ -410,8 +240,8 @@ func TestMergePlugins(t *testing.T) {
 			customPlugins: &v1.Plugins{
 				Filter: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: "Plugin1", Weight: ptr.To[int32](2)},
-						{Name: "Plugin3", Weight: ptr.To[int32](3)},
+						{Name: "Plugin1", Weight: pointer.Int32(2)},
+						{Name: "Plugin3", Weight: pointer.Int32(3)},
 					},
 				},
 			},
@@ -427,9 +257,9 @@ func TestMergePlugins(t *testing.T) {
 			expectedPlugins: &v1.Plugins{
 				Filter: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: "Plugin1", Weight: ptr.To[int32](2)},
+						{Name: "Plugin1", Weight: pointer.Int32(2)},
 						{Name: "Plugin2"},
-						{Name: "Plugin3", Weight: ptr.To[int32](3)},
+						{Name: "Plugin3", Weight: pointer.Int32(3)},
 					},
 				},
 			},
@@ -439,8 +269,8 @@ func TestMergePlugins(t *testing.T) {
 			customPlugins: &v1.Plugins{
 				Filter: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: "Plugin2", Weight: ptr.To[int32](2)},
-						{Name: "Plugin1", Weight: ptr.To[int32](1)},
+						{Name: "Plugin2", Weight: pointer.Int32(2)},
+						{Name: "Plugin1", Weight: pointer.Int32(1)},
 					},
 				},
 			},
@@ -456,8 +286,8 @@ func TestMergePlugins(t *testing.T) {
 			expectedPlugins: &v1.Plugins{
 				Filter: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: "Plugin1", Weight: ptr.To[int32](1)},
-						{Name: "Plugin2", Weight: ptr.To[int32](2)},
+						{Name: "Plugin1", Weight: pointer.Int32(1)},
+						{Name: "Plugin2", Weight: pointer.Int32(2)},
 						{Name: "Plugin3"},
 					},
 				},
@@ -469,9 +299,9 @@ func TestMergePlugins(t *testing.T) {
 				Filter: v1.PluginSet{
 					Enabled: []v1.Plugin{
 						{Name: "Plugin1"},
-						{Name: "Plugin2", Weight: ptr.To[int32](2)},
+						{Name: "Plugin2", Weight: pointer.Int32(2)},
 						{Name: "Plugin3"},
-						{Name: "Plugin2", Weight: ptr.To[int32](4)},
+						{Name: "Plugin2", Weight: pointer.Int32(4)},
 					},
 				},
 			},
@@ -488,9 +318,9 @@ func TestMergePlugins(t *testing.T) {
 				Filter: v1.PluginSet{
 					Enabled: []v1.Plugin{
 						{Name: "Plugin1"},
-						{Name: "Plugin2", Weight: ptr.To[int32](4)},
+						{Name: "Plugin2", Weight: pointer.Int32(4)},
 						{Name: "Plugin3"},
-						{Name: "Plugin2", Weight: ptr.To[int32](2)},
+						{Name: "Plugin2", Weight: pointer.Int32(2)},
 					},
 				},
 			},
@@ -571,7 +401,7 @@ func TestMergePlugins(t *testing.T) {
 			customPlugins: &v1.Plugins{
 				MultiPoint: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: "DefaultPlugin", Weight: ptr.To[int32](5)},
+						{Name: "DefaultPlugin", Weight: pointer.Int32(5)},
 					},
 				},
 			},
@@ -585,7 +415,7 @@ func TestMergePlugins(t *testing.T) {
 			expectedPlugins: &v1.Plugins{
 				MultiPoint: v1.PluginSet{
 					Enabled: []v1.Plugin{
-						{Name: "DefaultPlugin", Weight: ptr.To[int32](5)},
+						{Name: "DefaultPlugin", Weight: pointer.Int32(5)},
 					},
 				},
 			},
@@ -684,8 +514,7 @@ func TestMergePlugins(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			logger, _ := ktesting.NewTestContext(t)
-			gotPlugins := mergePlugins(logger, test.defaultPlugins, test.customPlugins)
+			gotPlugins := mergePlugins(test.defaultPlugins, test.customPlugins)
 			if d := cmp.Diff(test.expectedPlugins, gotPlugins); d != "" {
 				t.Fatalf("plugins mismatch (-want +got):\n%s", d)
 			}

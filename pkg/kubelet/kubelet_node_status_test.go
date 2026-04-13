@@ -33,29 +33,23 @@ import (
 	"github.com/stretchr/testify/require"
 
 	cadvisorapi "github.com/google/cadvisor/info/v1"
-	"github.com/google/go-cmp/cmp"
-
 	v1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/apimachinery/pkg/util/strategicpatch"
 	"k8s.io/apimachinery/pkg/util/uuid"
-	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/rest"
 	core "k8s.io/client-go/testing"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	"k8s.io/component-base/version"
 	kubeletapis "k8s.io/kubelet/pkg/apis"
-	"k8s.io/kubernetes/pkg/features"
 	cadvisortest "k8s.io/kubernetes/pkg/kubelet/cadvisor/testing"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
@@ -64,7 +58,6 @@ import (
 	kubeletvolume "k8s.io/kubernetes/pkg/kubelet/volumemanager"
 	taintutil "k8s.io/kubernetes/pkg/util/taints"
 	"k8s.io/kubernetes/pkg/volume/util"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	netutils "k8s.io/utils/net"
 )
 
@@ -167,29 +160,7 @@ func (lcm *localCM) GetCapacity(localStorageCapacityIsolation bool) v1.ResourceL
 	return lcm.capacity
 }
 
-type delegatingNodeLister struct {
-	client clientset.Interface
-}
-
-func (l delegatingNodeLister) Get(name string) (*v1.Node, error) {
-	return l.client.CoreV1().Nodes().Get(context.Background(), name, metav1.GetOptions{})
-}
-
-func (l delegatingNodeLister) List(selector labels.Selector) (ret []*v1.Node, err error) {
-	opts := metav1.ListOptions{}
-	if selector != nil {
-		opts.LabelSelector = selector.String()
-	}
-	nodeList, err := l.client.CoreV1().Nodes().List(context.Background(), opts)
-	if err != nil {
-		return nil, err
-	}
-	nodes := make([]*v1.Node, len(nodeList.Items))
-	return nodes, nil
-}
-
 func TestUpdateNewNodeStatus(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	cases := []struct {
 		desc                string
 		nodeStatusMaxImages int32
@@ -214,7 +185,7 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 			}
 			inputImageList, expectedImageList := generateTestingImageLists(numTestImages, int(tc.nodeStatusMaxImages))
 			testKubelet := newTestKubeletWithImageList(
-				t, inputImageList, false /* controllerAttachDetachEnabled */, true /*initFakeVolumePlugin*/, true /* localStorageCapacityIsolation */, false /*excludePodAdmitHandlers*/, false /*enableResizing*/)
+				t, inputImageList, false /* controllerAttachDetachEnabled */, true /*initFakeVolumePlugin*/, true /* localStorageCapacityIsolation */)
 			defer testKubelet.Cleanup()
 			kubelet := testKubelet.kubelet
 			kubelet.nodeStatusMaxImages = tc.nodeStatusMaxImages
@@ -239,7 +210,6 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 			kubeClient := testKubelet.fakeKubeClient
 			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 			kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
 			machineInfo := &cadvisorapi.MachineInfo{
 				MachineID:      "123",
 				SystemUUID:     "abc",
@@ -297,7 +267,7 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 						Architecture:            goruntime.GOARCH,
 						ContainerRuntimeVersion: "test://1.5.0",
 						KubeletVersion:          version.Get().String(),
-						KubeProxyVersion:        "",
+						KubeProxyVersion:        version.Get().String(),
 					},
 					Capacity: v1.ResourceList{
 						v1.ResourceCPU:              *resource.NewMilliQuantity(2000, resource.DecimalSI),
@@ -319,15 +289,15 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 				},
 			}
 
-			kubelet.updateRuntimeUp(tCtx)
-			require.NoError(t, kubelet.updateNodeStatus(tCtx))
+			kubelet.updateRuntimeUp()
+			assert.NoError(t, kubelet.updateNodeStatus())
 			actions := kubeClient.Actions()
 			require.Len(t, actions, 2)
 			require.True(t, actions[1].Matches("patch", "nodes"))
-			require.Equal(t, "status", actions[1].GetSubresource())
+			require.Equal(t, actions[1].GetSubresource(), "status")
 
 			updatedNode, err := applyNodeStatusPatch(&existingNode, actions[1].(core.PatchActionImpl).GetPatch())
-			require.NoError(t, err)
+			assert.NoError(t, err)
 			for i, cond := range updatedNode.Status.Conditions {
 				assert.False(t, cond.LastHeartbeatTime.IsZero(), "LastHeartbeatTime for %v condition is zero", cond.Type)
 				assert.False(t, cond.LastTransitionTime.IsZero(), "LastTransitionTime for %v condition is zero", cond.Type)
@@ -339,13 +309,12 @@ func TestUpdateNewNodeStatus(t *testing.T) {
 			assert.Equal(t, v1.NodeReady, updatedNode.Status.Conditions[len(updatedNode.Status.Conditions)-1].Type,
 				"NotReady should be last")
 			assert.Len(t, updatedNode.Status.Images, len(expectedImageList))
-			assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", cmp.Diff(expectedNode, updatedNode))
+			assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", diff.ObjectDiff(expectedNode, updatedNode))
 		})
 	}
 }
 
 func TestUpdateExistingNodeStatus(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -419,7 +388,6 @@ func TestUpdateExistingNodeStatus(t *testing.T) {
 		},
 	}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -477,7 +445,7 @@ func TestUpdateExistingNodeStatus(t *testing.T) {
 				Architecture:            goruntime.GOARCH,
 				ContainerRuntimeVersion: "test://1.5.0",
 				KubeletVersion:          version.Get().String(),
-				KubeProxyVersion:        "",
+				KubeProxyVersion:        version.Get().String(),
 			},
 			Capacity: v1.ResourceList{
 				v1.ResourceCPU:              *resource.NewMilliQuantity(2000, resource.DecimalSI),
@@ -509,8 +477,8 @@ func TestUpdateExistingNodeStatus(t *testing.T) {
 		},
 	}
 
-	kubelet.updateRuntimeUp(tCtx)
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	kubelet.updateRuntimeUp()
+	assert.NoError(t, kubelet.updateNodeStatus())
 
 	actions := kubeClient.Actions()
 	assert.Len(t, actions, 2)
@@ -534,11 +502,10 @@ func TestUpdateExistingNodeStatus(t *testing.T) {
 	// Version skew workaround. See: https://github.com/kubernetes/kubernetes/issues/16961
 	assert.Equal(t, v1.NodeReady, updatedNode.Status.Conditions[len(updatedNode.Status.Conditions)-1].Type,
 		"NodeReady should be the last condition")
-	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", cmp.Diff(expectedNode, updatedNode))
+	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", diff.ObjectDiff(expectedNode, updatedNode))
 }
 
 func TestUpdateExistingNodeStatusTimeout(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	if testing.Short() {
 		t.Skip("skipping test in short mode.")
 	}
@@ -548,7 +515,7 @@ func TestUpdateExistingNodeStatusTimeout(t *testing.T) {
 
 	// set up a listener that hangs connections
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	assert.NoError(t, err)
 	defer ln.Close()
 	go func() {
 		// accept connections and just let them hang
@@ -568,7 +535,7 @@ func TestUpdateExistingNodeStatusTimeout(t *testing.T) {
 		QPS:     -1,
 		Timeout: time.Second,
 	}
-	require.NoError(t, err)
+	assert.NoError(t, err)
 
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
@@ -592,7 +559,7 @@ func TestUpdateExistingNodeStatusTimeout(t *testing.T) {
 	}
 
 	// should return an error, but not hang
-	require.Error(t, kubelet.updateNodeStatus(tCtx))
+	assert.Error(t, kubelet.updateNodeStatus())
 
 	// should have attempted multiple times
 	if actualAttempts := atomic.LoadInt64(&attempts); actualAttempts < nodeStatusUpdateRetry {
@@ -605,7 +572,6 @@ func TestUpdateExistingNodeStatusTimeout(t *testing.T) {
 }
 
 func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -632,7 +598,6 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 	kubeClient := testKubelet.fakeKubeClient
 	existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -683,7 +648,7 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 				Architecture:            goruntime.GOARCH,
 				ContainerRuntimeVersion: "test://1.5.0",
 				KubeletVersion:          version.Get().String(),
-				KubeProxyVersion:        "",
+				KubeProxyVersion:        version.Get().String(),
 			},
 			Capacity: v1.ResourceList{
 				v1.ResourceCPU:              *resource.NewMilliQuantity(2000, resource.DecimalSI),
@@ -716,13 +681,13 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 
 	checkNodeStatus := func(status v1.ConditionStatus, reason string) {
 		kubeClient.ClearActions()
-		require.NoError(t, kubelet.updateNodeStatus(tCtx))
+		assert.NoError(t, kubelet.updateNodeStatus())
 		actions := kubeClient.Actions()
 		require.Len(t, actions, 2)
 		require.True(t, actions[1].Matches("patch", "nodes"))
-		require.Equal(t, "status", actions[1].GetSubresource())
+		require.Equal(t, actions[1].GetSubresource(), "status")
 
-		updatedNode, err := kubeClient.CoreV1().Nodes().Get(tCtx, testKubeletHostname, metav1.GetOptions{})
+		updatedNode, err := kubeClient.CoreV1().Nodes().Get(context.TODO(), testKubeletHostname, metav1.GetOptions{})
 		require.NoError(t, err, "can't apply node status patch")
 
 		for i, cond := range updatedNode.Status.Conditions {
@@ -745,23 +710,23 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 			LastHeartbeatTime:  metav1.Time{},
 			LastTransitionTime: metav1.Time{},
 		}
-		assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", cmp.Diff(expectedNode, updatedNode))
+		assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", diff.ObjectDiff(expectedNode, updatedNode))
 	}
 
 	// TODO(random-liu): Refactor the unit test to be table driven test.
 	// Should report kubelet not ready if the runtime check is out of date
 	clock.SetTime(time.Now().Add(-maxWaitForContainerRuntime))
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 
 	// Should report kubelet ready if the runtime check is updated
 	clock.SetTime(time.Now())
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionTrue, "KubeletReady")
 
 	// Should report kubelet not ready if the runtime check is out of date
 	clock.SetTime(time.Now().Add(-maxWaitForContainerRuntime))
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 
 	// Should report kubelet not ready if the runtime check failed
@@ -769,19 +734,19 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 	// Inject error into fake runtime status check, node should be NotReady
 	fakeRuntime.StatusErr = fmt.Errorf("injected runtime status error")
 	clock.SetTime(time.Now())
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 
 	fakeRuntime.StatusErr = nil
 
 	// Should report node not ready if runtime status is nil.
 	fakeRuntime.RuntimeStatus = nil
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 
 	// Should report node not ready if runtime status is empty.
 	fakeRuntime.RuntimeStatus = &kubecontainer.RuntimeStatus{}
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 
 	// Should report node not ready if RuntimeReady is false.
@@ -791,7 +756,7 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 			{Type: kubecontainer.NetworkReady, Status: true},
 		},
 	}
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 
 	// Should report node ready if RuntimeReady is true.
@@ -801,7 +766,7 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 			{Type: kubecontainer.NetworkReady, Status: true},
 		},
 	}
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionTrue, "KubeletReady")
 
 	// Should report node not ready if NetworkReady is false.
@@ -811,24 +776,22 @@ func TestUpdateNodeStatusWithRuntimeStateError(t *testing.T) {
 			{Type: kubecontainer.NetworkReady, Status: false},
 		},
 	}
-	kubelet.updateRuntimeUp(tCtx)
+	kubelet.updateRuntimeUp()
 	checkNodeStatus(v1.ConditionFalse, "KubeletNotReady")
 }
 
 func TestUpdateNodeStatusError(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
 	kubelet.kubeClient = nil // ensure only the heartbeat client is used
 	// No matching node for the kubelet
 	testKubelet.fakeKubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{}}).ReactionChain
-	require.Error(t, kubelet.updateNodeStatus(tCtx))
+	assert.Error(t, kubelet.updateNodeStatus())
 	assert.Len(t, testKubelet.fakeKubeClient.Actions(), nodeStatusUpdateRetry)
 }
 
 func TestUpdateNodeStatusWithLease(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	clock := testKubelet.fakeClock
@@ -850,15 +813,11 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	// Since this test retroactively overrides the stub container manager,
 	// we have to regenerate default status setters.
 	kubelet.setNodeStatusFuncs = kubelet.defaultNodeStatusFuncs()
-	// You will add up to 50% of nodeStatusReportFrequency of additional random latency for
-	// kubelet to determine if update node status is needed due to time passage. We need to
-	// take that into consideration to ensure this test pass all time.
-	kubelet.nodeStatusReportFrequency = 30 * time.Second
+	kubelet.nodeStatusReportFrequency = time.Minute
 
 	kubeClient := testKubelet.fakeKubeClient
 	existingNode := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*existingNode}}).ReactionChain
-	kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
 	machineInfo := &cadvisorapi.MachineInfo{
 		MachineID:      "123",
 		SystemUUID:     "abc",
@@ -917,7 +876,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 				Architecture:            goruntime.GOARCH,
 				ContainerRuntimeVersion: "test://1.5.0",
 				KubeletVersion:          version.Get().String(),
-				KubeProxyVersion:        "",
+				KubeProxyVersion:        version.Get().String(),
 			},
 			Capacity: v1.ResourceList{
 				v1.ResourceCPU:              *resource.NewMilliQuantity(2000, resource.DecimalSI),
@@ -951,8 +910,8 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 
 	// Update node status when node status is created.
 	// Report node status.
-	kubelet.updateRuntimeUp(tCtx)
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	kubelet.updateRuntimeUp()
+	assert.NoError(t, kubelet.updateNodeStatus())
 
 	actions := kubeClient.Actions()
 	assert.Len(t, actions, 2)
@@ -966,7 +925,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 		cond.LastHeartbeatTime = cond.LastHeartbeatTime.Rfc3339Copy()
 		cond.LastTransitionTime = cond.LastTransitionTime.Rfc3339Copy()
 	}
-	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", cmp.Diff(expectedNode, updatedNode))
+	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", diff.ObjectDiff(expectedNode, updatedNode))
 
 	// Version skew workaround. See: https://github.com/kubernetes/kubernetes/issues/16961
 	assert.Equal(t, v1.NodeReady, updatedNode.Status.Conditions[len(updatedNode.Status.Conditions)-1].Type,
@@ -975,7 +934,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	// Update node status again when nothing is changed (except heartbeat time).
 	// Report node status if it has exceeded the duration of nodeStatusReportFrequency.
 	clock.Step(time.Minute)
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	assert.NoError(t, kubelet.updateNodeStatus())
 
 	// 2 more action (There were 2 actions before).
 	actions = kubeClient.Actions()
@@ -995,12 +954,12 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	for i, cond := range expectedNode.Status.Conditions {
 		expectedNode.Status.Conditions[i].LastHeartbeatTime = metav1.NewTime(cond.LastHeartbeatTime.Time.Add(time.Minute)).Rfc3339Copy()
 	}
-	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", cmp.Diff(expectedNode, updatedNode))
+	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode, updatedNode), "%s", diff.ObjectDiff(expectedNode, updatedNode))
 
 	// Update node status again when nothing is changed (except heartbeat time).
 	// Do not report node status if it is within the duration of nodeStatusReportFrequency.
 	clock.Step(10 * time.Second)
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	assert.NoError(t, kubelet.updateNodeStatus())
 
 	// Only 1 more action (There were 4 actions before).
 	actions = kubeClient.Actions()
@@ -1018,7 +977,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	newMachineInfo := oldMachineInfo.Clone()
 	newMachineInfo.MemoryCapacity = uint64(newMemoryCapacity)
 	kubelet.setCachedMachineInfo(newMachineInfo)
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	assert.NoError(t, kubelet.updateNodeStatus())
 
 	// 2 more action (There were 5 actions before).
 	actions = kubeClient.Actions()
@@ -1050,7 +1009,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	updatedNode.Spec.PodCIDR = podCIDRs[0]
 	updatedNode.Spec.PodCIDRs = podCIDRs
 	kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*updatedNode}}).ReactionChain
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	assert.NoError(t, kubelet.updateNodeStatus())
 	assert.Equal(t, strings.Join(podCIDRs, ","), kubelet.runtimeState.podCIDR(), "Pod CIDR should be updated now")
 	// 2 more action (There were 7 actions before).
 	actions = kubeClient.Actions()
@@ -1063,7 +1022,7 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 	clock.Step(10 * time.Second)
 	assert.Equal(t, strings.Join(podCIDRs, ","), kubelet.runtimeState.podCIDR(), "Pod CIDR should already be updated")
 
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	assert.NoError(t, kubelet.updateNodeStatus())
 	// Only 1 more action (There were 9 actions before).
 	actions = kubeClient.Actions()
 	assert.Len(t, actions, 10)
@@ -1071,7 +1030,6 @@ func TestUpdateNodeStatusWithLease(t *testing.T) {
 }
 
 func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	cases := []struct {
 		desc                  string
 		existingVolumes       []v1.UniqueVolumeName // volumes to initially populate volumeManager
@@ -1132,21 +1090,20 @@ func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
 			kubelet.setCachedMachineInfo(&cadvisorapi.MachineInfo{})
 
 			// override test volumeManager
-			fakeVolumeManager := kubeletvolume.NewFakeVolumeManager(tc.existingVolumes, 0, nil, false)
+			fakeVolumeManager := kubeletvolume.NewFakeVolumeManager(tc.existingVolumes)
 			kubelet.volumeManager = fakeVolumeManager
 
 			// Only test VolumesInUse setter
-			kubelet.setNodeStatusFuncs = []func(context.Context, *v1.Node) error{
+			kubelet.setNodeStatusFuncs = []func(*v1.Node) error{
 				nodestatus.VolumesInUse(kubelet.volumeManager.ReconcilerStatesHasBeenSynced,
 					kubelet.volumeManager.GetVolumesInUse),
 			}
 
 			kubeClient := testKubelet.fakeKubeClient
 			kubeClient.ReactionChain = fake.NewSimpleClientset(&v1.NodeList{Items: []v1.Node{*tc.existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
 
 			// Execute
-			require.NoError(t, kubelet.updateNodeStatus(tCtx))
+			assert.NoError(t, kubelet.updateNodeStatus())
 
 			// Validate
 			actions := kubeClient.Actions()
@@ -1158,177 +1115,19 @@ func TestUpdateNodeStatusAndVolumesInUseWithNodeLease(t *testing.T) {
 
 				updatedNode, err := applyNodeStatusPatch(tc.existingNode, patchAction.GetPatch())
 				require.NoError(t, err)
-				assert.True(t, apiequality.Semantic.DeepEqual(tc.expectedNode, updatedNode), "%s", cmp.Diff(tc.expectedNode, updatedNode))
+				assert.True(t, apiequality.Semantic.DeepEqual(tc.expectedNode, updatedNode), "%s", diff.ObjectDiff(tc.expectedNode, updatedNode))
 			} else {
 				assert.Len(t, actions, 1)
 				assert.IsType(t, core.GetActionImpl{}, actions[0])
 			}
 
 			reportedInUse := fakeVolumeManager.GetVolumesReportedInUse()
-			assert.True(t, apiequality.Semantic.DeepEqual(tc.expectedReportedInUse, reportedInUse), "%s", cmp.Diff(tc.expectedReportedInUse, reportedInUse))
-		})
-	}
-}
-
-func TestFastStatusUpdateOnce(t *testing.T) {
-	tests := []struct {
-		name            string
-		beforeMarkReady int
-		beforeNextReady int
-		beforeTimeout   int
-		wantCalls       int
-		patchFailures   int
-		wantPatches     int
-	}{
-		{
-			name:            "timeout after third loop",
-			beforeMarkReady: 9,
-			beforeNextReady: 9,
-			beforeTimeout:   2,
-			wantCalls:       3,
-		},
-		{
-			name:            "already ready on third loop",
-			beforeMarkReady: 9,
-			beforeNextReady: 1,
-			beforeTimeout:   9,
-			wantCalls:       2,
-		},
-		{
-			name:            "turns ready on third loop",
-			beforeMarkReady: 2,
-			beforeNextReady: 9,
-			beforeTimeout:   9,
-			wantCalls:       3,
-			wantPatches:     1,
-		},
-		{
-			name:            "turns ready on second loop then first patch fails",
-			beforeMarkReady: 1,
-			beforeNextReady: 9,
-			beforeTimeout:   9,
-			wantCalls:       3,
-			patchFailures:   1,
-			wantPatches:     2,
-		},
-		{
-			name:            "turns ready on second loop then all patches fail",
-			beforeMarkReady: 1,
-			beforeNextReady: 9,
-			beforeTimeout:   9,
-			wantCalls:       nodeStatusUpdateRetry + 2,
-			patchFailures:   nodeStatusUpdateRetry + 2,
-			wantPatches:     nodeStatusUpdateRetry + 1,
-		},
-	}
-
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-			defer testKubelet.Cleanup()
-			kubelet := testKubelet.kubelet
-			// Ensure we capture actions on the heartbeat client only.
-			// We don't set it to nil or GetNode() doesn't read from nodeLister.
-			kubelet.kubeClient = &fake.Clientset{}
-			kubeClient := testKubelet.fakeKubeClient
-
-			node := &v1.Node{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: string(kubelet.nodeName),
-				},
-				Status: v1.NodeStatus{
-					Conditions: []v1.NodeCondition{
-						{
-							Type:    v1.NodeReady,
-							Status:  v1.ConditionFalse,
-							Reason:  "NotReady",
-							Message: "Node not ready",
-						},
-					},
-				},
-			}
-
-			nodeLister := testNodeLister{[]*v1.Node{node.DeepCopy()}}
-			kubelet.nodeLister = nodeLister
-
-			callCount := 0
-			// The original node status functions turn the node ready.
-			nodeStatusFuncs := kubelet.setNodeStatusFuncs
-			kubelet.setNodeStatusFuncs = []func(context.Context, *v1.Node) error{func(ctx context.Context, node *v1.Node) error {
-				assert.False(t, kubelet.containerRuntimeReadyExpected)
-				callCount++
-				var lastErr error
-				if callCount > tc.beforeMarkReady {
-					for _, f := range nodeStatusFuncs {
-						if err := f(ctx, node); err != nil {
-							lastErr = err
-						}
-					}
-				}
-				if callCount > tc.beforeNextReady {
-					nodeLister.nodes[0].Status.Conditions[0].Status = v1.ConditionTrue
-				}
-				if callCount > tc.beforeTimeout {
-					testKubelet.fakeClock.Step(nodeReadyGracePeriod)
-				}
-				return lastErr
-			}}
-
-			patchCount := 0
-			kubeClient.AddReactor("patch", "nodes", func(action core.Action) (bool, runtime.Object, error) {
-				assert.False(t, kubelet.containerRuntimeReadyExpected)
-				patchCount++
-				if patchCount > tc.patchFailures {
-					return false, nil, nil
-				}
-				return true, nil, fmt.Errorf("try again")
-			})
-
-			kubelet.fastStatusUpdateOnce()
-
-			assert.True(t, kubelet.containerRuntimeReadyExpected)
-			assert.Equal(t, tc.wantCalls, callCount)
-			assert.Equal(t, tc.wantPatches, patchCount)
-
-			actions := kubeClient.Actions()
-			if tc.wantPatches == 0 {
-				require.Empty(t, actions)
-				return
-			}
-
-			// patch, then patch, get, patch, get, patch, ... up to initial patch + nodeStatusUpdateRetry patches
-			expectedActions := 2*tc.wantPatches - 2
-			if tc.wantPatches == 1 {
-				expectedActions = 1
-			}
-			require.Len(t, actions, expectedActions)
-
-			for i, action := range actions {
-				if i%2 == 0 && i > 0 {
-					require.IsType(t, core.GetActionImpl{}, action)
-					continue
-				}
-
-				require.IsType(t, core.PatchActionImpl{}, action)
-				patchAction := action.(core.PatchActionImpl)
-
-				updatedNode, err := applyNodeStatusPatch(node, patchAction.GetPatch())
-				require.NoError(t, err)
-				seenNodeReady := false
-				for _, c := range updatedNode.Status.Conditions {
-					if c.Type == v1.NodeReady {
-						assert.Equal(t, v1.ConditionTrue, c.Status)
-						seenNodeReady = true
-					}
-				}
-				assert.True(t, seenNodeReady)
-			}
+			assert.True(t, apiequality.Semantic.DeepEqual(tc.expectedReportedInUse, reportedInUse), "%s", diff.ObjectDiff(tc.expectedReportedInUse, reportedInUse))
 		})
 	}
 }
 
 func TestRegisterWithApiServer(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -1375,7 +1174,7 @@ func TestRegisterWithApiServer(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		kubelet.registerWithAPIServer(tCtx)
+		kubelet.registerWithAPIServer()
 		done <- struct{}{}
 	}()
 	select {
@@ -1387,17 +1186,12 @@ func TestRegisterWithApiServer(t *testing.T) {
 }
 
 func TestTryRegisterWithApiServer(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	alreadyExists := &apierrors.StatusError{
 		ErrStatus: metav1.Status{Reason: metav1.StatusReasonAlreadyExists},
 	}
 
 	conflict := &apierrors.StatusError{
 		ErrStatus: metav1.Status{Reason: metav1.StatusReasonConflict},
-	}
-
-	forbidden := &apierrors.StatusError{
-		ErrStatus: metav1.Status{Reason: metav1.StatusReasonForbidden},
 	}
 
 	newNode := func(cmad bool) *v1.Node {
@@ -1422,19 +1216,18 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 	}
 
 	cases := []struct {
-		name                   string
-		newNode                *v1.Node
-		existingNode           *v1.Node
-		createError            error
-		getError               error
-		patchError             error
-		deleteError            error
-		expectedResult         bool
-		expectedActions        int
-		testSavedNode          bool
-		getOnForbiddenDisabled bool
-		savedNodeIndex         int
-		savedNodeCMAD          bool
+		name            string
+		newNode         *v1.Node
+		existingNode    *v1.Node
+		createError     error
+		getError        error
+		patchError      error
+		deleteError     error
+		expectedResult  bool
+		expectedActions int
+		testSavedNode   bool
+		savedNodeIndex  int
+		savedNodeCMAD   bool
 	}{
 		{
 			name:            "success case - new node",
@@ -1449,25 +1242,6 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			existingNode:    newNode(true),
 			expectedResult:  true,
 			expectedActions: 2,
-		},
-		{
-			name:            "success case - existing node - create forbidden - no change in CMAD",
-			newNode:         newNode(true),
-			createError:     forbidden,
-			existingNode:    newNode(true),
-			expectedResult:  true,
-			expectedActions: 2,
-		},
-		{
-			name:            "success case - existing node - create forbidden - CMAD disabled",
-			newNode:         newNode(false),
-			createError:     forbidden,
-			existingNode:    newNode(true),
-			expectedResult:  true,
-			expectedActions: 3,
-			testSavedNode:   true,
-			savedNodeIndex:  2,
-			savedNodeCMAD:   false,
 		},
 		{
 			name:            "success case - existing node - CMAD disabled",
@@ -1499,14 +1273,6 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 			expectedActions: 1,
 		},
 		{
-			name:                   "create failed with forbidden - get-on-forbidden feature is disabled",
-			newNode:                newNode(false),
-			getOnForbiddenDisabled: true,
-			createError:            forbidden,
-			expectedResult:         false,
-			expectedActions:        1,
-		},
-		{
 			name:            "get existing node failed",
 			newNode:         newNode(false),
 			createError:     alreadyExists,
@@ -1526,72 +1292,65 @@ func TestTryRegisterWithApiServer(t *testing.T) {
 	}
 
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if tc.getOnForbiddenDisabled {
-				featuregatetesting.SetFeatureGateEmulationVersionDuringTest(t, utilfeature.DefaultFeatureGate, utilversion.MustParse("1.32"))
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.KubeletRegistrationGetOnExistsOnly, true)
-			}
-			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled is a don't-care for this test */)
-			defer testKubelet.Cleanup()
-			kubelet := testKubelet.kubelet
-			kubeClient := testKubelet.fakeKubeClient
+		testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled is a don't-care for this test */)
+		defer testKubelet.Cleanup()
+		kubelet := testKubelet.kubelet
+		kubeClient := testKubelet.fakeKubeClient
 
-			kubeClient.AddReactor("create", "nodes", func(action core.Action) (bool, runtime.Object, error) {
-				return true, nil, tc.createError
-			})
-			kubeClient.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
-				// Return an existing (matching) node on get.
-				return true, tc.existingNode, tc.getError
-			})
-			kubeClient.AddReactor("patch", "nodes", func(action core.Action) (bool, runtime.Object, error) {
-				if action.GetSubresource() == "status" {
-					return true, nil, tc.patchError
-				}
-				return notImplemented(action)
-			})
-			kubeClient.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
-				return true, nil, tc.deleteError
-			})
-			addNotImplatedReaction(kubeClient)
-
-			result := kubelet.tryRegisterWithAPIServer(tCtx, tc.newNode)
-			require.Equal(t, tc.expectedResult, result, "test [%s]", tc.name)
-
-			actions := kubeClient.Actions()
-			assert.Len(t, actions, tc.expectedActions, "test [%s]", tc.name)
-
-			if tc.testSavedNode {
-				var savedNode *v1.Node
-
-				t.Logf("actions: %v: %+v", len(actions), actions)
-				action := actions[tc.savedNodeIndex]
-				if action.GetVerb() == "create" {
-					createAction := action.(core.CreateAction)
-					obj := createAction.GetObject()
-					require.IsType(t, &v1.Node{}, obj)
-					savedNode = obj.(*v1.Node)
-				} else if action.GetVerb() == "patch" {
-					patchAction := action.(core.PatchActionImpl)
-					var err error
-					savedNode, err = applyNodeStatusPatch(tc.existingNode, patchAction.GetPatch())
-					require.NoError(t, err)
-				}
-
-				actualCMAD, _ := strconv.ParseBool(savedNode.Annotations[util.ControllerManagedAttachAnnotation])
-				assert.Equal(t, tc.savedNodeCMAD, actualCMAD, "test [%s]", tc.name)
-			}
+		kubeClient.AddReactor("create", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+			return true, nil, tc.createError
 		})
+		kubeClient.AddReactor("get", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+			// Return an existing (matching) node on get.
+			return true, tc.existingNode, tc.getError
+		})
+		kubeClient.AddReactor("patch", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+			if action.GetSubresource() == "status" {
+				return true, nil, tc.patchError
+			}
+			return notImplemented(action)
+		})
+		kubeClient.AddReactor("delete", "nodes", func(action core.Action) (bool, runtime.Object, error) {
+			return true, nil, tc.deleteError
+		})
+		addNotImplatedReaction(kubeClient)
+
+		result := kubelet.tryRegisterWithAPIServer(tc.newNode)
+		require.Equal(t, tc.expectedResult, result, "test [%s]", tc.name)
+
+		actions := kubeClient.Actions()
+		assert.Len(t, actions, tc.expectedActions, "test [%s]", tc.name)
+
+		if tc.testSavedNode {
+			var savedNode *v1.Node
+
+			t.Logf("actions: %v: %+v", len(actions), actions)
+			action := actions[tc.savedNodeIndex]
+			if action.GetVerb() == "create" {
+				createAction := action.(core.CreateAction)
+				obj := createAction.GetObject()
+				require.IsType(t, &v1.Node{}, obj)
+				savedNode = obj.(*v1.Node)
+			} else if action.GetVerb() == "patch" {
+				patchAction := action.(core.PatchActionImpl)
+				var err error
+				savedNode, err = applyNodeStatusPatch(tc.existingNode, patchAction.GetPatch())
+				require.NoError(t, err)
+			}
+
+			actualCMAD, _ := strconv.ParseBool(savedNode.Annotations[util.ControllerManagedAttachAnnotation])
+			assert.Equal(t, tc.savedNodeCMAD, actualCMAD, "test [%s]", tc.name)
+		}
 	}
 }
 
 func TestUpdateNewNodeStatusTooLargeReservation(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	const nodeStatusMaxImages = 5
 
 	// generate one more in inputImageList than we configure the Kubelet to report
 	inputImageList, _ := generateTestingImageLists(nodeStatusMaxImages+1, nodeStatusMaxImages)
 	testKubelet := newTestKubeletWithImageList(
-		t, inputImageList, false /* controllerAttachDetachEnabled */, true /* initFakeVolumePlugin */, true /*localStorageCapacityIsolation*/, false /*excludePodAdmitHandlers*/, false /*enableResizing*/)
+		t, inputImageList, false /* controllerAttachDetachEnabled */, true /* initFakeVolumePlugin */, true)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
 	kubelet.nodeStatusMaxImages = nodeStatusMaxImages
@@ -1643,16 +1402,16 @@ func TestUpdateNewNodeStatusTooLargeReservation(t *testing.T) {
 		},
 	}
 
-	kubelet.updateRuntimeUp(tCtx)
-	require.NoError(t, kubelet.updateNodeStatus(tCtx))
+	kubelet.updateRuntimeUp()
+	assert.NoError(t, kubelet.updateNodeStatus())
 	actions := kubeClient.Actions()
-	require.Len(t, actions, 1)
-	require.True(t, actions[0].Matches("patch", "nodes"))
-	require.Equal(t, "status", actions[0].GetSubresource())
+	require.Len(t, actions, 2)
+	require.True(t, actions[1].Matches("patch", "nodes"))
+	require.Equal(t, actions[1].GetSubresource(), "status")
 
-	updatedNode, err := applyNodeStatusPatch(&existingNode, actions[0].(core.PatchActionImpl).GetPatch())
-	require.NoError(t, err)
-	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode.Status.Allocatable, updatedNode.Status.Allocatable), "%s", cmp.Diff(expectedNode.Status.Allocatable, updatedNode.Status.Allocatable))
+	updatedNode, err := applyNodeStatusPatch(&existingNode, actions[1].(core.PatchActionImpl).GetPatch())
+	assert.NoError(t, err)
+	assert.True(t, apiequality.Semantic.DeepEqual(expectedNode.Status.Allocatable, updatedNode.Status.Allocatable), "%s", diff.ObjectDiff(expectedNode.Status.Allocatable, updatedNode.Status.Allocatable))
 }
 
 func TestUpdateDefaultLabels(t *testing.T) {
@@ -2171,7 +1930,6 @@ func TestUpdateDefaultResources(t *testing.T) {
 }
 
 func TestReconcileHugePageResource(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	hugePageResourceName64Ki := v1.ResourceName("hugepages-64Ki")
 	hugePageResourceName2Mi := v1.ResourceName("hugepages-2Mi")
@@ -2456,7 +2214,7 @@ func TestReconcileHugePageResource(t *testing.T) {
 			defer testKubelet.Cleanup()
 			kubelet := testKubelet.kubelet
 
-			needsUpdate := kubelet.reconcileHugePageResource(logger, tc.initialNode, tc.existingNode)
+			needsUpdate := kubelet.reconcileHugePageResource(tc.initialNode, tc.existingNode)
 			assert.Equal(t, tc.needsUpdate, needsUpdate, tc.name)
 			assert.Equal(t, tc.expectedNode, tc.existingNode, tc.name)
 		})
@@ -2464,7 +2222,6 @@ func TestReconcileHugePageResource(t *testing.T) {
 
 }
 func TestReconcileExtendedResource(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	testKubelet.kubelet.kubeClient = nil // ensure only the heartbeat client is used
 	testKubelet.kubelet.containerManager = cm.NewStubContainerManagerWithExtendedResource(true /* shouldResetExtendedResourceCapacity*/)
@@ -2645,7 +2402,7 @@ func TestReconcileExtendedResource(t *testing.T) {
 		defer testKubelet.Cleanup()
 		kubelet := testKubelet.kubelet
 
-		needsUpdate := kubelet.reconcileExtendedResource(logger, tc.initialNode, tc.existingNode)
+		needsUpdate := kubelet.reconcileExtendedResource(tc.initialNode, tc.existingNode)
 		assert.Equal(t, tc.needsUpdate, needsUpdate, tc.name)
 		assert.Equal(t, tc.expectedNode, tc.existingNode, tc.name)
 	}
@@ -2712,7 +2469,8 @@ func TestValidateNodeIPParam(t *testing.T) {
 	}
 	addrs, err := net.InterfaceAddrs()
 	if err != nil {
-		assert.Errorf(t, err, "Unable to obtain a list of the node's unicast interface addresses.")
+		assert.Error(t, err, fmt.Sprintf(
+			"Unable to obtain a list of the node's unicast interface addresses."))
 	}
 	for _, addr := range addrs {
 		var ip net.IP
@@ -2735,15 +2493,14 @@ func TestValidateNodeIPParam(t *testing.T) {
 	for _, test := range tests {
 		err := validateNodeIP(netutils.ParseIPSloppy(test.nodeIP))
 		if test.success {
-			require.NoErrorf(t, err, "test %s", test.testName)
+			assert.NoError(t, err, "test %s", test.testName)
 		} else {
-			assert.Errorf(t, err, "test %s", test.testName)
+			assert.Error(t, err, fmt.Sprintf("test %s", test.testName))
 		}
 	}
 }
 
 func TestRegisterWithApiServerWithTaint(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -2767,24 +2524,25 @@ func TestRegisterWithApiServerWithTaint(t *testing.T) {
 
 	addNotImplatedReaction(kubeClient)
 
-	unschedulableTaint := v1.Taint{
-		Key:    v1.TaintNodeUnschedulable,
-		Effect: v1.TaintEffectNoSchedule,
-	}
-	// Mark node with unschedulable taints
-	kubelet.registerWithTaints = []v1.Taint{unschedulableTaint}
+	// Make node to be unschedulable.
+	kubelet.registerSchedulable = false
 
 	// Reset kubelet status for each test.
 	kubelet.registrationCompleted = false
 
 	// Register node to apiserver.
-	kubelet.registerWithAPIServer(tCtx)
+	kubelet.registerWithAPIServer()
 
 	// Check the unschedulable taint.
 	got := gotNode.(*v1.Node)
+	unschedulableTaint := &v1.Taint{
+		Key:    v1.TaintNodeUnschedulable,
+		Effect: v1.TaintEffectNoSchedule,
+	}
 
-	require.True(t,
-		taintutil.TaintExists(got.Spec.Taints, &unschedulableTaint),
+	require.Equal(t,
+		true,
+		taintutil.TaintExists(got.Spec.Taints, unschedulableTaint),
 		"test unschedulable taint for TaintNodesByCondition")
 }
 
@@ -2938,14 +2696,13 @@ func TestNodeStatusHasChanged(t *testing.T) {
 			statusCopy := tc.status.DeepCopy()
 			changed := nodeStatusHasChanged(tc.originalStatus, tc.status)
 			assert.Equal(t, tc.expectChange, changed, "Expect node status change to be %t, but got %t.", tc.expectChange, changed)
-			assert.True(t, apiequality.Semantic.DeepEqual(originalStatusCopy, tc.originalStatus), "%s", cmp.Diff(originalStatusCopy, tc.originalStatus))
-			assert.True(t, apiequality.Semantic.DeepEqual(statusCopy, tc.status), "%s", cmp.Diff(statusCopy, tc.status))
+			assert.True(t, apiequality.Semantic.DeepEqual(originalStatusCopy, tc.originalStatus), "%s", diff.ObjectDiff(originalStatusCopy, tc.originalStatus))
+			assert.True(t, apiequality.Semantic.DeepEqual(statusCopy, tc.status), "%s", diff.ObjectDiff(statusCopy, tc.status))
 		})
 	}
 }
 
 func TestUpdateNodeAddresses(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -3075,15 +2832,15 @@ func TestUpdateNodeAddresses(t *testing.T) {
 				},
 			}
 
-			_, err := kubeClient.CoreV1().Nodes().Update(tCtx, oldNode, metav1.UpdateOptions{})
-			require.NoError(t, err)
-			kubelet.setNodeStatusFuncs = []func(context.Context, *v1.Node) error{
-				func(_ context.Context, node *v1.Node) error {
+			_, err := kubeClient.CoreV1().Nodes().Update(context.TODO(), oldNode, metav1.UpdateOptions{})
+			assert.NoError(t, err)
+			kubelet.setNodeStatusFuncs = []func(*v1.Node) error{
+				func(node *v1.Node) error {
 					node.Status.Addresses = expectedNode.Status.Addresses
 					return nil
 				},
 			}
-			require.NoError(t, kubelet.updateNodeStatus(tCtx))
+			assert.NoError(t, kubelet.updateNodeStatus())
 
 			actions := kubeClient.Actions()
 			lastAction := actions[len(actions)-1]
@@ -3093,140 +2850,7 @@ func TestUpdateNodeAddresses(t *testing.T) {
 			updatedNode, err := applyNodeStatusPatch(oldNode, patchAction.GetPatch())
 			require.NoError(t, err)
 
-			assert.True(t, apiequality.Semantic.DeepEqual(updatedNode, expectedNode), "%s", cmp.Diff(expectedNode, updatedNode))
-		})
-	}
-}
-
-func TestIsUpdateStatusPeriodExpired(t *testing.T) {
-	testcases := []struct {
-		name                       string
-		lastStatusReportTime       time.Time
-		delayAfterNodeStatusChange time.Duration
-		expectExpired              bool
-	}{
-		{
-			name:                       "no status update before and no delay",
-			lastStatusReportTime:       time.Time{},
-			delayAfterNodeStatusChange: 0,
-			expectExpired:              true,
-		},
-		{
-			name:                       "no status update before and existing delay",
-			lastStatusReportTime:       time.Time{},
-			delayAfterNodeStatusChange: 30 * time.Second,
-			expectExpired:              true,
-		},
-		{
-			name:                       "not expired and no delay",
-			lastStatusReportTime:       time.Now().Add(-4 * time.Minute),
-			delayAfterNodeStatusChange: 0,
-			expectExpired:              false,
-		},
-		{
-			name:                       "not expired",
-			lastStatusReportTime:       time.Now().Add(-5 * time.Minute),
-			delayAfterNodeStatusChange: time.Minute,
-			expectExpired:              false,
-		},
-		{
-			name:                       "expired",
-			lastStatusReportTime:       time.Now().Add(-4 * time.Minute),
-			delayAfterNodeStatusChange: -2 * time.Minute,
-			expectExpired:              true,
-		},
-		{
-			name:                       "Delay exactly at threshold",
-			lastStatusReportTime:       time.Now().Add(-5 * time.Minute),
-			delayAfterNodeStatusChange: 0,
-			expectExpired:              true,
-		},
-	}
-
-	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-	kubelet.nodeStatusReportFrequency = 5 * time.Minute
-
-	for _, tc := range testcases {
-		kubelet.lastStatusReportTime = tc.lastStatusReportTime
-		kubelet.delayAfterNodeStatusChange = tc.delayAfterNodeStatusChange
-		expired := kubelet.isUpdateStatusPeriodExpired()
-		assert.Equal(t, tc.expectExpired, expired, tc.name)
-	}
-}
-
-func TestCalculateDelay(t *testing.T) {
-	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-	kubelet.nodeStatusReportFrequency = 5 * time.Minute
-
-	for i := 0; i < 100; i++ {
-		randomDelay := kubelet.calculateDelay()
-		assert.LessOrEqual(t, randomDelay.Abs(), kubelet.nodeStatusReportFrequency/2)
-	}
-}
-
-func TestSetNodeStatusDeclaredFeatures(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	testCases := []struct {
-		name               string
-		featureGateEnabled bool
-		discoveredFeatures []string
-		expectedFeatures   []string
-	}{
-		{
-			name:               "Feature gate enabled, features discovered",
-			featureGateEnabled: true,
-			discoveredFeatures: []string{"feature1", "feature2"},
-			expectedFeatures:   []string{"feature1", "feature2"},
-		},
-		{
-			name:               "Feature gate disabled",
-			featureGateEnabled: false,
-			discoveredFeatures: []string{"feature1", "feature2"},
-			expectedFeatures:   nil,
-		},
-		{
-			name:               "Feature gate enabled, no features discovered",
-			featureGateEnabled: true,
-			discoveredFeatures: nil,
-			expectedFeatures:   nil,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, tc.featureGateEnabled)
-
-			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-			defer testKubelet.Cleanup()
-			kubelet := testKubelet.kubelet
-			kubelet.nodeDeclaredFeatures = tc.discoveredFeatures
-			kubelet.kubeClient = nil
-
-			kubeClient := testKubelet.fakeKubeClient
-			existingNode := v1.Node{ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname}}
-			kubeClient.ReactionChain = fake.NewClientset(&v1.NodeList{Items: []v1.Node{existingNode}}).ReactionChain
-			kubelet.nodeLister = delegatingNodeLister{client: kubeClient}
-			machineInfo := &cadvisorapi.MachineInfo{}
-			kubelet.setCachedMachineInfo(machineInfo)
-
-			// We need to force a status update, so we make the last status report time old.
-			kubelet.lastStatusReportTime = time.Now().Add(-time.Hour)
-			require.NoError(t, kubelet.updateNodeStatus(tCtx))
-
-			actions := kubeClient.Actions()
-			// We expect a get and a patch
-			require.Len(t, actions, 2)
-			require.True(t, actions[1].Matches("patch", "nodes"))
-			require.Equal(t, "status", actions[1].GetSubresource())
-
-			updatedNode, err := applyNodeStatusPatch(&existingNode, actions[1].(core.PatchActionImpl).GetPatch())
-			require.NoError(t, err)
-
-			assert.Equal(t, tc.expectedFeatures, updatedNode.Status.DeclaredFeatures)
+			assert.True(t, apiequality.Semantic.DeepEqual(updatedNode, expectedNode), "%s", diff.ObjectDiff(expectedNode, updatedNode))
 		})
 	}
 }

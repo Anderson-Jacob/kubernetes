@@ -1,8 +1,20 @@
 # See the OWNERS docs at https://go.k8s.io/owners
 
 approvers:
-  - sig-cli-maintainers
+  - deads2k
+  - pwittrock
+  - seans3
+  - soltysh
+  - eddiezane
+  - brianpursley
+  - KnVerey
 reviewers:
-  - sig-cli-reviewers
+  - deads2k
+  - pwittrock
+  - seans3
+  - soltysh
+  - eddiezane
+  - brianpursley
+  - KnVerey
 labels:
   - sig/cli

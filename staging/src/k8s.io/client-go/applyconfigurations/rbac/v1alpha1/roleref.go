@@ -18,20 +18,15 @@ limitations under the License.
 
 package v1alpha1
 
-// RoleRefApplyConfiguration represents a declarative configuration of the RoleRef type for use
+// RoleRefApplyConfiguration represents an declarative configuration of the RoleRef type for use
 // with apply.
-//
-// RoleRef contains information that points to the role being used
 type RoleRefApplyConfiguration struct {
-	// APIGroup is the group for the resource being referenced
 	APIGroup *string `json:"apiGroup,omitempty"`
-	// Kind is the type of resource being referenced
-	Kind *string `json:"kind,omitempty"`
-	// Name is the name of resource being referenced
-	Name *string `json:"name,omitempty"`
+	Kind     *string `json:"kind,omitempty"`
+	Name     *string `json:"name,omitempty"`
 }
 
-// RoleRefApplyConfiguration constructs a declarative configuration of the RoleRef type for use with
+// RoleRefApplyConfiguration constructs an declarative configuration of the RoleRef type for use with
 // apply.
 func RoleRef() *RoleRefApplyConfiguration {
 	return &RoleRefApplyConfiguration{}

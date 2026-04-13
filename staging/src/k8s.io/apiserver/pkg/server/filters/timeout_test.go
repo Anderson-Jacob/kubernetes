@@ -23,7 +23,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io"
+	"io/ioutil"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -121,7 +121,7 @@ func TestTimeout(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Errorf("got res.StatusCode %d; expected %d", res.StatusCode, http.StatusOK)
 	}
-	body, _ := io.ReadAll(res.Body)
+	body, _ := ioutil.ReadAll(res.Body)
 	if string(body) != resp {
 		t.Errorf("got body %q; expected %q", string(body), resp)
 	}
@@ -143,7 +143,7 @@ func TestTimeout(t *testing.T) {
 	if res.StatusCode != http.StatusGatewayTimeout {
 		t.Errorf("got res.StatusCode %d; expected %d", res.StatusCode, http.StatusGatewayTimeout)
 	}
-	body, _ = io.ReadAll(res.Body)
+	body, _ = ioutil.ReadAll(res.Body)
 	status := &metav1.Status{}
 	if err := json.Unmarshal(body, status); err != nil {
 		t.Fatal(err)
@@ -272,8 +272,6 @@ func TestTimeoutRequestHeaders(t *testing.T) {
 		})
 	}
 
-	testDone := make(chan struct{})
-	defer close(testDone)
 	ts := httptest.NewServer(
 		withDeadline(
 			WithTimeoutForNonLongRunningRequests(
@@ -282,13 +280,8 @@ func TestTimeoutRequestHeaders(t *testing.T) {
 					cancel()
 					// mutate request Headers
 					// Authorization filter does it for example
-					for {
-						select {
-						case <-testDone:
-							return
-						default:
-							req.Header.Set("Test", "post")
-						}
+					for j := 0; j < 10000; j++ {
+						req.Header.Set("Test", "post")
 					}
 				}),
 				func(r *http.Request, requestInfo *request.RequestInfo) bool {
@@ -308,8 +301,8 @@ func TestTimeoutRequestHeaders(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if actual, expected := res.StatusCode, http.StatusGatewayTimeout; actual != expected {
-		t.Errorf("got status code %d; expected %d", actual, expected)
+	if res.StatusCode != http.StatusGatewayTimeout {
+		t.Errorf("got res.StatusCde %d; expected %d", res.StatusCode, http.StatusServiceUnavailable)
 	}
 	res.Body.Close()
 }
@@ -330,8 +323,6 @@ func TestTimeoutWithLogging(t *testing.T) {
 		})
 	}
 
-	testDone := make(chan struct{})
-	defer close(testDone)
 	ts := httptest.NewServer(
 		WithHTTPLogging(
 			withDeadline(
@@ -341,13 +332,8 @@ func TestTimeoutWithLogging(t *testing.T) {
 						cancel()
 						// mutate request Headers
 						// Authorization filter does it for example
-						for {
-							select {
-							case <-testDone:
-								return
-							default:
-								req.Header.Set("Test", "post")
-							}
+						for j := 0; j < 10000; j++ {
+							req.Header.Set("Test", "post")
 						}
 					}),
 					func(r *http.Request, requestInfo *request.RequestInfo) bool {
@@ -368,8 +354,8 @@ func TestTimeoutWithLogging(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if actual, expected := res.StatusCode, http.StatusGatewayTimeout; actual != expected {
-		t.Errorf("got status code %d; expected %d", actual, expected)
+	if res.StatusCode != http.StatusGatewayTimeout {
+		t.Errorf("got res.StatusCode %d; expected %d", res.StatusCode, http.StatusServiceUnavailable)
 	}
 	res.Body.Close()
 }
@@ -408,9 +394,7 @@ func TestErrConnKilled(t *testing.T) {
 	if isStackTraceLoggedByRuntime(capturedOutput) {
 		t.Errorf("unexpected stack trace in log, actual = %v", capturedOutput)
 	}
-	// For the sake of simplicity and clarity this matches the full log line.
-	// This is not part of the Kubernetes API and could change.
-	if !strings.Contains(capturedOutput, `"Timeout or abort while handling" logger="UnhandledError" method="GET" URI="/" auditID=""`) {
+	if !strings.Contains(capturedOutput, `timeout or abort while handling: method=GET URI="/" audit-ID=""`) {
 		t.Errorf("unexpected output captured actual = %v", capturedOutput)
 	}
 }
@@ -503,9 +487,7 @@ func TestErrConnKilledHTTP2(t *testing.T) {
 	if isStackTraceLoggedByRuntime(capturedOutput) {
 		t.Errorf("unexpected stack trace in log, actual = %v", capturedOutput)
 	}
-	// For the sake of simplicity and clarity this matches the full log line.
-	// This is not part of the Kubernetes API and could change.
-	if !strings.Contains(capturedOutput, `"Timeout or abort while handling" logger="UnhandledError" method="GET" URI="/" auditID=""`) {
+	if !strings.Contains(capturedOutput, `timeout or abort while handling: method=GET URI="/" audit-ID=""`) {
 		t.Errorf("unexpected output captured actual = %v", capturedOutput)
 	}
 

@@ -22,15 +22,15 @@ import (
 	"reflect"
 	"testing"
 
-	"sigs.k8s.io/randfill"
+	fuzz "github.com/google/gofuzz"
 )
 
 func TestPatchOptionsIsSuperSetOfUpdateOptions(t *testing.T) {
-	f := randfill.New()
+	f := fuzz.New()
 	for i := 0; i < 1000; i++ {
 		t.Run(fmt.Sprintf("Run %d/1000", i), func(t *testing.T) {
 			update := UpdateOptions{}
-			f.Fill(&update)
+			f.Fuzz(&update)
 
 			b, err := json.Marshal(update)
 			if err != nil {

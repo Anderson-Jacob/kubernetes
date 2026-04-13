@@ -26,6 +26,10 @@ import (
 )
 
 const (
+	// SchedulerPolicyConfigMapKey defines the key of the element in the
+	// scheduler's policy ConfigMap that contains scheduler's policy config.
+	SchedulerPolicyConfigMapKey = "policy.cfg"
+
 	// DefaultKubeSchedulerPort is the default port for the scheduler status server.
 	// May be overridden by a flag at startup.
 	DefaultKubeSchedulerPort = 10259
@@ -54,6 +58,10 @@ type KubeSchedulerConfiguration struct {
 	// ClientConnection specifies the kubeconfig file and client connection
 	// settings for the proxy server to use when communicating with the apiserver.
 	ClientConnection componentbaseconfig.ClientConnectionConfiguration
+	// HealthzBindAddress is the IP address and port for the health check server to serve on.
+	HealthzBindAddress string
+	// MetricsBindAddress is the IP address and port for the metrics server to serve on.
+	MetricsBindAddress string
 
 	// DebuggingConfiguration holds configuration for Debugging related features
 	// TODO: We might wanna make this a substruct like Debugging componentbaseconfig.DebuggingConfiguration
@@ -88,12 +96,6 @@ type KubeSchedulerConfiguration struct {
 	// Extenders are the list of scheduler extenders, each holding the values of how to communicate
 	// with the extender. These extenders are shared by all scheduler profiles.
 	Extenders []Extender
-
-	// DelayCacheUntilActive specifies when to start caching. If this is true and leader election is enabled,
-	// the scheduler will wait to fill informer caches until it is the leader. Doing so will have slower
-	// failover with the benefit of lower memory overhead while waiting to become leader.
-	// Defaults to false.
-	DelayCacheUntilActive bool
 }
 
 // KubeSchedulerProfile is a scheduling profile.
@@ -136,9 +138,6 @@ type KubeSchedulerProfile struct {
 // Enabled plugins are called in the order specified here, after default plugins. If they need to
 // be invoked before default plugins, default plugins must be disabled and re-enabled here in desired order.
 type Plugins struct {
-	// PreEnqueue is a list of plugins that should be invoked before adding pods to the scheduling queue.
-	PreEnqueue PluginSet
-
 	// QueueSort is a list of plugins that should be invoked when sorting pods in the scheduling queue.
 	QueueSort PluginSet
 
@@ -176,12 +175,6 @@ type Plugins struct {
 
 	// MultiPoint is a simplified config field for enabling plugins for all valid extension points
 	MultiPoint PluginSet
-
-	// PlacementGenerate is a list of plugins that should be invoked during pod group scheduling cycle when determining placements for a pod group.
-	PlacementGenerate PluginSet
-
-	// PlacementScore is a list of plugins that should be invoked during workload scheduling cycle when ranking pod group assignments.
-	PlacementScore PluginSet
 }
 
 // PluginSet specifies enabled and disabled plugins for an extension point.
@@ -195,11 +188,11 @@ type PluginSet struct {
 	Disabled []Plugin
 }
 
-// Plugin specifies a plugin name and its weight when applicable. Weight is used only for Score and PlacementScore plugins.
+// Plugin specifies a plugin name and its weight when applicable. Weight is used only for Score plugins.
 type Plugin struct {
 	// Name defines the name of plugin
 	Name string
-	// Weight defines the weight of plugin, only used for Score and PlacementScore plugins.
+	// Weight defines the weight of plugin, only used for Score plugins.
 	Weight int32
 }
 
@@ -238,7 +231,6 @@ func (p *Plugins) Names() []string {
 		return nil
 	}
 	extensions := []PluginSet{
-		p.PreEnqueue,
 		p.PreFilter,
 		p.Filter,
 		p.PostFilter,
@@ -250,16 +242,14 @@ func (p *Plugins) Names() []string {
 		p.PostBind,
 		p.Permit,
 		p.QueueSort,
-		p.PlacementGenerate,
-		p.PlacementScore,
 	}
-	n := sets.New[string]()
+	n := sets.NewString()
 	for _, e := range extensions {
 		for _, pg := range e.Enabled {
 			n.Insert(pg.Name)
 		}
 	}
-	return sets.List(n)
+	return n.List()
 }
 
 // Extender holds the parameters used to communicate with the extender. If a verb is unspecified/empty,

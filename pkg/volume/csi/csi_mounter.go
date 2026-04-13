@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 
 	authenticationv1 "k8s.io/api/authentication/v1"
 	api "k8s.io/api/core/v1"
@@ -37,6 +36,7 @@ import (
 	"k8s.io/kubernetes/pkg/volume"
 	"k8s.io/kubernetes/pkg/volume/util"
 	volumetypes "k8s.io/kubernetes/pkg/volume/util/types"
+	"k8s.io/mount-utils"
 	utilstrings "k8s.io/utils/strings"
 )
 
@@ -101,12 +101,10 @@ func (c *csiMountMgr) SetUp(mounterArgs volume.MounterArgs) error {
 }
 
 func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error {
-	klog.V(4).Info(log("Mounter.SetUpAt(%s)", dir))
+	klog.V(4).Infof(log("Mounter.SetUpAt(%s)", dir))
 
 	csi, err := c.csiClientGetter.Get()
 	if err != nil {
-		// Treat the absence of the CSI driver as a transient error
-		// See https://github.com/kubernetes/kubernetes/issues/120268
 		return volumetypes.NewTransientOperationFailure(log("mounter.SetUpAt failed to get CSI client: %v", err))
 	}
 
@@ -173,7 +171,7 @@ func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error 
 			secretRef = pvSrc.NodePublishSecretRef
 		}
 
-		// TODO (vladimirvivien) implement better AccessModes mapping between k8s and CSI
+		//TODO (vladimirvivien) implement better AccessModes mapping between k8s and CSI
 		if c.spec.PersistentVolume.Spec.AccessModes != nil {
 			accessMode = c.spec.PersistentVolume.Spec.AccessModes[0]
 		}
@@ -234,30 +232,25 @@ func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error 
 		volAttribs = mergeMap(volAttribs, getPodInfoAttrs(c.pod, c.volumeLifecycleMode))
 	}
 
-	serviceAccountTokenAttrs, serviceAccountTokenInSecrets, err := c.podServiceAccountTokenAttrs()
+	// Inject pod service account token into volume attributes
+	serviceAccountTokenAttrs, err := c.podServiceAccountTokenAttrs()
 	if err != nil {
 		return volumetypes.NewTransientOperationFailure(log("mounter.SetUpAt failed to get service accoount token attributes: %v", err))
 	}
-
-	// Inject service account token information into
-	// 1. volume_attributes (default behavior)
-	// 2. node_publish_secrets (if ServiceAccountTokenInSecrets is true in the CSIDriver spec)
-	if serviceAccountTokenInSecrets {
-		nodePublishSecrets = mergeMap(nodePublishSecrets, serviceAccountTokenAttrs)
-	} else {
-		volAttribs = mergeMap(volAttribs, serviceAccountTokenAttrs)
-	}
+	volAttribs = mergeMap(volAttribs, serviceAccountTokenAttrs)
 
 	driverSupportsCSIVolumeMountGroup := false
 	var nodePublishFSGroupArg *int64
-	driverSupportsCSIVolumeMountGroup, err = csi.NodeSupportsVolumeMountGroup(ctx)
-	if err != nil {
-		return volumetypes.NewTransientOperationFailure(log("mounter.SetUpAt failed to determine if the node service has VOLUME_MOUNT_GROUP capability: %v", err))
-	}
+	if utilfeature.DefaultFeatureGate.Enabled(features.DelegateFSGroupToCSIDriver) {
+		driverSupportsCSIVolumeMountGroup, err = csi.NodeSupportsVolumeMountGroup(ctx)
+		if err != nil {
+			return volumetypes.NewTransientOperationFailure(log("mounter.SetUpAt failed to determine if the node service has VOLUME_MOUNT_GROUP capability: %v", err))
+		}
 
-	if driverSupportsCSIVolumeMountGroup {
-		klog.V(3).Infof("Driver %s supports applying FSGroup (has VOLUME_MOUNT_GROUP node capability). Delegating FSGroup application to the driver through NodePublishVolume.", c.driverName)
-		nodePublishFSGroupArg = mounterArgs.FsGroup
+		if driverSupportsCSIVolumeMountGroup {
+			klog.V(3).Infof("Driver %s supports applying FSGroup (has VOLUME_MOUNT_GROUP node capability). Delegating FSGroup application to the driver through NodePublishVolume.", c.driverName)
+			nodePublishFSGroupArg = mounterArgs.FsGroup
+		}
 	}
 
 	var selinuxLabelMount bool
@@ -284,21 +277,24 @@ func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error 
 		volDataKey.attachmentID:        getAttachmentName(volumeHandle, string(c.driverName), nodeName),
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.SELinuxMountReadWriteOncePod) && selinuxLabelMount {
-		volData[volDataKey.seLinuxMountContext] = mounterArgs.SELinuxLabel
-	}
-
 	err = saveVolumeData(parentDir, volDataFileName, volData)
+	defer func() {
+		// Only if there was an error and volume operation was considered
+		// finished, we should remove the directory.
+		if err != nil && volumetypes.IsOperationFinishedError(err) {
+			// attempt to cleanup volume mount dir
+			if removeerr := removeMountDir(c.plugin, dir); removeerr != nil {
+				klog.Error(log("mounter.SetUpAt failed to remove mount dir after error [%s]: %v", dir, removeerr))
+			}
+		}
+	}()
 	if err != nil {
 		errorMsg := log("mounter.SetUpAt failed to save volume info data: %v", err)
 		klog.Error(errorMsg)
-		if removeerr := removeMountDir(c.plugin, dir); removeerr != nil {
-			klog.Error(log("mounter.SetUpAt failed to remove mount dir after error [%s]: %v", dir, removeerr))
-		}
-		return err
+		return volumetypes.NewTransientOperationFailure(errorMsg)
 	}
 
-	csiRPCError := csi.NodePublishVolume(
+	err = csi.NodePublishVolume(
 		ctx,
 		volumeHandle,
 		readOnly,
@@ -313,14 +309,14 @@ func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error 
 		nodePublishFSGroupArg,
 	)
 
-	if csiRPCError != nil {
+	if err != nil {
 		// If operation finished with error then we can remove the mount directory.
-		if volumetypes.IsOperationFinishedError(csiRPCError) && !mounterArgs.ReconstructedVolume {
+		if volumetypes.IsOperationFinishedError(err) {
 			if removeMountDirErr := removeMountDir(c.plugin, dir); removeMountDirErr != nil {
 				klog.Error(log("mounter.SetupAt failed to remove mount dir after a NodePublish() error [%s]: %v", dir, removeMountDirErr))
 			}
 		}
-		return csiRPCError
+		return err
 	}
 
 	if !selinuxLabelMount {
@@ -333,15 +329,9 @@ func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error 
 
 	if !driverSupportsCSIVolumeMountGroup && c.supportsFSGroup(fsType, mounterArgs.FsGroup, fsGroupPolicy) {
 		// Driver doesn't support applying FSGroup. Kubelet must apply it instead.
-		var ownershipChanger volume.VolumeOwnershipChanger
-		if mounterArgs.VolumeOwnershipApplicator != nil {
-			ownershipChanger = mounterArgs.VolumeOwnershipApplicator
-		} else {
-			ownershipChanger = volume.NewVolumeOwnership(c, dir, mounterArgs.FsGroup, mounterArgs.FSGroupChangePolicy, util.FSGroupCompleteHook(c.plugin, c.spec))
-		}
+
 		// fullPluginName helps to distinguish different driver from csi plugin
-		ownershipChanger.AddProgressNotifier(c.pod, mounterArgs.Recorder)
-		err = ownershipChanger.ChangePermissions()
+		err := volume.SetVolumeOwnership(c, mounterArgs.FsGroup, mounterArgs.FSGroupChangePolicy, util.FSGroupCompleteHook(c.plugin, c.spec))
 		if err != nil {
 			// At this point mount operation is successful:
 			//   1. Since volume can not be used by the pod because of invalid permissions, we must return error
@@ -352,26 +342,26 @@ func (c *csiMountMgr) SetUpAt(dir string, mounterArgs volume.MounterArgs) error 
 		klog.V(4).Info(log("mounter.SetupAt fsGroup [%d] applied successfully to %s", *mounterArgs.FsGroup, c.volumeID))
 	}
 
-	klog.V(4).Info(log("mounter.SetUp successfully requested NodePublish [%s]", dir))
+	klog.V(4).Infof(log("mounter.SetUp successfully requested NodePublish [%s]", dir))
 	return nil
 }
 
-func (c *csiMountMgr) podServiceAccountTokenAttrs() (map[string]string, bool, error) {
+func (c *csiMountMgr) podServiceAccountTokenAttrs() (map[string]string, error) {
 	if c.plugin.serviceAccountTokenGetter == nil {
-		return nil, false, errors.New("ServiceAccountTokenGetter is nil")
+		return nil, errors.New("ServiceAccountTokenGetter is nil")
 	}
 
 	csiDriver, err := c.plugin.csiDriverLister.Get(string(c.driverName))
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			klog.V(5).Info(log("CSIDriver %q not found, not adding service account token information", c.driverName))
-			return nil, false, nil
+			klog.V(5).Infof(log("CSIDriver %q not found, not adding service account token information", c.driverName))
+			return nil, nil
 		}
-		return nil, false, err
+		return nil, err
 	}
 
 	if len(csiDriver.Spec.TokenRequests) == 0 {
-		return nil, false, nil
+		return nil, nil
 	}
 
 	outputs := map[string]authenticationv1.TokenRequestStatus{}
@@ -394,26 +384,17 @@ func (c *csiMountMgr) podServiceAccountTokenAttrs() (map[string]string, bool, er
 			},
 		})
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 
 		outputs[audience] = tr.Status
 	}
 
-	klog.V(4).Info(log("Fetched service account token attrs for CSIDriver %q", c.driverName))
-	tokens, err := json.Marshal(outputs)
-	if err != nil {
-		return nil, false, err
-	}
-
-	var serviceAccountTokenInSecrets bool
-	if csiDriver.Spec.ServiceAccountTokenInSecrets != nil && *csiDriver.Spec.ServiceAccountTokenInSecrets {
-		serviceAccountTokenInSecrets = true
-	}
-
+	klog.V(4).Infof(log("Fetched service account token attrs for CSIDriver %q", c.driverName))
+	tokens, _ := json.Marshal(outputs)
 	return map[string]string{
 		"csi.storage.k8s.io/serviceAccount.tokens": string(tokens),
-	}, serviceAccountTokenInSecrets, nil
+	}, nil
 }
 
 func (c *csiMountMgr) GetAttributes() volume.Attributes {
@@ -431,14 +412,12 @@ func (c *csiMountMgr) TearDown() error {
 	return c.TearDownAt(c.GetPath())
 }
 func (c *csiMountMgr) TearDownAt(dir string) error {
-	klog.V(4).Info(log("Unmounter.TearDownAt(%s)", dir))
+	klog.V(4).Infof(log("Unmounter.TearDownAt(%s)", dir))
 
 	volID := c.volumeID
 	csi, err := c.csiClientGetter.Get()
 	if err != nil {
-		// Treat the absence of the CSI driver as a transient error
-		// See https://github.com/kubernetes/kubernetes/issues/120268
-		return volumetypes.NewTransientOperationFailure(log("Unmounter.TearDownAt failed to get CSI client: %v", err))
+		return errors.New(log("Unmounter.TearDownAt failed to get CSI client: %v", err))
 	}
 
 	// Could not get spec info on whether this is a migrated operation because c.spec is nil
@@ -449,20 +428,15 @@ func (c *csiMountMgr) TearDownAt(dir string) error {
 		return errors.New(log("Unmounter.TearDownAt failed: %v", err))
 	}
 
-	// Removal of target_path provided in the NodePublish RPC call
+	// Deprecation: Removal of target_path provided in the NodePublish RPC call
 	// (in this case location `dir`) MUST be done by the CSI plugin according
-	// to the spec.
-	//
-	// Kubelet should only be responsible for removal of json data files it
-	// creates and their parent directories.
-	//
-	// However, some CSI plugins maybe buggy and don't adhere to the standard,
-	// so we still need to remove the target_path here if it's unmounted and
-	// empty.
+	// to the spec. This will no longer be done directly as part of TearDown
+	// by the kubelet in the future. Kubelet will only be responsible for
+	// removal of json data files it creates and parent directories.
 	if err := removeMountDir(c.plugin, dir); err != nil {
 		return errors.New(log("Unmounter.TearDownAt failed to clean mount dir [%s]: %v", dir, err))
 	}
-	klog.V(4).Info(log("Unmounter.TearDownAt successfully unmounted dir [%s]", dir))
+	klog.V(4).Infof(log("Unmounter.TearDownAt successfully unmounted dir [%s]", dir))
 
 	return nil
 }
@@ -503,8 +477,10 @@ func (c *csiMountMgr) supportsFSGroup(fsType string, fsGroup *int64, driverPolic
 // getFSGroupPolicy returns if the CSI driver supports a volume in the given mode.
 // An error indicates that it isn't supported and explains why.
 func (c *csiMountMgr) getFSGroupPolicy() (storage.FSGroupPolicy, error) {
-	// Retrieve CSIDriver. It's not an error if the driver isn't found
-	// (CSIDriver is optional)
+	// Retrieve CSIDriver. It's not an error if that isn't
+	// possible (we don't have the lister if CSIDriverRegistry is
+	// disabled) or the driver isn't found (CSIDriver is
+	// optional)
 	var csiDriver *storage.CSIDriver
 	driver := string(c.driverName)
 	if c.plugin.csiDriverLister != nil {
@@ -530,8 +506,10 @@ func (c *csiMountMgr) getFSGroupPolicy() (storage.FSGroupPolicy, error) {
 // supportsVolumeMode checks whether the CSI driver supports a volume in the given mode.
 // An error indicates that it isn't supported and explains why.
 func (c *csiMountMgr) supportsVolumeLifecycleMode() error {
-	// Retrieve CSIDriver. It's not an error if the driver isn't found
-	// (CSIDriver is optional), but then only persistent volumes are supported.
+	// Retrieve CSIDriver. It's not an error if that isn't
+	// possible (we don't have the lister if CSIDriverRegistry is
+	// disabled) or the driver isn't found (CSIDriver is
+	// optional), but then only persistent volumes are supported.
 	var csiDriver *storage.CSIDriver
 	driver := string(c.driverName)
 	if c.plugin.csiDriverLister != nil {
@@ -561,18 +539,28 @@ func (c *csiMountMgr) supportsVolumeLifecycleMode() error {
 
 // containsVolumeMode checks whether the given volume mode is listed.
 func containsVolumeMode(modes []storage.VolumeLifecycleMode, mode storage.VolumeLifecycleMode) bool {
-	return slices.Contains(modes, mode)
+	for _, m := range modes {
+		if m == mode {
+			return true
+		}
+	}
+	return false
 }
 
 // isDirMounted returns the !notMounted result from IsLikelyNotMountPoint check
 func isDirMounted(plug *csiPlugin, dir string) (bool, error) {
-	mounter := plug.host.GetMounter()
+	mounter := plug.host.GetMounter(plug.GetPluginName())
 	notMnt, err := mounter.IsLikelyNotMountPoint(dir)
 	if err != nil && !os.IsNotExist(err) {
 		klog.Error(log("isDirMounted IsLikelyNotMountPoint test failed for dir [%v]", dir))
 		return false, err
 	}
 	return !notMnt, nil
+}
+
+func isCorruptedDir(dir string) bool {
+	_, pathErr := mount.PathExists(dir)
+	return pathErr != nil && mount.IsCorruptedMnt(pathErr)
 }
 
 // removeMountDir cleans the mount dir when dir is not mounted and removed the volume data file in dir

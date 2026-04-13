@@ -23,12 +23,13 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"sigs.k8s.io/randfill"
+	"github.com/google/gofuzz"
 
 	"k8s.io/apimachinery/pkg/api/apitesting/fuzzer"
 	"k8s.io/apimachinery/pkg/api/apitesting/roundtrip"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/kubernetes/pkg/api/legacyscheme"
 )
 
@@ -43,12 +44,12 @@ func TestDeepCopyApiObjects(t *testing.T) {
 	}
 }
 
-func doDeepCopyTest(t *testing.T, kind schema.GroupVersionKind, f *randfill.Filler) {
+func doDeepCopyTest(t *testing.T, kind schema.GroupVersionKind, f *fuzz.Fuzzer) {
 	item, err := legacyscheme.Scheme.New(kind)
 	if err != nil {
 		t.Fatalf("Could not create a %v: %s", kind, err)
 	}
-	f.Fill(item)
+	f.Fuzz(item)
 	itemCopy := item.DeepCopyObject()
 	if !reflect.DeepEqual(item, itemCopy) {
 		t.Errorf("\nexpected: %#v\n\ngot:      %#v\n\ndiff:      %v", item, itemCopy, cmp.Diff(item, itemCopy))
@@ -61,7 +62,7 @@ func doDeepCopyTest(t *testing.T, kind schema.GroupVersionKind, f *randfill.Fill
 	}
 
 	// Refuzz the copy, which should have no effect on the original
-	f.Fill(itemCopy)
+	f.Fuzz(itemCopy)
 
 	postfuzzData := &bytes.Buffer{}
 	if err := legacyscheme.Codecs.LegacyCodec(kind.GroupVersion()).Encode(item, postfuzzData); err != nil {
@@ -70,7 +71,7 @@ func doDeepCopyTest(t *testing.T, kind schema.GroupVersionKind, f *randfill.Fill
 	}
 
 	if !bytes.Equal(prefuzzData.Bytes(), postfuzzData.Bytes()) {
-		t.Log(cmp.Diff(prefuzzData.String(), postfuzzData.String()))
+		t.Log(diff.StringDiff(prefuzzData.String(), postfuzzData.String()))
 		t.Errorf("Fuzzing copy modified original of %#v", kind)
 		return
 	}

@@ -23,6 +23,7 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -33,9 +34,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/client-go/kubernetes/scheme"
 	utiltesting "k8s.io/client-go/util/testing"
-	"k8s.io/klog/v2/ktesting"
 
 	"github.com/google/go-cmp/cmp"
 )
@@ -119,7 +120,7 @@ func TestDoRequestFailed(t *testing.T) {
 	}
 	actual := ss.Status()
 	if !reflect.DeepEqual(status, &actual) {
-		t.Errorf("Unexpected mis-match: %s", cmp.Diff(status, &actual))
+		t.Errorf("Unexpected mis-match: %s", diff.ObjectReflectDiff(status, &actual))
 	}
 }
 
@@ -159,7 +160,7 @@ func TestDoRawRequestFailed(t *testing.T) {
 	}
 	actual := ss.Status()
 	if !reflect.DeepEqual(status, &actual) {
-		t.Errorf("Unexpected mis-match: %s", cmp.Diff(status, &actual))
+		t.Errorf("Unexpected mis-match: %s", diff.ObjectReflectDiff(status, &actual))
 	}
 }
 
@@ -300,7 +301,7 @@ func TestHTTPProxy(t *testing.T) {
 	}))
 	defer testProxyServer.Close()
 
-	t.Log(testProxyServer.URL)
+	t.Logf(testProxyServer.URL)
 
 	u, err := url.Parse(testProxyServer.URL)
 	if err != nil {
@@ -336,36 +337,36 @@ func TestHTTPProxy(t *testing.T) {
 }
 
 func TestCreateBackoffManager(t *testing.T) {
-	_, ctx := ktesting.NewTestContext(t)
+
 	theUrl, _ := url.Parse("http://localhost")
 
 	// 1 second base backoff + duration of 2 seconds -> exponential backoff for requests.
-	t.Setenv(envBackoffBase, "1")
-	t.Setenv(envBackoffDuration, "2")
+	os.Setenv(envBackoffBase, "1")
+	os.Setenv(envBackoffDuration, "2")
 	backoff := readExpBackoffConfig()
-	backoff.UpdateBackoffWithContext(ctx, theUrl, nil, 500)
-	backoff.UpdateBackoffWithContext(ctx, theUrl, nil, 500)
-	if backoff.CalculateBackoffWithContext(ctx, theUrl)/time.Second != 2 {
+	backoff.UpdateBackoff(theUrl, nil, 500)
+	backoff.UpdateBackoff(theUrl, nil, 500)
+	if backoff.CalculateBackoff(theUrl)/time.Second != 2 {
 		t.Errorf("Backoff env not working.")
 	}
 
 	// 0 duration -> no backoff.
-	t.Setenv(envBackoffBase, "1")
-	t.Setenv(envBackoffDuration, "0")
-	backoff.UpdateBackoffWithContext(ctx, theUrl, nil, 500)
-	backoff.UpdateBackoffWithContext(ctx, theUrl, nil, 500)
+	os.Setenv(envBackoffBase, "1")
+	os.Setenv(envBackoffDuration, "0")
+	backoff.UpdateBackoff(theUrl, nil, 500)
+	backoff.UpdateBackoff(theUrl, nil, 500)
 	backoff = readExpBackoffConfig()
-	if backoff.CalculateBackoffWithContext(ctx, theUrl)/time.Second != 0 {
+	if backoff.CalculateBackoff(theUrl)/time.Second != 0 {
 		t.Errorf("Zero backoff duration, but backoff still occurring.")
 	}
 
 	// No env -> No backoff.
-	t.Setenv(envBackoffBase, "")
-	t.Setenv(envBackoffDuration, "")
+	os.Setenv(envBackoffBase, "")
+	os.Setenv(envBackoffDuration, "")
 	backoff = readExpBackoffConfig()
-	backoff.UpdateBackoffWithContext(ctx, theUrl, nil, 500)
-	backoff.UpdateBackoffWithContext(ctx, theUrl, nil, 500)
-	if backoff.CalculateBackoffWithContext(ctx, theUrl)/time.Second != 0 {
+	backoff.UpdateBackoff(theUrl, nil, 500)
+	backoff.UpdateBackoff(theUrl, nil, 500)
+	if backoff.CalculateBackoff(theUrl)/time.Second != 0 {
 		t.Errorf("Backoff should have been 0.")
 	}
 

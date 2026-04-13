@@ -9,7 +9,5 @@
   "resourceVersionMatch": "resourceVersionMatchValue",
   "timeoutSeconds": 5,
   "limit": 7,
-  "continue": "continueValue",
-  "sendInitialEvents": true,
-  "shardSelector": "shardSelectorValue"
+  "continue": "continueValue"
 }

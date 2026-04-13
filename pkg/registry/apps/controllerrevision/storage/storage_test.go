@@ -17,7 +17,6 @@ limitations under the License.
 package storage
 
 import (
-	"encoding/json"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,7 +43,7 @@ func TestCreate(t *testing.T) {
 		invalidName = stripObjectMeta(newControllerRevision("NoUppercaseOrSpecialCharsLike=Equals", "validns", newObject(), 0))
 		emptyNs     = stripObjectMeta(newControllerRevision("validname", "", newObject(), 100))
 		invalidNs   = stripObjectMeta(newControllerRevision("validname", "NoUppercaseOrSpecialCharsLike=Equals", newObject(), 100))
-		nilData     = stripObjectMeta(newControllerRevision("validname", "validns", runtime.RawExtension{Raw: nil}, 0))
+		nilData     = stripObjectMeta(newControllerRevision("validname", "validns", nil, 0))
 	)
 	test.TestCreate(
 		valid,
@@ -75,11 +74,12 @@ func TestUpdate(t *testing.T) {
 
 	updateData := func(obj runtime.Object) runtime.Object {
 		rev := obj.(*apps.ControllerRevision)
-		ss := newStatefulSet()
+		modified := newObject()
+		ss := modified.(*apps.StatefulSet)
 		ss.Name = "cde"
 		update := &apps.ControllerRevision{
 			ObjectMeta: rev.ObjectMeta,
-			Data:       newRawExtensionFromObject(ss),
+			Data:       ss,
 			Revision:   rev.Revision + 1,
 		}
 		return update
@@ -136,7 +136,7 @@ func TestWatch(t *testing.T) {
 	)
 }
 
-func newControllerRevision(name, namespace string, data runtime.RawExtension, revision int64) *apps.ControllerRevision {
+func newControllerRevision(name, namespace string, data runtime.Object, revision int64) *apps.ControllerRevision {
 	return &apps.ControllerRevision{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
@@ -167,7 +167,7 @@ func newStorage(t *testing.T) (*REST, *etcd3testing.EtcdTestServer) {
 	return storage, server
 }
 
-func newStatefulSet() *apps.StatefulSet {
+func newObject() runtime.Object {
 	return &apps.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: metav1.NamespaceDefault},
 		Spec: apps.StatefulSetSpec{
@@ -183,11 +183,4 @@ func newStatefulSet() *apps.StatefulSet {
 			},
 		},
 	}
-}
-func newRawExtensionFromObject(obj runtime.Object) runtime.RawExtension {
-	jsonData, _ := json.Marshal(obj)
-	return runtime.RawExtension{Raw: jsonData}
-}
-func newObject() runtime.RawExtension {
-	return newRawExtensionFromObject(newStatefulSet())
 }

@@ -24,13 +24,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/go-cmp/cmp"
-	apiv1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/util/certificate/csr"
 	"k8s.io/kubernetes/pkg/apis/admissionregistration"
@@ -47,15 +44,11 @@ import (
 	nodeapi "k8s.io/kubernetes/pkg/apis/node"
 	"k8s.io/kubernetes/pkg/apis/policy"
 	"k8s.io/kubernetes/pkg/apis/rbac"
-	resourceapis "k8s.io/kubernetes/pkg/apis/resource"
 	"k8s.io/kubernetes/pkg/apis/scheduling"
 	"k8s.io/kubernetes/pkg/apis/storage"
-	"k8s.io/kubernetes/pkg/apis/storagemigration"
 	"k8s.io/kubernetes/pkg/printers"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
-
-var containerRestartPolicyAlways = api.ContainerRestartPolicyAlways
 
 func TestFormatResourceName(t *testing.T) {
 	tests := []struct {
@@ -300,7 +293,7 @@ func TestPrintEvent(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -401,7 +394,7 @@ func TestPrintNamespace(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -449,7 +442,7 @@ func TestPrintSecret(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -469,7 +462,7 @@ func TestPrintServiceAccount(t *testing.T) {
 				Secrets: []api.ObjectReference{},
 			},
 			// Columns: Name, (Num) Secrets, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"sa1", "0s"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"sa1", int64(0), "0s"}}},
 		},
 		// Basic service account with two secrets.
 		{
@@ -484,7 +477,7 @@ func TestPrintServiceAccount(t *testing.T) {
 				},
 			},
 			// Columns: Name, (Num) Secrets, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"sa1", "0s"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"sa1", int64(2), "0s"}}},
 		},
 	}
 
@@ -497,7 +490,7 @@ func TestPrintServiceAccount(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -597,7 +590,7 @@ func TestPrintNodeStatus(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -619,11 +612,11 @@ func TestPrintNodeRole(t *testing.T) {
 			node: api.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:   "foo10",
-					Labels: map[string]string{"node-role.kubernetes.io/master": "", "node-role.kubernetes.io/control-plane": "", "node-role.kubernetes.io/proxy": "", "kubernetes.io/role": "node"},
+					Labels: map[string]string{"node-role.kubernetes.io/master": "", "node-role.kubernetes.io/proxy": "", "kubernetes.io/role": "node"},
 				},
 			},
 			// Columns: Name, Status, Roles, Age, KubeletVersion
-			expected: []metav1.TableRow{{Cells: []interface{}{"foo10", "Unknown", "control-plane,master,node,proxy", "<unknown>", ""}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"foo10", "Unknown", "master,node,proxy", "<unknown>", ""}}},
 		},
 		{
 			node: api.Node{
@@ -646,7 +639,7 @@ func TestPrintNodeRole(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -698,7 +691,7 @@ func TestPrintNodeOSImage(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -750,77 +743,7 @@ func TestPrintNodeKernelVersion(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintNodeArch(t *testing.T) {
-
-	table := []struct {
-		node     api.Node
-		expected []metav1.TableRow
-	}{
-		{
-			node: api.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo"},
-				Status: api.NodeStatus{
-					NodeInfo:  api.NodeSystemInfo{KernelVersion: "fake-kernel-version", Architecture: "fake-arch-amd64"},
-					Addresses: []api.NodeAddress{{Type: api.NodeExternalIP, Address: "1.1.1.1"}},
-				},
-			},
-			// Columns: Name, Status, Roles, Age, KubeletVersion, NodeInternalIP, NodeExternalIP, OSImage, KernelVersion, ContainerRuntimeVersion
-			expected: []metav1.TableRow{
-				{
-					// case 1: KernelVersion with Arch
-					Cells: []interface{}{"foo", "Unknown", "<none>", "<unknown>", "", "<none>", "1.1.1.1", "<unknown>", "fake-kernel-version (fake-arch-amd64)", "<unknown>"},
-				},
-			},
-		},
-		{
-			node: api.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo"},
-				Status: api.NodeStatus{
-					NodeInfo:  api.NodeSystemInfo{Architecture: "fake-arch-arm64"},
-					Addresses: []api.NodeAddress{{Type: api.NodeExternalIP, Address: "1.1.1.1"}},
-				},
-			},
-			// Columns: Name, Status, Roles, Age, KubeletVersion, NodeInternalIP, NodeExternalIP, OSImage, KernelVersion, ContainerRuntimeVersion
-			expected: []metav1.TableRow{
-				{
-					// case 2: KernelVersion unknown with Arch
-					Cells: []interface{}{"foo", "Unknown", "<none>", "<unknown>", "", "<none>", "1.1.1.1", "<unknown>", "<unknown> (fake-arch-arm64)", "<unknown>"},
-				},
-			},
-		},
-		{
-			node: api.Node{
-				ObjectMeta: metav1.ObjectMeta{Name: "foo"},
-				Status: api.NodeStatus{
-					NodeInfo:  api.NodeSystemInfo{KernelVersion: "fake-kernel-version"},
-					Addresses: []api.NodeAddress{{Type: api.NodeExternalIP, Address: "1.1.1.1"}},
-				},
-			},
-			// Columns: Name, Status, Roles, Age, KubeletVersion, NodeInternalIP, NodeExternalIP, OSImage, KernelVersion, ContainerRuntimeVersion
-			expected: []metav1.TableRow{
-				{
-					// case 3: KernelVersion with Arch unknowngs
-					Cells: []interface{}{"foo", "Unknown", "<none>", "<unknown>", "", "<none>", "1.1.1.1", "<unknown>", "fake-kernel-version", "<unknown>"},
-				},
-			},
-		},
-	}
-
-	for i, test := range table {
-		rows, err := printNode(&test.node, printers.GenerateOptions{Wide: true})
-		if err != nil {
-			t.Fatalf("An error occurred generating table rows Node: %#v", err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -872,7 +795,7 @@ func TestPrintNodeContainerRuntimeVersion(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -909,7 +832,7 @@ func TestPrintNodeName(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -970,7 +893,7 @@ func TestPrintNodeExternalIP(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -1032,7 +955,7 @@ func TestPrintNodeInternalIP(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -1041,10 +964,10 @@ func TestPrintIngress(t *testing.T) {
 	ingress := networking.Ingress{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:              "test1",
-			CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-10 * 365 * 24 * time.Hour))},
+			CreationTimestamp: metav1.Time{Time: time.Now().AddDate(-10, 0, 0)},
 		},
 		Spec: networking.IngressSpec{
-			IngressClassName: ptr.To("foo"),
+			IngressClassName: utilpointer.StringPtr("foo"),
 			DefaultBackend: &networking.IngressBackend{
 				Service: &networking.IngressServiceBackend{
 					Name: "default-backend",
@@ -1075,7 +998,7 @@ func TestPrintIngress(t *testing.T) {
 	}
 	rows[0].Object.Object = nil
 	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expected, rows))
 	}
 }
 
@@ -1089,7 +1012,7 @@ func TestPrintIngressClass(t *testing.T) {
 		ingressClass: &networking.IngressClass{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              "test1",
-				CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-10 * 365 * 24 * time.Hour))},
+				CreationTimestamp: metav1.Time{Time: time.Now().AddDate(-10, 0, 0)},
 			},
 			Spec: networking.IngressClassSpec{
 				Controller: "example.com/controller",
@@ -1102,12 +1025,12 @@ func TestPrintIngressClass(t *testing.T) {
 		ingressClass: &networking.IngressClass{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              "test1",
-				CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-10 * 365 * 24 * time.Hour))},
+				CreationTimestamp: metav1.Time{Time: time.Now().AddDate(-10, 0, 0)},
 			},
 			Spec: networking.IngressClassSpec{
 				Controller: "example.com/controller",
 				Parameters: &networking.IngressClassParametersReference{
-					APIGroup: ptr.To("example.com"),
+					APIGroup: utilpointer.StringPtr("example.com"),
 					Kind:     "customgroup",
 					Name:     "example",
 				},
@@ -1119,28 +1042,13 @@ func TestPrintIngressClass(t *testing.T) {
 		ingressClass: &networking.IngressClass{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:              "test2",
-				CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-11 * 365 * 24 * time.Hour))},
+				CreationTimestamp: metav1.Time{Time: time.Now().AddDate(-11, 0, 0)},
 			},
 			Spec: networking.IngressClassSpec{
 				Controller: "example.com/controller2",
 			},
 		},
 		expected: []metav1.TableRow{{Cells: []interface{}{"test2", "example.com/controller2", "<none>", "11y"}}},
-	}, {
-		name: "example with default annotation",
-		ingressClass: &networking.IngressClass{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:              "test-default",
-				CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-9 * 365 * 24 * time.Hour))},
-				Annotations: map[string]string{
-					networkingv1.AnnotationIsDefaultIngressClass: "true",
-				},
-			},
-			Spec: networking.IngressClassSpec{
-				Controller: "example.com/controller",
-			},
-		},
-		expected: []metav1.TableRow{{Cells: []interface{}{"test-default (default)", "example.com/controller", "<none>", "9y"}}},
 	}}
 
 	for _, testCase := range testCases {
@@ -1153,7 +1061,7 @@ func TestPrintIngressClass(t *testing.T) {
 				rows[i].Object.Object = nil
 			}
 			if !reflect.DeepEqual(testCase.expected, rows) {
-				t.Errorf("mismatch: %s", cmp.Diff(testCase.expected, rows))
+				t.Errorf("mismatch: %s", diff.ObjectReflectDiff(testCase.expected, rows))
 			}
 		})
 	}
@@ -1263,13 +1171,12 @@ func TestPrintServiceLoadBalancer(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintPod(t *testing.T) {
-	deleteTime := metav1.NewTime(time.Now().Add(-10 * time.Second))
 	tests := []struct {
 		pod    api.Pod
 		expect []metav1.TableRow
@@ -1595,256 +1502,6 @@ func TestPrintPod(t *testing.T) {
 			},
 			[]metav1.TableRow{{Cells: []interface{}{"test14", "2/2", "Running", "9 (5d ago)", "<unknown>"}}},
 		},
-		{
-			// Test PodScheduled condition with reason SchedulingGated
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test15"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 2)},
-				Status: api.PodStatus{
-					Phase: "podPhase",
-					Conditions: []api.PodCondition{
-						{
-							Type:   api.PodScheduled,
-							Status: api.ConditionFalse,
-							Reason: apiv1.PodReasonSchedulingGated,
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test15", "0/2", apiv1.PodReasonSchedulingGated, "0", "<unknown>"}}},
-		},
-		{
-			// Test pod condition succeed
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test16"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: api.PodSucceeded,
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: "Completed", ExitCode: 0}},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{{Conditions: podSuccessConditions, Cells: []interface{}{"test16", "0/1", "Completed", "0", "<unknown>"}}},
-		},
-		{
-			// Test pod condition failed
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test17"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: api.PodFailed,
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: "Error", ExitCode: 1}},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{{Conditions: podFailedConditions, Cells: []interface{}{"test17", "0/1", "Error", "0", "<unknown>"}}},
-		},
-		{
-			// Test pod condition succeed with deletion
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test18", DeletionTimestamp: &deleteTime},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: api.PodSucceeded,
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: "Completed", ExitCode: 0}},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{{Conditions: podSuccessConditions, Cells: []interface{}{"test18", "0/1", "Completed", "0", "<unknown>"}}},
-		},
-		{
-			// Test pod condition running with deletion
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test19", DeletionTimestamp: &deleteTime},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: api.PodRunning,
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: false,
-							State: api.ContainerState{Running: &api.ContainerStateRunning{}},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test19", "0/1", "Terminating", "0", "<unknown>"}}},
-		},
-		{ // Test pod condition pending with deletion
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test20", DeletionTimestamp: &deleteTime},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: api.PodPending,
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test20", "0/1", "Terminating", "0", "<unknown>"}}},
-		},
-		// Test the two containers. They are ready and State are Error/Running
-		// reference: https://github.com/kubernetes/kubernetes/issues/107713
-		{
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test21"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 2)},
-				Status: api.PodStatus{
-					Phase: api.PodFailed,
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{
-								FinishedAt: metav1.NewTime(time.Now()),
-								ExitCode:   1,
-								Reason:     "podCrash"},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-						{
-							Ready: true,
-							State: api.ContainerState{Running: &api.ContainerStateRunning{
-								StartedAt: metav1.NewTime(time.Now())},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{
-				{
-					Cells:      []interface{}{"test21", "1/2", "podCrash", "0", "<unknown>"},
-					Conditions: podFailedConditions,
-				},
-			},
-		},
-		// Test the two containers. They are ready and State are Running/Error
-		// reference: https://github.com/kubernetes/kubernetes/issues/107713
-		{
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test22"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 2)},
-				Status: api.PodStatus{
-					Phase: api.PodFailed,
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: true,
-							State: api.ContainerState{Running: &api.ContainerStateRunning{
-								StartedAt: metav1.NewTime(time.Now())},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{
-								FinishedAt: metav1.NewTime(time.Now()),
-								ExitCode:   1,
-								Reason:     "podCrash"},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{
-				{
-					Cells:      []interface{}{"test22", "1/2", "podCrash", "0", "<unknown>"},
-					Conditions: podFailedConditions,
-				},
-			},
-		},
-		{
-			// Test the three containers. They are ready and State are Running/Error/Completed
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test23"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 3)},
-				Status: api.PodStatus{
-					Phase: "Failed",
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: true,
-							State: api.ContainerState{Running: &api.ContainerStateRunning{
-								StartedAt: metav1.NewTime(time.Now())},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-						{
-							Ready: true,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{
-								FinishedAt: metav1.NewTime(time.Now()),
-								ExitCode:   1,
-								Reason:     "podCrash"},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-						{
-							Ready: true,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{
-								FinishedAt: metav1.NewTime(time.Now()),
-								ExitCode:   0},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{
-				{
-					Cells:      []interface{}{"test23", "1/3", "podCrash", "0", "<unknown>"},
-					Conditions: podFailedConditions,
-				},
-			},
-		},
-		{
-			// Test the three containers. They are notReady and State are Running/Error/Completed
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test24"},
-				Spec:       api.PodSpec{Containers: make([]api.Container, 3)},
-				Status: api.PodStatus{
-					Phase: "Failed",
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready: false,
-							State: api.ContainerState{Running: &api.ContainerStateRunning{
-								StartedAt: metav1.NewTime(time.Now())},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{
-								FinishedAt: metav1.NewTime(time.Now()),
-								ExitCode:   1,
-								Reason:     "podCrash"},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-						{
-							Ready: false,
-							State: api.ContainerState{Terminated: &api.ContainerStateTerminated{
-								FinishedAt: metav1.NewTime(time.Now()),
-								ExitCode:   0},
-							},
-							LastTerminationState: api.ContainerState{},
-						},
-					},
-				},
-			},
-			[]metav1.TableRow{
-				{
-					Cells:      []interface{}{"test24", "0/3", "podCrash", "0", "<unknown>"},
-					Conditions: podFailedConditions,
-				},
-			},
-		},
 	}
 
 	for i, test := range tests {
@@ -1856,227 +1513,7 @@ func TestPrintPod(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expect, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expect, rows))
-		}
-	}
-}
-
-func TestPrintPodWithRestartableInitContainer(t *testing.T) {
-	tests := []struct {
-		pod    api.Pod
-		expect []metav1.TableRow
-	}{
-		{
-			// Test pod has 2 restartable init containers, the first one running but not started.
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test1"},
-				Spec: api.PodSpec{
-					InitContainers: []api.Container{
-						{Name: "restartable-init-1", RestartPolicy: &containerRestartPolicyAlways},
-						{Name: "restartable-init-2", RestartPolicy: &containerRestartPolicyAlways},
-					}, Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: "Pending",
-					InitContainerStatuses: []api.ContainerStatus{
-						{
-							Name:                 "restartable-init-1",
-							Ready:                false,
-							RestartCount:         3,
-							State:                api.ContainerState{Running: &api.ContainerStateRunning{}},
-							Started:              ptr.To(false),
-							LastTerminationState: api.ContainerState{Terminated: &api.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-10 * time.Second))}},
-						},
-						{
-							Name:    "restartable-init-2",
-							Ready:   false,
-							State:   api.ContainerState{Waiting: &api.ContainerStateWaiting{}},
-							Started: ptr.To(false),
-						},
-					},
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready:        false,
-							RestartCount: 0,
-							State:        api.ContainerState{Waiting: &api.ContainerStateWaiting{}},
-						},
-					},
-					Conditions: []api.PodCondition{
-						{Type: api.PodInitialized, Status: api.ConditionFalse},
-					},
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test1", "0/3", "Init:0/2", "3 (10s ago)", "<unknown>"}}},
-		},
-		{
-			// Test pod has 2 restartable init containers, the first one started and the second one running but not started.
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test1"},
-				Spec: api.PodSpec{
-					InitContainers: []api.Container{
-						{Name: "restartable-init-1", RestartPolicy: &containerRestartPolicyAlways},
-						{Name: "restartable-init-2", RestartPolicy: &containerRestartPolicyAlways},
-					}, Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: "Pending",
-					InitContainerStatuses: []api.ContainerStatus{
-						{
-							Name:                 "restartable-init-1",
-							Ready:                false,
-							RestartCount:         3,
-							State:                api.ContainerState{Running: &api.ContainerStateRunning{}},
-							Started:              ptr.To(true),
-							LastTerminationState: api.ContainerState{Terminated: &api.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-10 * time.Second))}},
-						},
-						{
-							Name:    "restartable-init-2",
-							Ready:   false,
-							State:   api.ContainerState{Running: &api.ContainerStateRunning{}},
-							Started: ptr.To(false),
-						},
-					},
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready:        false,
-							RestartCount: 0,
-							State:        api.ContainerState{Waiting: &api.ContainerStateWaiting{}},
-						},
-					},
-					Conditions: []api.PodCondition{
-						{Type: api.PodInitialized, Status: api.ConditionFalse},
-					},
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test1", "0/3", "Init:1/2", "3 (10s ago)", "<unknown>"}}},
-		},
-		{
-			// Test pod has 2 restartable init containers started and 1 container running
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test2"},
-				Spec: api.PodSpec{
-					InitContainers: []api.Container{
-						{Name: "restartable-init-1", RestartPolicy: &containerRestartPolicyAlways},
-						{Name: "restartable-init-2", RestartPolicy: &containerRestartPolicyAlways},
-					}, Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: "Running",
-					InitContainerStatuses: []api.ContainerStatus{
-						{
-							Name:                 "restartable-init-1",
-							Ready:                false,
-							RestartCount:         3,
-							State:                api.ContainerState{Running: &api.ContainerStateRunning{}},
-							Started:              ptr.To(true),
-							LastTerminationState: api.ContainerState{Terminated: &api.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-10 * time.Second))}},
-						},
-						{
-							Name:    "restartable-init-2",
-							Ready:   false,
-							State:   api.ContainerState{Running: &api.ContainerStateRunning{}},
-							Started: ptr.To(true),
-						},
-					},
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready:                true,
-							RestartCount:         4,
-							State:                api.ContainerState{Running: &api.ContainerStateRunning{}},
-							LastTerminationState: api.ContainerState{Terminated: &api.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-20 * time.Second))}},
-						},
-					},
-					Conditions: []api.PodCondition{
-						{Type: api.PodInitialized, Status: api.ConditionTrue},
-					},
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test2", "1/3", "Running", "7 (10s ago)", "<unknown>"}}},
-		},
-		{
-			// Test pod has 2 restartable init containers completed with non-zero and 1 container completed
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test3"},
-				Spec: api.PodSpec{
-					InitContainers: []api.Container{
-						{Name: "restartable-init-1", RestartPolicy: &containerRestartPolicyAlways},
-						{Name: "restartable-init-2", RestartPolicy: &containerRestartPolicyAlways},
-					}, Containers: make([]api.Container, 1)},
-				Status: api.PodStatus{
-					Phase: "Succeeded",
-					InitContainerStatuses: []api.ContainerStatus{
-						{
-							Name:                 "restartable-init-1",
-							Ready:                false,
-							RestartCount:         3,
-							State:                api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: "Error", ExitCode: 137}},
-							Started:              ptr.To(false),
-							LastTerminationState: api.ContainerState{Terminated: &api.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-10 * time.Second))}},
-						},
-						{
-							Name:    "restartable-init-2",
-							Ready:   false,
-							State:   api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: "Error", ExitCode: 137}},
-							Started: ptr.To(false),
-						},
-					},
-					ContainerStatuses: []api.ContainerStatus{
-						{
-							Ready:                false,
-							RestartCount:         4,
-							State:                api.ContainerState{Terminated: &api.ContainerStateTerminated{Reason: "Completed", ExitCode: 0}},
-							LastTerminationState: api.ContainerState{Terminated: &api.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-20 * time.Second))}},
-						},
-					},
-					Conditions: []api.PodCondition{
-						{Type: api.PodInitialized, Status: api.ConditionTrue},
-					},
-				},
-			},
-			[]metav1.TableRow{
-				{
-					Cells: []interface{}{"test3", "0/3", "Completed", "7 (10s ago)", "<unknown>"},
-					Conditions: []metav1.TableRowCondition{
-						{Type: metav1.RowCompleted, Status: metav1.ConditionTrue, Reason: "Succeeded", Message: "The pod has completed successfully."},
-					},
-				},
-			},
-		},
-		{
-			// Test pod has container statuses for non-existent initContainers and containers
-			api.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: "test4"},
-				Spec: api.PodSpec{
-					InitContainers: []api.Container{
-						{Name: "init1", Image: "initimage"},
-						{Name: "sidecar1", Image: "sidecarimage", RestartPolicy: ptr.To(api.ContainerRestartPolicyAlways)},
-					},
-					Containers: []api.Container{{Name: "container1", Image: "containerimage"}},
-				},
-				Status: api.PodStatus{
-					Phase: "Running",
-					InitContainerStatuses: []api.ContainerStatus{
-						{Name: "initinvalid"},
-						{Name: "init1"},
-						{Name: "sidecar1"},
-					},
-					ContainerStatuses: []api.ContainerStatus{
-						{Name: "containerinvalid"},
-						{Name: "container1"},
-					},
-				},
-			},
-			[]metav1.TableRow{{Cells: []interface{}{"test4", "0/2", "Init:0/2", "0", "<unknown>"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printPod(&test.pod, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expect, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expect, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expect, rows))
 		}
 	}
 }
@@ -2200,7 +1637,7 @@ func TestPrintPodwide(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expect, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expect, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expect, rows))
 		}
 	}
 }
@@ -2282,7 +1719,7 @@ func TestPrintPodConditions(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expect, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expect, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expect, rows))
 		}
 	}
 }
@@ -2333,7 +1770,7 @@ func TestPrintPodList(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expect, rows) {
-			t.Errorf("mismatch: %s", cmp.Diff(test.expect, rows))
+			t.Errorf("mismatch: %s", diff.ObjectReflectDiff(test.expect, rows))
 		}
 	}
 }
@@ -2444,7 +1881,7 @@ func TestPrintNonTerminatedPod(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expect, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expect, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expect, rows))
 		}
 	}
 }
@@ -2526,7 +1963,7 @@ func TestPrintPodTemplate(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -2576,7 +2013,7 @@ func TestPrintPodTemplateList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
@@ -2595,7 +2032,7 @@ func TestTranslateTimestampSince(t *testing.T) {
 		{"an hour ago", translateTimestampSince(metav1.Time{Time: time.Now().Add(-6e12)}), "100m"},
 		{"2 days ago", translateTimestampSince(metav1.Time{Time: time.Now().UTC().AddDate(0, 0, -2)}), "2d"},
 		{"months ago", translateTimestampSince(metav1.Time{Time: time.Now().UTC().AddDate(0, 0, -90)}), "90d"},
-		{"10 years ago", translateTimestampSince(metav1.Time{Time: time.Now().UTC().Add(time.Duration(-10 * 365 * 24 * time.Hour))}), "10y"},
+		{"10 years ago", translateTimestampSince(metav1.Time{Time: time.Now().UTC().AddDate(-10, 0, 0)}), "10y"},
 	}
 	for _, test := range tl {
 		if test.got != test.exp {
@@ -2620,7 +2057,7 @@ func TestTranslateTimestampUntil(t *testing.T) {
 		{"in an hour", translateTimestampUntil(metav1.Time{Time: time.Now().Add(6e12 + buf)}), "100m"},
 		{"in 2 days", translateTimestampUntil(metav1.Time{Time: time.Now().UTC().AddDate(0, 0, 2).Add(buf)}), "2d"},
 		{"in months", translateTimestampUntil(metav1.Time{Time: time.Now().UTC().AddDate(0, 0, 90).Add(buf)}), "90d"},
-		{"in 10 years", translateTimestampUntil(metav1.Time{Time: time.Now().UTC().Add(time.Duration(10 * 365 * 24 * time.Hour)).Add(buf)}), "10y"},
+		{"in 10 years", translateTimestampUntil(metav1.Time{Time: time.Now().UTC().AddDate(10, 0, 0).Add(buf)}), "10y"},
 	}
 	for _, test := range tl {
 		if test.got != test.exp {
@@ -2693,7 +2130,7 @@ func TestPrintDeployment(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -2761,7 +2198,7 @@ func TestPrintDaemonSet(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -2833,7 +2270,7 @@ func TestPrintDaemonSetList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
@@ -2875,8 +2312,8 @@ func TestPrintJob(t *testing.T) {
 				},
 			},
 			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job1", "Running", "1/2", "", "0s"}}},
+			// Columns: Name, Completions, Duration, Age
+			expected: []metav1.TableRow{{Cells: []interface{}{"job1", "1/2", "", "0s"}}},
 		},
 		// Generate table rows for Job with generate options "Wide".
 		{
@@ -2908,10 +2345,10 @@ func TestPrintJob(t *testing.T) {
 				},
 			},
 			options: printers.GenerateOptions{Wide: true},
-			// Columns: Name, Status, Completions, Duration, Age, Containers, Images, Selectors
+			// Columns: Name, Completions, Duration, Age, Containers, Images, Selectors
 			expected: []metav1.TableRow{
 				{
-					Cells: []interface{}{"job1", "Running", "1/2", "", "0s", "fake-job-container1,fake-job-container2", "fake-job-image1,fake-job-image2", "job-label=job-label-value"},
+					Cells: []interface{}{"job1", "1/2", "", "0s", "fake-job-container1,fake-job-container2", "fake-job-image1,fake-job-image2", "job-label=job-label-value"},
 				},
 			},
 		},
@@ -2930,15 +2367,15 @@ func TestPrintJob(t *testing.T) {
 				},
 			},
 			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job2", "Running", "0/1", "", "10y"}}},
+			// Columns: Name, Completions, Duration, Age
+			expected: []metav1.TableRow{{Cells: []interface{}{"job2", "0/1", "", "10y"}}},
 		},
 		// Job with duration.
 		{
 			job: batch.Job{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "job3",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-10 * 365 * 24 * time.Hour))},
+					CreationTimestamp: metav1.Time{Time: time.Now().AddDate(-10, 0, 0)},
 				},
 				Spec: batch.JobSpec{
 					Completions: nil,
@@ -2950,14 +2387,14 @@ func TestPrintJob(t *testing.T) {
 				},
 			},
 			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job3", "Running", "0/1", "30m", "10y"}}},
+			// Columns: Name, Completions, Duration, Age
+			expected: []metav1.TableRow{{Cells: []interface{}{"job3", "0/1", "30m", "10y"}}},
 		},
 		{
 			job: batch.Job{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "job4",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-10 * 365 * 24 * time.Hour))},
+					CreationTimestamp: metav1.Time{Time: time.Now().AddDate(-10, 0, 0)},
 				},
 				Spec: batch.JobSpec{
 					Completions: nil,
@@ -2968,138 +2405,8 @@ func TestPrintJob(t *testing.T) {
 				},
 			},
 			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job4", "Running", "0/1", "20m", "10y"}}},
-		},
-		{
-			job: batch.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job5",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.JobSpec{
-					Completions: nil,
-				},
-				Status: batch.JobStatus{
-					Succeeded: 0,
-					Conditions: []batch.JobCondition{
-						{
-							Type:   batch.JobComplete,
-							Status: api.ConditionTrue,
-						},
-					},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job5", "Complete", "0/1", "", "0s"}}},
-		},
-		{
-			job: batch.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job6",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.JobSpec{
-					Completions: nil,
-				},
-				Status: batch.JobStatus{
-					Succeeded: 0,
-					Conditions: []batch.JobCondition{
-						{
-							Type:   batch.JobFailed,
-							Status: api.ConditionTrue,
-						},
-					},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job6", "Failed", "0/1", "", "0s"}}},
-		},
-		{
-			job: batch.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job7",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.JobSpec{
-					Completions: nil,
-				},
-				Status: batch.JobStatus{
-					Succeeded: 0,
-					Conditions: []batch.JobCondition{
-						{
-							Type:   batch.JobSuspended,
-							Status: api.ConditionTrue,
-						},
-					},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job7", "Suspended", "0/1", "", "0s"}}},
-		},
-		{
-			job: batch.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job8",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.JobSpec{
-					Completions: nil,
-				},
-				Status: batch.JobStatus{
-					Succeeded: 0,
-					Conditions: []batch.JobCondition{
-						{
-							Type:   batch.JobFailureTarget,
-							Status: api.ConditionTrue,
-						},
-					},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job8", "FailureTarget", "0/1", "", "0s"}}},
-		},
-		{
-			job: batch.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job9",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-					DeletionTimestamp: &metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.JobSpec{
-					Completions: nil,
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job9", "Terminating", "0/1", "", "0s"}}},
-		},
-		{
-			job: batch.Job{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "job10",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.JobSpec{
-					Completions: nil,
-				},
-				Status: batch.JobStatus{
-					Succeeded: 0,
-					Conditions: []batch.JobCondition{
-						{
-							Type:   batch.JobSuccessCriteriaMet,
-							Status: api.ConditionTrue,
-						},
-					},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Status, Completions, Duration, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"job10", "SuccessCriteriaMet", "0/1", "", "0s"}}},
+			// Columns: Name, Completions, Duration, Age
+			expected: []metav1.TableRow{{Cells: []interface{}{"job4", "0/1", "20m", "10y"}}},
 		},
 	}
 
@@ -3112,7 +2419,7 @@ func TestPrintJob(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -3179,10 +2486,10 @@ func TestPrintJobList(t *testing.T) {
 		},
 	}
 
-	// Columns: Name, Status, Completions, Duration, Age
+	// Columns: Name, Completions, Duration, Age
 	expectedRows := []metav1.TableRow{
-		{Cells: []interface{}{"job1", "Running", "1/2", "", "0s"}},
-		{Cells: []interface{}{"job2", "Running", "2/2", "20m", "0s"}},
+		{Cells: []interface{}{"job1", "1/2", "", "0s"}},
+		{Cells: []interface{}{"job2", "2/2", "20m", "0s"}},
 	}
 
 	rows, err := printJobList(&jobList, printers.GenerateOptions{})
@@ -3193,7 +2500,7 @@ func TestPrintJobList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
@@ -3599,7 +2906,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: <unknown>/100m", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "<unknown>/100m", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// resource source type, targetVal
 		{
@@ -3642,7 +2949,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: 50m/100m", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "50m/100m", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// resource source type, targetUtil (no current)
 		{
@@ -3674,7 +2981,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: <unknown>/80%", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "<unknown>/80%", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// resource source type, targetUtil
 		{
@@ -3718,7 +3025,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: 50%/80%", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "50%/80%", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// container resource source type, targetVal (no current)
 		{
@@ -3751,7 +3058,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: <unknown>/100m", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "<unknown>/100m", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// container resource source type, targetVal
 		{
@@ -3795,7 +3102,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: 50m/100m", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "50m/100m", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// container resource source type, targetUtil (no current)
 		{
@@ -3828,7 +3135,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: <unknown>/80%", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "<unknown>/80%", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// container resource source type, targetUtil
 		{
@@ -3873,7 +3180,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "cpu: 50%/80%", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "50%/80%", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 		// multiple specs
 		{
@@ -3952,7 +3259,7 @@ func TestPrintHPA(t *testing.T) {
 				},
 			},
 			// Columns: Name, Reference, Targets, MinPods, MaxPods, Replicas, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "50m/100m, cpu: 50%/80% + 1 more...", "2", int64(10), int64(4), "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"some-hpa", "ReplicationController/some-rc", "50m/100m, 50%/80% + 1 more...", "2", int64(10), int64(4), "<unknown>"}}},
 		},
 	}
 
@@ -3965,7 +3272,7 @@ func TestPrintHPA(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -4165,7 +3472,7 @@ func TestPrintService(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -4216,13 +3523,13 @@ func TestPrintServiceList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
 func TestPrintPodDisruptionBudget(t *testing.T) {
-	minAvailable := intstr.FromInt32(22)
-	maxUnavailable := intstr.FromInt32(11)
+	minAvailable := intstr.FromInt(22)
+	maxUnavailable := intstr.FromInt(11)
 	tests := []struct {
 		pdb      policy.PodDisruptionBudget
 		expected []metav1.TableRow
@@ -4273,14 +3580,14 @@ func TestPrintPodDisruptionBudget(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintPodDisruptionBudgetList(t *testing.T) {
-	minAvailable := intstr.FromInt32(22)
-	maxUnavailable := intstr.FromInt32(11)
+	minAvailable := intstr.FromInt(22)
+	maxUnavailable := intstr.FromInt(11)
 
 	pdbList := policy.PodDisruptionBudgetList{
 		Items: []policy.PodDisruptionBudget{
@@ -4327,7 +3634,7 @@ func TestPrintPodDisruptionBudgetList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
@@ -4343,7 +3650,7 @@ func TestPrintControllerRevision(t *testing.T) {
 					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
 					OwnerReferences: []metav1.OwnerReference{
 						{
-							Controller: ptr.To(true),
+							Controller: boolP(true),
 							APIVersion: "apps/v1",
 							Kind:       "DaemonSet",
 							Name:       "foo",
@@ -4361,7 +3668,7 @@ func TestPrintControllerRevision(t *testing.T) {
 					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
 					OwnerReferences: []metav1.OwnerReference{
 						{
-							Controller: ptr.To(false),
+							Controller: boolP(false),
 							Kind:       "ABC",
 							Name:       "foo",
 						},
@@ -4404,9 +3711,13 @@ func TestPrintControllerRevision(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
+}
+
+func boolP(b bool) *bool {
+	return &b
 }
 
 func TestPrintConfigMap(t *testing.T) {
@@ -4467,7 +3778,7 @@ func TestPrintConfigMap(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -4514,7 +3825,7 @@ func TestPrintNetworkPolicy(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -4589,7 +3900,7 @@ func TestPrintRoleBinding(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -4664,7 +3975,7 @@ func TestPrintClusterRoleBinding(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -4806,28 +4117,25 @@ func TestPrintCertificateSigningRequest(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintReplicationController(t *testing.T) {
 	tests := []struct {
-		name     string
 		rc       api.ReplicationController
 		options  printers.GenerateOptions
 		expected []metav1.TableRow
 	}{
 		// Basic print replication controller without replicas or status.
 		{
-			name: "basic",
 			rc: api.ReplicationController{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "rc1",
 					Namespace: "test-namespace",
 				},
 				Spec: api.ReplicationControllerSpec{
-					Replicas: ptr.To[int32](0),
 					Selector: map[string]string{"a": "b"},
 					Template: &api.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{
@@ -4854,14 +4162,13 @@ func TestPrintReplicationController(t *testing.T) {
 		},
 		// Basic print replication controller with replicas; does not print containers or labels
 		{
-			name: "basic with replicas",
 			rc: api.ReplicationController{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:      "rc1",
 					Namespace: "test-namespace",
 				},
 				Spec: api.ReplicationControllerSpec{
-					Replicas: ptr.To[int32](5),
+					Replicas: 5,
 					Selector: map[string]string{"a": "b"},
 					Template: &api.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{
@@ -4892,13 +4199,12 @@ func TestPrintReplicationController(t *testing.T) {
 		},
 		// Generate options: Wide; print containers and labels.
 		{
-			name: "wide",
 			rc: api.ReplicationController{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: "rc1",
 				},
 				Spec: api.ReplicationControllerSpec{
-					Replicas: ptr.To[int32](5),
+					Replicas: 5,
 					Selector: map[string]string{"a": "b"},
 					Template: &api.PodTemplateSpec{
 						ObjectMeta: metav1.ObjectMeta{
@@ -4927,23 +4233,6 @@ func TestPrintReplicationController(t *testing.T) {
 			// Columns: Name, Desired, Current, Ready, Age, Containers, Images, Selector
 			expected: []metav1.TableRow{{Cells: []interface{}{"rc1", int64(5), int64(3), int64(1), "<unknown>", "test", "test_image", "a=b"}}},
 		},
-		{
-			// make sure Bookmark event will not lead a panic
-			name: "no panic",
-			rc: api.ReplicationController{
-				ObjectMeta: metav1.ObjectMeta{
-					Annotations: map[string]string{
-						metav1.InitialEventsAnnotationKey: "true",
-					},
-				},
-				Spec: api.ReplicationControllerSpec{
-					Replicas: ptr.To[int32](0),
-				},
-			},
-			options: printers.GenerateOptions{Wide: true},
-			// Columns: Name, Desired, Current, Ready, Age, Containers, Images, Selector
-			expected: []metav1.TableRow{{Cells: []interface{}{"", int64(0), int64(0), int64(0), "<unknown>", "", "", "<none>"}}},
-		},
 	}
 
 	for i, test := range tests {
@@ -4955,7 +4244,7 @@ func TestPrintReplicationController(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -5045,7 +4334,7 @@ func TestPrintReplicaSet(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -5113,7 +4402,7 @@ func TestPrintReplicaSetList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
@@ -5200,14 +4489,13 @@ func TestPrintStatefulSet(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintPersistentVolume(t *testing.T) {
 	myScn := "my-scn"
-	myVacn := "my-vacn"
 
 	claimRef := api.ObjectReference{
 		Name:      "test",
@@ -5234,7 +4522,7 @@ func TestPrintPersistentVolume(t *testing.T) {
 					Phase: api.VolumeBound,
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test1", "4Gi", "ROX", "", "Bound", "default/test", "", "<unset>", "", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test1", "4Gi", "ROX", "", "Bound", "default/test", "", "", "<unknown>", "<unset>"}}},
 		},
 		{
 			// Test failed
@@ -5253,7 +4541,7 @@ func TestPrintPersistentVolume(t *testing.T) {
 					Phase: api.VolumeFailed,
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test2", "4Gi", "ROX", "", "Failed", "default/test", "", "<unset>", "", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test2", "4Gi", "ROX", "", "Failed", "default/test", "", "", "<unknown>", "<unset>"}}},
 		},
 		{
 			// Test pending
@@ -5272,7 +4560,7 @@ func TestPrintPersistentVolume(t *testing.T) {
 					Phase: api.VolumePending,
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test3", "10Gi", "RWX", "", "Pending", "default/test", "", "<unset>", "", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test3", "10Gi", "RWX", "", "Pending", "default/test", "", "", "<unknown>", "<unset>"}}},
 		},
 		{
 			// Test pending, storageClass
@@ -5292,28 +4580,7 @@ func TestPrintPersistentVolume(t *testing.T) {
 					Phase: api.VolumePending,
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test4", "10Gi", "RWO", "", "Pending", "default/test", "my-scn", "<unset>", "", "<unknown>", "<unset>"}}},
-		},
-		{
-			// Test pending, storageClass, volumeAttributesClass
-			pv: api.PersistentVolume{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test4",
-				},
-				Spec: api.PersistentVolumeSpec{
-					ClaimRef:                  &claimRef,
-					StorageClassName:          myScn,
-					VolumeAttributesClassName: &myVacn,
-					AccessModes:               []api.PersistentVolumeAccessMode{api.ReadWriteOnce},
-					Capacity: map[api.ResourceName]resource.Quantity{
-						api.ResourceStorage: resource.MustParse("10Gi"),
-					},
-				},
-				Status: api.PersistentVolumeStatus{
-					Phase: api.VolumePending,
-				},
-			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test4", "10Gi", "RWO", "", "Pending", "default/test", "my-scn", "my-vacn", "", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test4", "10Gi", "RWO", "", "Pending", "default/test", "my-scn", "", "<unknown>", "<unset>"}}},
 		},
 		{
 			// Test available
@@ -5333,7 +4600,7 @@ func TestPrintPersistentVolume(t *testing.T) {
 					Phase: api.VolumeAvailable,
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test5", "10Gi", "RWO", "", "Available", "default/test", "my-scn", "<unset>", "", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test5", "10Gi", "RWO", "", "Available", "default/test", "my-scn", "", "<unknown>", "<unset>"}}},
 		},
 		{
 			// Test released
@@ -5353,7 +4620,7 @@ func TestPrintPersistentVolume(t *testing.T) {
 					Phase: api.VolumeReleased,
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test6", "10Gi", "RWO", "", "Released", "default/test", "my-scn", "<unset>", "", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test6", "10Gi", "RWO", "", "Released", "default/test", "my-scn", "", "<unknown>", "<unset>"}}},
 		},
 	}
 
@@ -5366,14 +4633,13 @@ func TestPrintPersistentVolume(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintPersistentVolumeClaim(t *testing.T) {
 	volumeMode := api.PersistentVolumeFilesystem
-	myVacn := "my-vacn"
 	myScn := "my-scn"
 	tests := []struct {
 		pvc      api.PersistentVolumeClaim
@@ -5397,7 +4663,7 @@ func TestPrintPersistentVolumeClaim(t *testing.T) {
 					},
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test1", "Bound", "my-volume", "4Gi", "ROX", "", "<unset>", "<unknown>", "Filesystem"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test1", "Bound", "my-volume", "4Gi", "ROX", "", "<unknown>", "Filesystem"}}},
 		},
 		{
 			// Test name, num of containers, restarts, container ready status
@@ -5416,7 +4682,7 @@ func TestPrintPersistentVolumeClaim(t *testing.T) {
 					},
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test2", "Lost", "", "", "", "", "<unset>", "<unknown>", "Filesystem"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test2", "Lost", "", "", "", "", "<unknown>", "Filesystem"}}},
 		},
 		{
 			// Test name, num of containers, restarts, container ready status
@@ -5436,7 +4702,7 @@ func TestPrintPersistentVolumeClaim(t *testing.T) {
 					},
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test3", "Pending", "my-volume", "10Gi", "RWX", "", "<unset>", "<unknown>", "Filesystem"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test3", "Pending", "my-volume", "10Gi", "RWX", "", "<unknown>", "Filesystem"}}},
 		},
 		{
 			// Test name, num of containers, restarts, container ready status
@@ -5457,7 +4723,7 @@ func TestPrintPersistentVolumeClaim(t *testing.T) {
 					},
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test4", "Pending", "my-volume", "10Gi", "RWO", "my-scn", "<unset>", "<unknown>", "Filesystem"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test4", "Pending", "my-volume", "10Gi", "RWO", "my-scn", "<unknown>", "Filesystem"}}},
 		},
 		{
 			// Test name, num of containers, restarts, container ready status
@@ -5477,28 +4743,7 @@ func TestPrintPersistentVolumeClaim(t *testing.T) {
 					},
 				},
 			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test5", "Pending", "my-volume", "10Gi", "RWO", "my-scn", "<unset>", "<unknown>", "<unset>"}}},
-		},
-		{
-			// Test name, num of containers, restarts, container ready status
-			pvc: api.PersistentVolumeClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test5",
-				},
-				Spec: api.PersistentVolumeClaimSpec{
-					VolumeName:                "my-volume",
-					StorageClassName:          &myScn,
-					VolumeAttributesClassName: &myVacn,
-				},
-				Status: api.PersistentVolumeClaimStatus{
-					Phase:       api.ClaimPending,
-					AccessModes: []api.PersistentVolumeAccessMode{api.ReadWriteOnce},
-					Capacity: map[api.ResourceName]resource.Quantity{
-						api.ResourceStorage: resource.MustParse("10Gi"),
-					},
-				},
-			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"test5", "Pending", "my-volume", "10Gi", "RWO", "my-scn", "my-vacn", "<unknown>", "<unset>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test5", "Pending", "my-volume", "10Gi", "RWO", "my-scn", "<unknown>", "<unset>"}}},
 		},
 	}
 
@@ -5511,7 +4756,7 @@ func TestPrintPersistentVolumeClaim(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -5579,13 +4824,12 @@ func TestPrintComponentStatus(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintCronJob(t *testing.T) {
-	timeZone := "LOCAL"
 	completions := int32(2)
 	suspend := false
 	tests := []struct {
@@ -5630,47 +4874,7 @@ func TestPrintCronJob(t *testing.T) {
 			},
 			options: printers.GenerateOptions{},
 			// Columns: Name, Schedule, Suspend, Active, Last Schedule, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "<none>", "False", int64(0), "0s", "0s"}}},
-		},
-		// Basic cron job; does not print containers, images, or labels.
-		{
-			cronjob: batch.CronJob{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "cronjob1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: batch.CronJobSpec{
-					Schedule: "0/5 * * * ?",
-					TimeZone: &timeZone,
-					Suspend:  &suspend,
-					JobTemplate: batch.JobTemplateSpec{
-						Spec: batch.JobSpec{
-							Completions: &completions,
-							Template: api.PodTemplateSpec{
-								Spec: api.PodSpec{
-									Containers: []api.Container{
-										{
-											Name:  "fake-job-container1",
-											Image: "fake-job-image1",
-										},
-										{
-											Name:  "fake-job-container2",
-											Image: "fake-job-image2",
-										},
-									},
-								},
-							},
-							Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"a": "b"}},
-						},
-					},
-				},
-				Status: batch.CronJobStatus{
-					LastScheduleTime: &metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, Schedule, Suspend, Active, Last Schedule, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "LOCAL", "False", int64(0), "0s", "0s"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "False", int64(0), "0s", "0s"}}},
 		},
 		// Generate options: Wide; prints containers, images, and labels.
 		{
@@ -5709,7 +4913,7 @@ func TestPrintCronJob(t *testing.T) {
 			},
 			options: printers.GenerateOptions{Wide: true},
 			// Columns: Name, Schedule, Suspend, Active, Last Schedule, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "<none>", "False", int64(0), "0s", "0s", "fake-job-container1,fake-job-container2", "fake-job-image1,fake-job-image2", "a=b"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "False", int64(0), "0s", "0s", "fake-job-container1,fake-job-container2", "fake-job-image1,fake-job-image2", "a=b"}}},
 		},
 		// CronJob with Last Schedule and Age
 		{
@@ -5728,7 +4932,7 @@ func TestPrintCronJob(t *testing.T) {
 			},
 			options: printers.GenerateOptions{},
 			// Columns: Name, Schedule, Suspend, Active, Last Schedule, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob2", "0/5 * * * ?", "<none>", "False", int64(0), "30s", "5m"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob2", "0/5 * * * ?", "False", int64(0), "30s", "5m"}}},
 		},
 		// CronJob without Last Schedule
 		{
@@ -5745,7 +4949,7 @@ func TestPrintCronJob(t *testing.T) {
 			},
 			options: printers.GenerateOptions{},
 			// Columns: Name, Schedule, Suspend, Active, Last Schedule, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob3", "0/5 * * * ?", "<none>", "False", int64(0), "<none>", "5m"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"cronjob3", "0/5 * * * ?", "False", int64(0), "<none>", "5m"}}},
 		},
 	}
 
@@ -5758,13 +4962,12 @@ func TestPrintCronJob(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintCronJobList(t *testing.T) {
-	timeZone := "LOCAL"
 	completions := int32(2)
 	suspend := false
 
@@ -5777,7 +4980,6 @@ func TestPrintCronJobList(t *testing.T) {
 				},
 				Spec: batch.CronJobSpec{
 					Schedule: "0/5 * * * ?",
-					TimeZone: &timeZone,
 					Suspend:  &suspend,
 					JobTemplate: batch.JobTemplateSpec{
 						Spec: batch.JobSpec{
@@ -5814,8 +5016,8 @@ func TestPrintCronJobList(t *testing.T) {
 
 	// Columns: Name, Schedule, Suspend, Active, Last Schedule, Age
 	expectedRows := []metav1.TableRow{
-		{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "LOCAL", "False", int64(0), "0s", "0s"}},
-		{Cells: []interface{}{"cronjob2", "4/5 1 1 1 ?", "<none>", "False", int64(0), "20m", "0s"}},
+		{Cells: []interface{}{"cronjob1", "0/5 * * * ?", "False", int64(0), "0s", "0s"}},
+		{Cells: []interface{}{"cronjob2", "4/5 1 1 1 ?", "False", int64(0), "20m", "0s"}},
 	}
 
 	rows, err := printCronJobList(&cronJobList, printers.GenerateOptions{})
@@ -5826,7 +5028,7 @@ func TestPrintCronJobList(t *testing.T) {
 		rows[i].Object.Object = nil
 	}
 	if !reflect.DeepEqual(expectedRows, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expectedRows, rows))
+		t.Errorf("mismatch: %s", diff.ObjectReflectDiff(expectedRows, rows))
 	}
 }
 
@@ -5907,7 +5109,7 @@ func TestPrintStorageClass(t *testing.T) {
 				},
 				Provisioner:          "kubernetes.io/nfs",
 				ReclaimPolicy:        &policyRetain,
-				AllowVolumeExpansion: ptr.To(true),
+				AllowVolumeExpansion: boolP(true),
 				VolumeBindingMode:    &bindModeWait,
 			},
 			expected: []metav1.TableRow{{Cells: []interface{}{"sc6", "kubernetes.io/nfs", "Retain",
@@ -5924,52 +5126,7 @@ func TestPrintStorageClass(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintVolumeAttributesClass(t *testing.T) {
-	tests := []struct {
-		vac      storage.VolumeAttributesClass
-		expected []metav1.TableRow
-	}{
-		{
-			vac: storage.VolumeAttributesClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "vac1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				DriverName: "fake",
-			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"vac1", "fake", "0s"}}},
-		},
-		{
-			vac: storage.VolumeAttributesClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "vac2",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				DriverName: "fake",
-				Parameters: map[string]string{
-					"iops":       "500",
-					"throughput": "50MiB/s",
-				},
-			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"vac2", "fake", "5m"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printVolumeAttributesClass(&test.vac, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -6016,77 +5173,41 @@ func TestPrintLease(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
 func TestPrintPriorityClass(t *testing.T) {
-	preemptNever := api.PreemptNever
-	preemptLowerPriority := api.PreemptLowerPriority
 	tests := []struct {
-		name     string
-		options  printers.GenerateOptions
 		pc       scheduling.PriorityClass
 		expected []metav1.TableRow
 	}{
 		{
-			name: "Test case with PreemptNever policy",
 			pc: scheduling.PriorityClass{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "pc1",
 					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
 				},
-				Value:            1,
-				PreemptionPolicy: &preemptNever,
+				Value: 1,
 			},
 			expected: []metav1.TableRow{{Cells: []interface{}{"pc1", int64(1), bool(false), "0s"}}},
 		},
 		{
-			name: "Test case with PreemptLowerPriority policy",
 			pc: scheduling.PriorityClass{
 				ObjectMeta: metav1.ObjectMeta{
 					Name:              "pc2",
 					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
 				},
-				Value:            1000000000,
-				GlobalDefault:    true,
-				PreemptionPolicy: &preemptLowerPriority,
+				Value:         1000000000,
+				GlobalDefault: true,
 			},
 			expected: []metav1.TableRow{{Cells: []interface{}{"pc2", int64(1000000000), bool(true), "5m"}}},
-		},
-		{
-			name:    "Test case with PreemptLowerPriority policy and wide output",
-			options: printers.GenerateOptions{Wide: true},
-			pc: scheduling.PriorityClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pc2",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Value:            1000000000,
-				GlobalDefault:    true,
-				PreemptionPolicy: &preemptLowerPriority,
-			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"pc2", int64(1000000000), bool(true), "5m", string(api.PreemptLowerPriority)}}},
-		},
-		{
-			name:    "Test case without set PreemptLowerPriority policy",
-			options: printers.GenerateOptions{Wide: true},
-			pc: scheduling.PriorityClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "pc2",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Value:            1000000000,
-				GlobalDefault:    true,
-				PreemptionPolicy: nil,
-			},
-			expected: []metav1.TableRow{{Cells: []interface{}{"pc2", int64(1000000000), bool(true), "5m", string("")}}},
 		},
 	}
 
 	for i, test := range tests {
-		rows, err := printPriorityClass(&test.pc, test.options)
+		rows, err := printPriorityClass(&test.pc, printers.GenerateOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -6094,7 +5215,7 @@ func TestPrintPriorityClass(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("test case %s: %d mismatch: %s", test.name, i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -6135,7 +5256,7 @@ func TestPrintRuntimeClass(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -6255,7 +5376,7 @@ func TestPrintEndpoint(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 
@@ -6276,8 +5397,8 @@ func TestPrintEndpointSlice(t *testing.T) {
 				},
 				AddressType: discovery.AddressTypeIPv4,
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To("http"),
-					Port:     ptr.To[int32](80),
+					Name:     utilpointer.StringPtr("http"),
+					Port:     utilpointer.Int32Ptr(80),
 					Protocol: &tcpProtocol,
 				}},
 				Endpoints: []discovery.Endpoint{{
@@ -6294,12 +5415,12 @@ func TestPrintEndpointSlice(t *testing.T) {
 				},
 				AddressType: discovery.AddressTypeIPv6,
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To("http"),
-					Port:     ptr.To[int32](80),
+					Name:     utilpointer.StringPtr("http"),
+					Port:     utilpointer.Int32Ptr(80),
 					Protocol: &tcpProtocol,
 				}, {
-					Name:     ptr.To("https"),
-					Port:     ptr.To[int32](443),
+					Name:     utilpointer.StringPtr("https"),
+					Port:     utilpointer.Int32Ptr(443),
 					Protocol: &tcpProtocol,
 				}},
 				Endpoints: []discovery.Endpoint{{
@@ -6318,20 +5439,20 @@ func TestPrintEndpointSlice(t *testing.T) {
 				},
 				AddressType: discovery.AddressTypeIPv4,
 				Ports: []discovery.EndpointPort{{
-					Name:     ptr.To("http"),
-					Port:     ptr.To[int32](80),
+					Name:     utilpointer.StringPtr("http"),
+					Port:     utilpointer.Int32Ptr(80),
 					Protocol: &tcpProtocol,
 				}, {
-					Name:     ptr.To("https"),
-					Port:     ptr.To[int32](443),
+					Name:     utilpointer.StringPtr("https"),
+					Port:     utilpointer.Int32Ptr(443),
 					Protocol: &tcpProtocol,
 				}, {
-					Name:     ptr.To("extra1"),
-					Port:     ptr.To[int32](3000),
+					Name:     utilpointer.StringPtr("extra1"),
+					Port:     utilpointer.Int32Ptr(3000),
 					Protocol: &tcpProtocol,
 				}, {
-					Name:     ptr.To("extra2"),
-					Port:     ptr.To[int32](3001),
+					Name:     utilpointer.StringPtr("extra2"),
+					Port:     utilpointer.Int32Ptr(3001),
 					Protocol: &tcpProtocol,
 				}},
 				Endpoints: []discovery.Endpoint{{
@@ -6354,7 +5475,7 @@ func TestPrintEndpointSlice(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -6502,314 +5623,7 @@ func TestPrintFlowSchema(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintDeviceClass(t *testing.T) {
-
-	tests := []struct {
-		deviceClass resourceapis.DeviceClass
-		expected    []metav1.TableRow
-	}{
-		{
-			deviceClass: resourceapis.DeviceClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-deviceclass",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-			},
-			// Columns: Name, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-deviceclass", "5m"}}},
-		},
-		{
-			// test case for Empty creation timestamp that is translated to <unknown>
-			deviceClass: resourceapis.DeviceClass{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-deviceclass",
-					CreationTimestamp: metav1.Time{},
-				},
-			},
-			// Columns: Name, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-deviceclass", "<unknown>"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printDeviceClass(&test.deviceClass, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintResourceClaim(t *testing.T) {
-
-	tests := []struct {
-		name          string
-		resourceClaim resourceapis.ResourceClaim
-		expected      []metav1.TableRow
-	}{
-		{
-			name: "ResourceClaim with Pending State",
-			resourceClaim: resourceapis.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceclaim",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourceClaimSpec{
-					Devices: resourceapis.DeviceClaim{
-						Requests: []resourceapis.DeviceRequest{
-							{
-								Name: "deviceRequest",
-								Exactly: &resourceapis.ExactDeviceRequest{
-									DeviceClassName: "deviceClass",
-									AllocationMode:  resourceapis.DeviceAllocationModeExactCount,
-									Count:           1,
-								},
-							},
-						},
-					},
-				},
-			},
-			// Columns: Name, State, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceclaim", "pending", "5m"}}},
-		},
-		{
-			// test case for Empty creation timestamp that is translated to <unknown>
-			name: "ResourceClaim with Pending State and Empty creation timestamp",
-			resourceClaim: resourceapis.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceclaim",
-					CreationTimestamp: metav1.Time{},
-				},
-				Spec: resourceapis.ResourceClaimSpec{
-					Devices: resourceapis.DeviceClaim{
-						Requests: []resourceapis.DeviceRequest{
-							{
-								Name: "deviceRequest",
-								Exactly: &resourceapis.ExactDeviceRequest{
-									DeviceClassName: "deviceClass",
-									AllocationMode:  resourceapis.DeviceAllocationModeExactCount,
-									Count:           1,
-								},
-							},
-						},
-					},
-				},
-			},
-			// Columns: Name, State, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceclaim", "pending", "<unknown>"}}},
-		},
-		{
-			name: "ResourceClaim with Allocated and Reserved State",
-			resourceClaim: resourceapis.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceclaim",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourceClaimSpec{
-					Devices: resourceapis.DeviceClaim{
-						Requests: []resourceapis.DeviceRequest{
-							{
-								Name: "deviceRequest",
-								Exactly: &resourceapis.ExactDeviceRequest{
-									DeviceClassName: "deviceClass",
-									AllocationMode:  resourceapis.DeviceAllocationModeExactCount,
-									Count:           1,
-								},
-							},
-						},
-					},
-				},
-				Status: resourceapis.ResourceClaimStatus{
-					Allocation: &resourceapis.AllocationResult{},
-					ReservedFor: []resourceapis.ResourceClaimConsumerReference{
-						{
-							Resource: "pods",
-							Name:     "pod-test",
-							UID:      types.UID("pod-test"),
-						},
-					},
-				},
-			},
-			// Columns: Name, State, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceclaim", "allocated,reserved", "5m"}}},
-		},
-		{
-			name: "ResourceClaim with Deleted State",
-			resourceClaim: resourceapis.ResourceClaim{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceclaim",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-					DeletionTimestamp: &metav1.Time{Time: time.Now()},
-				},
-				Spec: resourceapis.ResourceClaimSpec{
-					Devices: resourceapis.DeviceClaim{
-						Requests: []resourceapis.DeviceRequest{
-							{
-								Name: "deviceRequest",
-								Exactly: &resourceapis.ExactDeviceRequest{
-									DeviceClassName: "deviceClass",
-									AllocationMode:  resourceapis.DeviceAllocationModeExactCount,
-									Count:           1,
-								},
-							},
-						},
-					},
-				},
-			},
-			// Columns: Name, State, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceclaim", "deleted", "5m"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printResourceClaim(&test.resourceClaim, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintResourceClaimTemplate(t *testing.T) {
-
-	tests := []struct {
-		resourceClaimTemplate resourceapis.ResourceClaimTemplate
-		expected              []metav1.TableRow
-	}{
-		{
-			resourceClaimTemplate: resourceapis.ResourceClaimTemplate{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceclaimtemplate",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourceClaimTemplateSpec{
-					Spec: resourceapis.ResourceClaimSpec{
-						Devices: resourceapis.DeviceClaim{
-							Requests: []resourceapis.DeviceRequest{{
-								Name: "test-deviceRequest",
-								Exactly: &resourceapis.ExactDeviceRequest{
-									DeviceClassName: "deviceClassName",
-									AllocationMode:  resourceapis.DeviceAllocationModeExactCount,
-									Count:           1,
-								},
-							}},
-						},
-					},
-				},
-			},
-			// Columns: Name, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceclaimtemplate", "5m"}}},
-		},
-		{
-			// test case for Empty creation timestamp that is translated to <unknown>
-			resourceClaimTemplate: resourceapis.ResourceClaimTemplate{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceclaimtemplate",
-					CreationTimestamp: metav1.Time{},
-				},
-				Spec: resourceapis.ResourceClaimTemplateSpec{
-					Spec: resourceapis.ResourceClaimSpec{
-						Devices: resourceapis.DeviceClaim{
-							Requests: []resourceapis.DeviceRequest{{
-								Name: "test-deviceRequest",
-								Exactly: &resourceapis.ExactDeviceRequest{
-									DeviceClassName: "deviceClassName",
-									AllocationMode:  resourceapis.DeviceAllocationModeExactCount,
-									Count:           1,
-								},
-							}},
-						},
-					},
-				},
-			},
-			// Columns: Name, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceclaimtemplate", "<unknown>"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printResourceClaimTemplate(&test.resourceClaimTemplate, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintResourceSlice(t *testing.T) {
-
-	tests := []struct {
-		resourceSlice resourceapis.ResourceSlice
-		expected      []metav1.TableRow
-	}{
-		{
-			resourceSlice: resourceapis.ResourceSlice{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceslice",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourceSliceSpec{
-					NodeName: ptr.To("nodeName"),
-					Driver:   "driverName",
-					Pool: resourceapis.ResourcePool{
-						Name:               "poolName",
-						ResourceSliceCount: 1,
-					},
-				},
-			},
-			// Columns: Name, Node, Driver, Pool, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceslice", "nodeName", "driverName", "poolName", "5m"}}},
-		},
-		{
-			resourceSlice: resourceapis.ResourceSlice{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourceslice",
-					CreationTimestamp: metav1.Time{},
-				},
-				Spec: resourceapis.ResourceSliceSpec{
-					NodeName: ptr.To("nodeName"),
-					Driver:   "driverName",
-					Pool: resourceapis.ResourcePool{
-						Name:               "poolName",
-						ResourceSliceCount: 1,
-					},
-				},
-			},
-			// Columns: Name, Node, Driver, Pool, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-resourceslice", "nodeName", "driverName", "poolName", "<unknown>"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printResourceSlice(&test.resourceSlice, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -6886,7 +5700,7 @@ func TestPrintPriorityLevelConfiguration(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -7008,7 +5822,7 @@ func TestPrintStorageVersion(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -7045,259 +5859,7 @@ func TestPrintScale(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintClusterTrustBundle(t *testing.T) {
-	tests := []struct {
-		bundle   certificates.ClusterTrustBundle
-		options  printers.GenerateOptions
-		expected []metav1.TableRow
-	}{
-		{
-			bundle: certificates.ClusterTrustBundle{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-cluster-trust-bundle",
-				},
-				Spec: certificates.ClusterTrustBundleSpec{
-					SignerName: "test-signer-name",
-				},
-			},
-			expected: []metav1.TableRow{
-				{
-					Cells: []interface{}{"test-cluster-trust-bundle", "test-signer-name"},
-				},
-			},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printClusterTrustBundle(&test.bundle, test.options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintPodCertificateRequest(t *testing.T) {
-	tests := []struct {
-		bundle   certificates.PodCertificateRequest
-		options  printers.GenerateOptions
-		expected []metav1.TableRow
-	}{
-		{
-			bundle: certificates.PodCertificateRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: "foo",
-					Name:      "bar",
-				},
-				Spec: certificates.PodCertificateRequestSpec{
-					SignerName:                "foo.com/abc",
-					PodName:                   "pod-1",
-					ServiceAccountName:        "sa-1",
-					NodeName:                  types.NodeName("node-1"),
-					UnverifiedUserAnnotations: map[string]string{"test/domain": "bar", "test/foo": "abc"},
-				},
-				Status: certificates.PodCertificateRequestStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type: certificates.PodCertificateRequestConditionTypeIssued,
-						},
-					}},
-			},
-			expected: []metav1.TableRow{
-				{
-					Cells: []interface{}{"bar", "pod-1", "sa-1", "node-1", "foo.com/abc", "Issued", "test/domain=bar,test/foo=abc"},
-				},
-			},
-			options: printers.GenerateOptions{Wide: true},
-		},
-		{
-			bundle: certificates.PodCertificateRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Namespace: "foo",
-					Name:      "bar",
-				},
-				Spec: certificates.PodCertificateRequestSpec{
-					SignerName:                "foo.com/abc",
-					PodName:                   "pod-1",
-					ServiceAccountName:        "sa-1",
-					NodeName:                  types.NodeName("node-1"),
-					UnverifiedUserAnnotations: map[string]string{"test/domain": "bar", "test/foo": "abc"},
-				},
-				Status: certificates.PodCertificateRequestStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type: certificates.PodCertificateRequestConditionTypeIssued,
-						},
-					}},
-			},
-			expected: []metav1.TableRow{
-				{
-					Cells: []interface{}{"bar", "pod-1", "sa-1", "node-1", "foo.com/abc", "Issued"},
-				},
-			},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printPodCertificateRequest(&test.bundle, test.options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintValidatingAdmissionPolicyBinding(t *testing.T) {
-	tests := []struct {
-		validatingAdmissionPolicyBinding admissionregistration.ValidatingAdmissionPolicyBinding
-		options                          printers.GenerateOptions
-		expected                         []metav1.TableRow
-	}{
-		{
-			validatingAdmissionPolicyBinding: admissionregistration.ValidatingAdmissionPolicyBinding{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "config",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: admissionregistration.ValidatingAdmissionPolicyBindingSpec{
-					PolicyName: "test-scale.example.com",
-					ParamRef: &admissionregistration.ParamRef{
-						Name:                    "test-scale-setting.example.com",
-						ParameterNotFoundAction: ptr.To(admissionregistration.DenyAction),
-					},
-				},
-			},
-			expected: []metav1.TableRow{
-				{
-					Cells: []interface{}{"config", "test-scale.example.com", "*/test-scale-setting.example.com", "5m"},
-				},
-			},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printValidatingAdmissionPolicyBinding(&test.validatingAdmissionPolicyBinding, test.options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintLeaseCandidate(t *testing.T) {
-	tests := []struct {
-		leaseCandidate coordination.LeaseCandidate
-		options        printers.GenerateOptions
-		expected       []metav1.TableRow
-	}{
-		{
-			leaseCandidate: coordination.LeaseCandidate{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-lease",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: coordination.LeaseCandidateSpec{
-					BinaryVersion:    "test-binary-version",
-					EmulationVersion: "test-emulation-version",
-					LeaseName:        "test-lease-name",
-				},
-			},
-			expected: []metav1.TableRow{
-				{
-					Cells: []interface{}{"test-lease", "test-lease-name", "test-binary-version", "test-emulation-version", "5m"},
-				},
-			},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printLeaseCandidate(&test.leaseCandidate, test.options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintResourceQuota(t *testing.T) {
-	tests := []struct {
-		resourceQuota api.ResourceQuota
-		options       printers.GenerateOptions
-		expected      []metav1.TableRow
-	}{
-		{
-			resourceQuota: api.ResourceQuota{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-resourcequota",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: api.ResourceQuotaSpec{},
-				Status: api.ResourceQuotaStatus{
-					Used: api.ResourceList{
-						api.ResourceCPU:                    resource.MustParse("1"),
-						api.ResourceMemory:                 resource.MustParse("1Gi"),
-						api.ResourcePods:                   resource.MustParse("1"),
-						api.ResourceServices:               resource.MustParse("1"),
-						api.ResourceReplicationControllers: resource.MustParse("1"),
-						api.ResourceQuotas:                 resource.MustParse("1"),
-						api.ResourceLimitsCPU:              resource.MustParse("2"),
-						api.ResourceLimitsMemory:           resource.MustParse("2Gi"),
-					},
-					Hard: api.ResourceList{
-						api.ResourceCPU:                    resource.MustParse("100"),
-						api.ResourceMemory:                 resource.MustParse("4Gi"),
-						api.ResourcePods:                   resource.MustParse("10"),
-						api.ResourceServices:               resource.MustParse("10"),
-						api.ResourceReplicationControllers: resource.MustParse("10"),
-						api.ResourceQuotas:                 resource.MustParse("1"),
-						api.ResourceLimitsCPU:              resource.MustParse("200"),
-						api.ResourceLimitsMemory:           resource.MustParse("8Gi"),
-					},
-				},
-			},
-			expected: []metav1.TableRow{
-				{
-					Cells: []interface{}{"test-resourcequota", "cpu: 1/100, memory: 1Gi/4Gi, pods: 1/10, replicationcontrollers: 1/10, resourcequotas: 1/1, services: 1/10", "limits.cpu: 2/200, limits.memory: 2Gi/8Gi", "5m"},
-				},
-			},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printResourceQuota(&test.resourceQuota, test.options)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
@@ -7422,30 +5984,6 @@ func TestTableRowDeepCopyShouldNotPanic(t *testing.T) {
 			},
 		},
 		{
-			name: "ValidatingAdmissionPolicy",
-			printer: func() ([]metav1.TableRow, error) {
-				return printValidatingAdmissionPolicy(&admissionregistration.ValidatingAdmissionPolicy{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "ValidatingAdmissionPolicyBinding",
-			printer: func() ([]metav1.TableRow, error) {
-				return printValidatingAdmissionPolicyBinding(&admissionregistration.ValidatingAdmissionPolicyBinding{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "MutatingAdmissionPolicy",
-			printer: func() ([]metav1.TableRow, error) {
-				return printMutatingAdmissionPolicy(&admissionregistration.MutatingAdmissionPolicy{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "MutatingAdmissionPolicyBinding",
-			printer: func() ([]metav1.TableRow, error) {
-				return printMutatingAdmissionPolicyBinding(&admissionregistration.MutatingAdmissionPolicyBinding{}, printers.GenerateOptions{})
-			},
-		},
-		{
 			name: "Namespace",
 			printer: func() ([]metav1.TableRow, error) {
 				return printNamespace(&api.Namespace{}, printers.GenerateOptions{})
@@ -7479,12 +6017,6 @@ func TestTableRowDeepCopyShouldNotPanic(t *testing.T) {
 			name: "PersistentVolumeClaim",
 			printer: func() ([]metav1.TableRow, error) {
 				return printPersistentVolumeClaim(&api.PersistentVolumeClaim{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "PodCertificateRequest",
-			printer: func() ([]metav1.TableRow, error) {
-				return printPodCertificateRequest(&certificates.PodCertificateRequest{}, printers.GenerateOptions{})
 			},
 		},
 		{
@@ -7533,6 +6065,12 @@ func TestTableRowDeepCopyShouldNotPanic(t *testing.T) {
 			name: "ConfigMap",
 			printer: func() ([]metav1.TableRow, error) {
 				return printConfigMap(&api.ConfigMap{}, printers.GenerateOptions{})
+			},
+		},
+		{
+			name: "PodSecurityPolicy",
+			printer: func() ([]metav1.TableRow, error) {
+				return printPodSecurityPolicy(&policy.PodSecurityPolicy{}, printers.GenerateOptions{})
 			},
 		},
 		{
@@ -7613,42 +6151,6 @@ func TestTableRowDeepCopyShouldNotPanic(t *testing.T) {
 				return printStatus(&metav1.Status{}, printers.GenerateOptions{})
 			},
 		},
-		{
-			name: "DeviceClass",
-			printer: func() ([]metav1.TableRow, error) {
-				return printDeviceClass(&resourceapis.DeviceClass{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "ResourceClaim",
-			printer: func() ([]metav1.TableRow, error) {
-				return printResourceClaim(&resourceapis.ResourceClaim{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "ResourceClaimTemplate",
-			printer: func() ([]metav1.TableRow, error) {
-				return printResourceClaimTemplate(&resourceapis.ResourceClaimTemplate{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "ResourceSlice",
-			printer: func() ([]metav1.TableRow, error) {
-				return printResourceSlice(&resourceapis.ResourceSlice{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "LeaseCandidate",
-			printer: func() ([]metav1.TableRow, error) {
-				return printLeaseCandidate(&coordination.LeaseCandidate{}, printers.GenerateOptions{})
-			},
-		},
-		{
-			name: "ClusterTrustBundle",
-			printer: func() ([]metav1.TableRow, error) {
-				return printClusterTrustBundle(&certificates.ClusterTrustBundle{}, printers.GenerateOptions{})
-			},
-		},
 	}
 
 	for _, test := range tests {
@@ -7683,135 +6185,189 @@ func TestTableRowDeepCopyShouldNotPanic(t *testing.T) {
 	}
 }
 
-func TestPrintIPAddress(t *testing.T) {
-	ip := networking.IPAddress{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:              "192.168.2.2",
-			CreationTimestamp: metav1.Time{Time: time.Now().Add(time.Duration(-10 * 365 * 24 * time.Hour))},
-		},
-		Spec: networking.IPAddressSpec{
-			ParentRef: &networking.ParentReference{
-				Group:     "mygroup",
-				Resource:  "myresource",
-				Namespace: "mynamespace",
-				Name:      "myname",
-			},
-		},
-	}
-	// Columns: Name, ParentRef, Age
-	expected := []metav1.TableRow{{Cells: []interface{}{"192.168.2.2", "myresource.mygroup/mynamespace/myname", "10y"}}}
-
-	rows, err := printIPAddress(&ip, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for IPAddress: %#v", err)
-	}
-	rows[0].Object.Object = nil
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintIPAddressList(t *testing.T) {
-	ipList := networking.IPAddressList{
-		Items: []networking.IPAddress{
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "192.168.2.2",
-					CreationTimestamp: metav1.Time{},
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "mygroup",
-						Resource:  "myresource",
-						Namespace: "mynamespace",
-						Name:      "myname",
-					},
-				},
-			}, {
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "2001:db8::2",
-					CreationTimestamp: metav1.Time{},
-				},
-				Spec: networking.IPAddressSpec{
-					ParentRef: &networking.ParentReference{
-						Group:     "mygroup2",
-						Resource:  "myresource2",
-						Namespace: "mynamespace2",
-						Name:      "myname2",
-					},
-				},
-			},
-		},
-	}
-	// Columns: Name, ParentRef, Age
-	expected := []metav1.TableRow{
-		{Cells: []interface{}{"192.168.2.2", "myresource.mygroup/mynamespace/myname", "<unknown>"}},
-		{Cells: []interface{}{"2001:db8::2", "myresource2.mygroup2/mynamespace2/myname2", "<unknown>"}},
-	}
-
-	rows, err := printIPAddressList(&ipList, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for IPAddress: %#v", err)
-	}
-	for i := range rows {
-		rows[i].Object.Object = nil
-
-	}
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-
-}
-
-func TestPrintServiceCIDR(t *testing.T) {
+func TestPrintClusterCIDR(t *testing.T) {
 	ipv4CIDR := "10.1.0.0/16"
+	perNodeHostBits := int32(8)
 	ipv6CIDR := "fd00:1:1::/64"
 
 	tests := []struct {
-		ccc      networking.ServiceCIDR
+		ccc      networking.ClusterCIDR
 		options  printers.GenerateOptions
 		expected []metav1.TableRow
 	}{
 		{
-			// Test name, IPv4 only.
-			ccc: networking.ServiceCIDR{
+			// Test name, IPv4 only with no node selector.
+			ccc: networking.ClusterCIDR{
 				ObjectMeta: metav1.ObjectMeta{Name: "test1"},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{ipv4CIDR},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, IPv4, IPv6, Age.
-			expected: []metav1.TableRow{{Cells: []interface{}{"test1", ipv4CIDR, "<unknown>"}}},
-		},
-		{
-			// Test name, IPv6 only.
-			ccc: networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{Name: "test5"},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{ipv6CIDR},
-				},
-			},
-			options: printers.GenerateOptions{},
-			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age
-			expected: []metav1.TableRow{{Cells: []interface{}{"test5", ipv6CIDR, "<unknown>"}}},
-		},
-		{
-			// Test name, DualStack.
-			ccc: networking.ServiceCIDR{
-				ObjectMeta: metav1.ObjectMeta{Name: "test9"},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{ipv4CIDR, ipv6CIDR},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
 				},
 			},
 			options: printers.GenerateOptions{},
 			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age.
-			expected: []metav1.TableRow{{Cells: []interface{}{"test9", ipv4CIDR + "," + ipv6CIDR, "<unknown>"}}},
+			expected: []metav1.TableRow{{Cells: []interface{}{"test1", "8", ipv4CIDR, "<none>", "<unknown>"}}},
+		},
+		{
+			// Test name, IPv4 only with node selector, Not wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test2"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+					// Does NOT get printed.
+					NodeSelector: makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
+				},
+			},
+			options: printers.GenerateOptions{},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age.
+			expected: []metav1.TableRow{{Cells: []interface{}{"test2", "8", ipv4CIDR, "<none>", "<unknown>"}}},
+		},
+		{
+			// Test name, IPv4 only with no node selector, wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test3"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+				},
+			},
+			options: printers.GenerateOptions{Wide: true},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector .
+			expected: []metav1.TableRow{{Cells: []interface{}{"test3", "8", ipv4CIDR, "<none>", "<unknown>", "<none>"}}},
+		},
+		{
+			// Test name, IPv4 only with node selector, wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test4"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+					NodeSelector:    makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
+				},
+			},
+			options: printers.GenerateOptions{Wide: true},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector .
+			expected: []metav1.TableRow{{Cells: []interface{}{"test4", "8", ipv4CIDR, "<none>", "<unknown>", "MatchExpressions: [{foo In [bar]}]"}}},
+		},
+		{
+			// Test name, IPv6 only with no node selector.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test5"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv6:            ipv6CIDR,
+				},
+			},
+			options: printers.GenerateOptions{},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age
+			expected: []metav1.TableRow{{Cells: []interface{}{"test5", "8", "<none>", ipv6CIDR, "<unknown>"}}},
+		},
+		{
+			// Test name, IPv6 only with node selector, Not wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test6"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv6:            ipv6CIDR,
+					// Does NOT get printed.
+					NodeSelector: makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
+				},
+			},
+			options: printers.GenerateOptions{},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age.
+			expected: []metav1.TableRow{{Cells: []interface{}{"test6", "8", "<none>", ipv6CIDR, "<unknown>"}}},
+		},
+		{
+			// Test name, IPv6 only with no node selector, wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test7"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv6:            ipv6CIDR,
+				},
+			},
+			options: printers.GenerateOptions{Wide: true},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector .
+			expected: []metav1.TableRow{{Cells: []interface{}{"test7", "8", "<none>", ipv6CIDR, "<unknown>", "<none>"}}},
+		},
+		{
+			// Test name, IPv6 only with node selector, wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test8"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv6:            ipv6CIDR,
+					NodeSelector:    makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
+				},
+			},
+			options: printers.GenerateOptions{Wide: true},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector .
+			expected: []metav1.TableRow{{Cells: []interface{}{"test8", "8", "<none>", ipv6CIDR, "<unknown>", "MatchExpressions: [{foo In [bar]}]"}}},
+		},
+		{
+			// Test name, DualStack with no node selector.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test9"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+					IPv6:            ipv6CIDR,
+				},
+			},
+			options: printers.GenerateOptions{},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age.
+			expected: []metav1.TableRow{{Cells: []interface{}{"test9", "8", ipv4CIDR, ipv6CIDR, "<unknown>"}}},
+		},
+		{
+			// Test name,DualStack with node selector, Not wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test10"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+					IPv6:            ipv6CIDR,
+					// Does NOT get printed.
+					NodeSelector: makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
+				},
+			},
+			options: printers.GenerateOptions{},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age.
+			expected: []metav1.TableRow{{Cells: []interface{}{"test10", "8", ipv4CIDR, ipv6CIDR, "<unknown>"}}},
+		},
+		{
+			// Test name, DualStack with no node selector, wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test11"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+					IPv6:            ipv6CIDR,
+				},
+			},
+			options: printers.GenerateOptions{Wide: true},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector.
+			expected: []metav1.TableRow{{Cells: []interface{}{"test11", "8", ipv4CIDR, ipv6CIDR, "<unknown>", "<none>"}}},
+		},
+		{
+			// Test name, DualStack with node selector, wide.
+			ccc: networking.ClusterCIDR{
+				ObjectMeta: metav1.ObjectMeta{Name: "test12"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: perNodeHostBits,
+					IPv4:            ipv4CIDR,
+					IPv6:            ipv6CIDR,
+					NodeSelector:    makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
+				},
+			},
+			options: printers.GenerateOptions{Wide: true},
+			// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector .
+			expected: []metav1.TableRow{{Cells: []interface{}{"test12", "8", ipv4CIDR, ipv6CIDR, "<unknown>", "MatchExpressions: [{foo In [bar]}]"}}},
 		},
 	}
 
 	for i, test := range tests {
-		rows, err := printServiceCIDR(&test.ccc, test.options)
+		rows, err := printClusterCIDR(&test.ccc, test.options)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -7819,24 +6375,47 @@ func TestPrintServiceCIDR(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("%d mismatch: %s", i, diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }
 
-func TestPrintServiceCIDRList(t *testing.T) {
-	cccList := networking.ServiceCIDRList{
-		Items: []networking.ServiceCIDR{
+func makeNodeSelector(key string, op api.NodeSelectorOperator, values []string) *api.NodeSelector {
+	return &api.NodeSelector{
+		NodeSelectorTerms: []api.NodeSelectorTerm{
+			{
+				MatchExpressions: []api.NodeSelectorRequirement{
+					{
+						Key:      key,
+						Operator: op,
+						Values:   values,
+					},
+				},
+			},
+		},
+	}
+}
+
+func TestPrintClusterCIDRList(t *testing.T) {
+
+	cccList := networking.ClusterCIDRList{
+		Items: []networking.ClusterCIDR{
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "ccc1"},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"10.1.0.0/16", "fd00:1:1::/64"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: int32(8),
+					IPv4:            "10.1.0.0/16",
+					IPv6:            "fd00:1:1::/64",
+					NodeSelector:    makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
 				},
 			},
 			{
 				ObjectMeta: metav1.ObjectMeta{Name: "ccc2"},
-				Spec: networking.ServiceCIDRSpec{
-					CIDRs: []string{"10.2.0.0/16", "fd00:2:1::/64"},
+				Spec: networking.ClusterCIDRSpec{
+					PerNodeHostBits: int32(8),
+					IPv4:            "10.2.0.0/16",
+					IPv6:            "fd00:2:1::/64",
+					NodeSelector:    makeNodeSelector("foo", api.NodeSelectorOpIn, []string{"bar"}),
 				},
 			},
 		},
@@ -7850,24 +6429,24 @@ func TestPrintServiceCIDRList(t *testing.T) {
 			// Test name, DualStack with node selector, wide.
 			options: printers.GenerateOptions{Wide: false},
 			expected: []metav1.TableRow{
-				// Columns: Name, IPv4, IPv6, Age.
-				{Cells: []interface{}{"ccc1", "10.1.0.0/16,fd00:1:1::/64", "<unknown>"}},
-				{Cells: []interface{}{"ccc2", "10.2.0.0/16,fd00:2:1::/64", "<unknown>"}},
+				// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age.
+				{Cells: []interface{}{"ccc1", "8", "10.1.0.0/16", "fd00:1:1::/64", "<unknown>"}},
+				{Cells: []interface{}{"ccc2", "8", "10.2.0.0/16", "fd00:2:1::/64", "<unknown>"}},
 			},
 		},
 		{
 			// Test name, DualStack with node selector, wide.
 			options: printers.GenerateOptions{Wide: true},
 			expected: []metav1.TableRow{
-				// Columns: Name, CIDRs, Age.
-				{Cells: []interface{}{"ccc1", "10.1.0.0/16,fd00:1:1::/64", "<unknown>"}},
-				{Cells: []interface{}{"ccc2", "10.2.0.0/16,fd00:2:1::/64", "<unknown>"}},
+				// Columns: Name, PerNodeHostBits, IPv4, IPv6, Age, NodeSelector.
+				{Cells: []interface{}{"ccc1", "8", "10.1.0.0/16", "fd00:1:1::/64", "<unknown>", "MatchExpressions: [{foo In [bar]}]"}},
+				{Cells: []interface{}{"ccc2", "8", "10.2.0.0/16", "fd00:2:1::/64", "<unknown>", "MatchExpressions: [{foo In [bar]}]"}},
 			},
 		},
 	}
 
 	for _, test := range tests {
-		rows, err := printServiceCIDRList(&cccList, test.options)
+		rows, err := printClusterCIDRList(&cccList, test.options)
 		if err != nil {
 			t.Fatalf("Error printing service list: %#v", err)
 		}
@@ -7875,619 +6454,7 @@ func TestPrintServiceCIDRList(t *testing.T) {
 			rows[i].Object.Object = nil
 		}
 		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("mismatch: %s", cmp.Diff(test.expected, rows))
-		}
-	}
-}
-
-func TestPrintStorageVersionMigration(t *testing.T) {
-	storageVersionMigration := storagemigration.StorageVersionMigration{
-		TypeMeta: metav1.TypeMeta{
-			Kind:       "StorageVersionMigration",
-			APIVersion: "storagemigration.k8s.io/v1alpha1",
-		},
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "print-test",
-		},
-		Spec: storagemigration.StorageVersionMigrationSpec{
-			Resource: metav1.GroupResource{
-				Group:    "test-group",
-				Resource: "test-resource",
-			},
-		},
-		Status: storagemigration.StorageVersionMigrationStatus{
-			Conditions: []metav1.Condition{
-				{
-					Type:   string(storagemigration.MigrationRunning),
-					Status: metav1.ConditionFalse,
-				},
-				{
-					Type:   string(storagemigration.MigrationSucceeded),
-					Status: metav1.ConditionTrue,
-				},
-			},
-		},
-	}
-
-	// Columns: Name, Resource, Status
-	expected := []metav1.TableRow{{Cells: []interface{}{"print-test", "test-resource.test-group", "Succeeded"}}}
-
-	rows, err := printStorageVersionMigration(&storageVersionMigration, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for StorageVersionMigration: %#v", err)
-	}
-	rows[0].Object.Object = nil
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintStorageVersionMigrationList(t *testing.T) {
-	storageVersionMigrationList := storagemigration.StorageVersionMigrationList{
-		Items: []storagemigration.StorageVersionMigration{
-			{
-				TypeMeta: metav1.TypeMeta{
-					Kind:       "StorageVersionMigration",
-					APIVersion: "storagemigration.k8s.io/v1alpha1",
-				},
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "print-test",
-				},
-				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: metav1.GroupResource{
-						Group:    "",
-						Resource: "test-resource",
-					},
-				},
-				Status: storagemigration.StorageVersionMigrationStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   string(storagemigration.MigrationRunning),
-							Status: metav1.ConditionFalse,
-						},
-						{
-							Type:   string(storagemigration.MigrationSucceeded),
-							Status: metav1.ConditionTrue,
-						},
-					},
-				},
-			},
-			{
-				TypeMeta: metav1.TypeMeta{
-					Kind:       "StorageVersionMigration",
-					APIVersion: "storagemigration.k8s.io/v1alpha1",
-				},
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "print-test2",
-				},
-				Spec: storagemigration.StorageVersionMigrationSpec{
-					Resource: metav1.GroupResource{
-						Group:    "test-group2",
-						Resource: "test-resource2",
-					},
-				},
-				Status: storagemigration.StorageVersionMigrationStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   string(storagemigration.MigrationRunning),
-							Status: metav1.ConditionTrue,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Columns: Name, Resource, Status
-	expected := []metav1.TableRow{
-		{Cells: []interface{}{"print-test", "test-resource", "Succeeded"}},
-		{Cells: []interface{}{"print-test2", "test-resource2.test-group2", "Running"}},
-	}
-
-	rows, err := printStorageVersionMigrationList(&storageVersionMigrationList, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for StorageVersionMigration: %#v", err)
-	}
-
-	for i := range rows {
-		rows[i].Object.Object = nil
-	}
-
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintWorkload(t *testing.T) {
-	workload := &scheduling.Workload{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "workload1",
-			Namespace: "ns1",
-		},
-		Spec: scheduling.WorkloadSpec{
-			PodGroupTemplates: []scheduling.PodGroupTemplate{
-				{
-					Name: "foo",
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Gang: &scheduling.GangSchedulingPolicy{
-							MinCount: 5,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Columns: Name, Age
-	expected := []metav1.TableRow{{Cells: []interface{}{"workload1", "<unknown>"}}}
-
-	rows, err := printWorkload(workload, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for Workload: %#v", err)
-	}
-	rows[0].Object.Object = nil
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintWorkloadList(t *testing.T) {
-	workloadList := &scheduling.WorkloadList{
-		Items: []scheduling.Workload{
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "workload1",
-					Namespace: "ns1",
-				},
-				Spec: scheduling.WorkloadSpec{
-					PodGroupTemplates: []scheduling.PodGroupTemplate{
-						{
-							Name: "foo",
-							SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-								Gang: &scheduling.GangSchedulingPolicy{
-									MinCount: 5,
-								},
-							},
-						},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "workload2",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.WorkloadSpec{
-					PodGroupTemplates: []scheduling.PodGroupTemplate{
-						{
-							Name: "bar",
-							SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-								Gang: &scheduling.GangSchedulingPolicy{
-									MinCount: 5,
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Columns: Name, Age
-	expected := []metav1.TableRow{
-		{Cells: []interface{}{"workload1", "<unknown>"}},
-		{Cells: []interface{}{"workload2", "0s"}},
-	}
-
-	rows, err := printWorkloadList(workloadList, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for WorkloadList: %#v", err)
-	}
-
-	for i := range rows {
-		rows[i].Object.Object = nil
-	}
-
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintPodGroup(t *testing.T) {
-	podGroup := &scheduling.PodGroup{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "podgroup1",
-			Namespace: "ns1",
-		},
-		Spec: scheduling.PodGroupSpec{
-			PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-				Workload: &scheduling.WorkloadPodGroupTemplateReference{
-					WorkloadName:         "w",
-					PodGroupTemplateName: "t1",
-				},
-			},
-			SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-				Gang: &scheduling.GangSchedulingPolicy{
-					MinCount: 5,
-				},
-			},
-		},
-	}
-
-	// Columns: Name, Policy, Workload, Status, Age
-	expected := []metav1.TableRow{{Cells: []interface{}{"podgroup1", "Gang", "w", "Pending", "<unknown>"}}}
-
-	rows, err := printPodGroup(podGroup, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for PodGroup: %#v", err)
-	}
-	rows[0].Object.Object = nil
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintPodGroupList(t *testing.T) {
-	podGroupList := &scheduling.PodGroupList{
-		Items: []scheduling.PodGroup{
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      "podgroup1",
-					Namespace: "ns1",
-				},
-				Spec: scheduling.PodGroupSpec{
-					PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-						Workload: &scheduling.WorkloadPodGroupTemplateReference{
-							WorkloadName:         "w1",
-							PodGroupTemplateName: "t1",
-						},
-					},
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Gang: &scheduling.GangSchedulingPolicy{
-							MinCount: 5,
-						},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "podgroup2",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.PodGroupSpec{
-					PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-						Workload: &scheduling.WorkloadPodGroupTemplateReference{
-							WorkloadName:         "w1",
-							PodGroupTemplateName: "t2",
-						},
-					},
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Gang: &scheduling.GangSchedulingPolicy{
-							MinCount: 5,
-						},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "podgroup3",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.PodGroupSpec{
-					PodGroupTemplateRef: &scheduling.PodGroupTemplateReference{
-						Workload: &scheduling.WorkloadPodGroupTemplateReference{
-							WorkloadName:         "w2",
-							PodGroupTemplateName: "t1",
-						},
-					},
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Basic: &scheduling.BasicSchedulingPolicy{},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "podgroup4",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.PodGroupSpec{
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Basic: &scheduling.BasicSchedulingPolicy{},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "podgroup5",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.PodGroupSpec{
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Basic: &scheduling.BasicSchedulingPolicy{},
-					},
-				},
-				Status: scheduling.PodGroupStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   scheduling.PodGroupScheduled,
-							Status: metav1.ConditionTrue,
-						},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "podgroup6",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.PodGroupSpec{
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Basic: &scheduling.BasicSchedulingPolicy{},
-					},
-				},
-				Status: scheduling.PodGroupStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   scheduling.PodGroupScheduled,
-							Status: metav1.ConditionFalse,
-							Reason: scheduling.PodGroupReasonUnschedulable,
-						},
-					},
-				},
-			},
-			{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "podgroup7",
-					Namespace:         "ns1",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(1.9e9)},
-				},
-				Spec: scheduling.PodGroupSpec{
-					SchedulingPolicy: scheduling.PodGroupSchedulingPolicy{
-						Basic: &scheduling.BasicSchedulingPolicy{},
-					},
-				},
-				Status: scheduling.PodGroupStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   scheduling.PodGroupScheduled,
-							Status: metav1.ConditionTrue,
-						},
-						{
-							Type:   scheduling.DisruptionTarget,
-							Status: metav1.ConditionTrue,
-							Reason: scheduling.PodGroupReasonPreemptionByScheduler,
-						},
-					},
-				},
-			},
-		},
-	}
-
-	// Columns: Name, Policy, Workload, Status, Age
-	expected := []metav1.TableRow{
-		{Cells: []interface{}{"podgroup1", "Gang", "w1", "Pending", "<unknown>"}},
-		{Cells: []interface{}{"podgroup2", "Gang", "w1", "Pending", "0s"}},
-		{Cells: []interface{}{"podgroup3", "Basic", "w2", "Pending", "0s"}},
-		{Cells: []interface{}{"podgroup4", "Basic", "<none>", "Pending", "0s"}},
-		{Cells: []interface{}{"podgroup5", "Basic", "<none>", "Scheduled", "0s"}},
-		{Cells: []interface{}{"podgroup6", "Basic", "<none>", "Unschedulable", "0s"}},
-		{Cells: []interface{}{"podgroup7", "Basic", "<none>", "PreemptionByScheduler", "0s"}},
-	}
-
-	rows, err := printPodGroupList(podGroupList, printers.GenerateOptions{})
-	if err != nil {
-		t.Fatalf("Error generating table rows for PodGroupList: %#v", err)
-	}
-
-	for i := range rows {
-		rows[i].Object.Object = nil
-	}
-
-	if !reflect.DeepEqual(expected, rows) {
-		t.Errorf("mismatch: %s", cmp.Diff(expected, rows))
-	}
-}
-
-func TestPrintResourcePoolStatusRequest(t *testing.T) {
-	tests := []struct {
-		name     string
-		request  resourceapis.ResourcePoolStatusRequest
-		expected []metav1.TableRow
-	}{
-		{
-			name: "ResourcePoolStatusRequest with Pending status",
-			request: resourceapis.ResourcePoolStatusRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-request",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourcePoolStatusRequestSpec{
-					Driver: "driver.example.com",
-				},
-			},
-			// Columns: Name, Driver, Total, Available, Allocated, Unavailable, Errors, Pools, Status, Completed
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-request", "driver.example.com", "-", "-", "-", "-", "-", int32(0), "Pending", "<none>"}}},
-		},
-		{
-			name: "ResourcePoolStatusRequest with Complete status",
-			request: resourceapis.ResourcePoolStatusRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-request",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourcePoolStatusRequestSpec{
-					Driver: "driver.example.com",
-				},
-				Status: &resourceapis.ResourcePoolStatusRequestStatus{
-					PoolCount: ptr.To[int32](3),
-					Pools: []resourceapis.PoolStatus{
-						{
-							Driver:             "driver.example.com",
-							PoolName:           "pool-1",
-							Generation:         1,
-							TotalDevices:       ptr.To[int32](10),
-							AvailableDevices:   ptr.To[int32](5),
-							AllocatedDevices:   ptr.To[int32](3),
-							UnavailableDevices: ptr.To[int32](2),
-						},
-						{
-							Driver:             "driver.example.com",
-							PoolName:           "pool-2",
-							Generation:         1,
-							TotalDevices:       ptr.To[int32](8),
-							AvailableDevices:   ptr.To[int32](4),
-							AllocatedDevices:   ptr.To[int32](2),
-							UnavailableDevices: ptr.To[int32](2),
-						},
-						{
-							Driver:             "driver.example.com",
-							PoolName:           "pool-3",
-							Generation:         1,
-							TotalDevices:       ptr.To[int32](6),
-							AvailableDevices:   ptr.To[int32](3),
-							AllocatedDevices:   ptr.To[int32](1),
-							UnavailableDevices: ptr.To[int32](2),
-						},
-					},
-					Conditions: []metav1.Condition{
-						{
-							Type:               resourceapis.ResourcePoolStatusRequestConditionComplete,
-							Status:             metav1.ConditionTrue,
-							LastTransitionTime: metav1.Time{Time: time.Now().Add(-3e11)},
-						},
-					},
-				},
-			},
-			// Columns: Name, Driver, Total, Available, Allocated, Unavailable, Errors, Pools, Status, Completed
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-request", "driver.example.com", "24", "12", "6", "6", "0", int32(3), "Complete", "5m"}}},
-		},
-		{
-			name: "ResourcePoolStatusRequest with Complete status and truncated pools",
-			request: resourceapis.ResourcePoolStatusRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-request",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourcePoolStatusRequestSpec{
-					Driver: "driver.example.com",
-				},
-				Status: &resourceapis.ResourcePoolStatusRequestStatus{
-					PoolCount: ptr.To[int32](5),
-					Pools: []resourceapis.PoolStatus{
-						{
-							Driver:             "driver.example.com",
-							PoolName:           "pool-1",
-							Generation:         1,
-							TotalDevices:       ptr.To[int32](10),
-							AvailableDevices:   ptr.To[int32](5),
-							AllocatedDevices:   ptr.To[int32](3),
-							UnavailableDevices: ptr.To[int32](2),
-						},
-						{
-							Driver:             "driver.example.com",
-							PoolName:           "pool-2",
-							Generation:         1,
-							TotalDevices:       ptr.To[int32](8),
-							AvailableDevices:   ptr.To[int32](4),
-							AllocatedDevices:   ptr.To[int32](2),
-							UnavailableDevices: ptr.To[int32](2),
-						},
-					},
-					Conditions: []metav1.Condition{
-						{
-							Type:               resourceapis.ResourcePoolStatusRequestConditionComplete,
-							Status:             metav1.ConditionTrue,
-							LastTransitionTime: metav1.Time{Time: time.Now().Add(-3e11)},
-						},
-					},
-				},
-			},
-			// Columns: Name, Driver, Total, Available, Allocated, Unavailable, Errors, Pools, Status, Completed
-			// Status shows truncation: "Complete (2/5 pools)" because len(Pools)=2 < PoolCount=5
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-request", "driver.example.com", "18", "9", "5", "4", "0", int32(5), "Complete (2/5 pools)", "5m"}}},
-		},
-		{
-			name: "ResourcePoolStatusRequest with Failed status",
-			request: resourceapis.ResourcePoolStatusRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-request",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourcePoolStatusRequestSpec{
-					Driver: "driver.example.com",
-				},
-				Status: &resourceapis.ResourcePoolStatusRequestStatus{
-					Conditions: []metav1.Condition{
-						{
-							Type:   resourceapis.ResourcePoolStatusRequestConditionFailed,
-							Status: metav1.ConditionTrue,
-						},
-					},
-				},
-			},
-			// Columns: Name, Driver, Total, Available, Allocated, Unavailable, Errors, Pools, Status, Completed
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-request", "driver.example.com", "-", "-", "-", "-", "-", int32(0), "Failed", "<none>"}}},
-		},
-		{
-			name: "Complete with validation error pool",
-			request: resourceapis.ResourcePoolStatusRequest{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:              "test-request",
-					CreationTimestamp: metav1.Time{Time: time.Now().Add(-3e11)},
-				},
-				Spec: resourceapis.ResourcePoolStatusRequestSpec{
-					Driver: "driver.example.com",
-				},
-				Status: &resourceapis.ResourcePoolStatusRequestStatus{
-					PoolCount: ptr.To[int32](2),
-					Pools: []resourceapis.PoolStatus{
-						{
-							Driver:             "driver.example.com",
-							PoolName:           "pool-healthy",
-							Generation:         1,
-							TotalDevices:       ptr.To[int32](10),
-							AvailableDevices:   ptr.To[int32](5),
-							AllocatedDevices:   ptr.To[int32](3),
-							UnavailableDevices: ptr.To[int32](2),
-						},
-						{
-							Driver:          "driver.example.com",
-							PoolName:        "pool-error",
-							Generation:      2,
-							ValidationError: ptr.To("pool data could not be validated"),
-						},
-					},
-					Conditions: []metav1.Condition{
-						{
-							Type:               resourceapis.ResourcePoolStatusRequestConditionComplete,
-							Status:             metav1.ConditionTrue,
-							LastTransitionTime: metav1.Time{Time: time.Now().Add(-3e11)},
-						},
-					},
-				},
-			},
-			// Columns: Name, Driver, Total, Available, Allocated, Unavailable, Errors, Pools, Status, Completed
-			// Only the healthy pool's device counts are summed; the error pool has nil counts.
-			expected: []metav1.TableRow{{Cells: []interface{}{"test-request", "driver.example.com", "10", "5", "3", "2", "1", int32(2), "Complete", "5m"}}},
-		},
-	}
-
-	for i, test := range tests {
-		rows, err := printResourcePoolStatusRequest(&test.request, printers.GenerateOptions{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		for i := range rows {
-			rows[i].Object.Object = nil
-		}
-		if !reflect.DeepEqual(test.expected, rows) {
-			t.Errorf("%d mismatch: %s", i, cmp.Diff(test.expected, rows))
+			t.Errorf("mismatch: %s", diff.ObjectReflectDiff(test.expected, rows))
 		}
 	}
 }

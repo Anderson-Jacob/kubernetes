@@ -18,9 +18,9 @@ package main
 
 import (
 	"k8s.io/kubernetes/cmd/kubeadm/app"
-	utilerrors "k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	kubeadmutil "k8s.io/kubernetes/cmd/kubeadm/app/util"
 )
 
 func main() {
-	utilerrors.HandleError(app.Run())
+	kubeadmutil.CheckErr(app.Run())
 }

@@ -398,7 +398,7 @@ func TestCSI_VolumeAll(t *testing.T) {
 				t.Fatal("csiTest.VolumeAll volumePlugin.CanSupport returned false")
 			}
 
-			mounter, err := volPlug.NewMounter(volSpec, pod)
+			mounter, err := volPlug.NewMounter(volSpec, pod, volume.VolumeOptions{})
 			if err != nil || mounter == nil {
 				t.Fatalf("csiTest.VolumeAll volPlugin.NewMounter is nil or error: %s", err)
 			}
@@ -443,14 +443,14 @@ func TestCSI_VolumeAll(t *testing.T) {
 			// ******** Volume Reconstruction ************* //
 			volPath := filepath.Dir(csiMounter.GetPath())
 			t.Log("csiTest.VolumeAll entering plugin.ConstructVolumeSpec for path", volPath)
-			rec, err := volPlug.ConstructVolumeSpec(test.volName, volPath)
+			spec, err := volPlug.ConstructVolumeSpec(test.volName, volPath)
 			if err != nil {
 				t.Fatalf("csiTest.VolumeAll plugin.ConstructVolumeSpec failed: %s", err)
 			} else {
-				if rec.Spec == nil {
+				if spec == nil {
 					t.Fatalf("csiTest.VolumeAll plugin.ConstructVolumeSpec returned nil spec")
 				} else {
-					volSpec = rec.Spec
+					volSpec = spec
 
 					if test.isInline {
 						if volSpec.Volume == nil || volSpec.Volume.CSI == nil {
@@ -485,7 +485,7 @@ func TestCSI_VolumeAll(t *testing.T) {
 			if volPlug == nil {
 				t.Fatalf("csiTest.VolumeAll volumePlugin is nil")
 			}
-			mounter, err = volPlug.NewMounter(volSpec, pod)
+			mounter, err = volPlug.NewMounter(volSpec, pod, volume.VolumeOptions{})
 			if err != nil || mounter == nil {
 				t.Fatalf("csiTest.VolumeAll volPlugin.NewMounter is nil or error: %s", err)
 			}

@@ -23,7 +23,6 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	genericapirequest "k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/kubernetes/pkg/apis/policy"
-	"k8s.io/utils/ptr"
 )
 
 func TestPodDisruptionBudgetStrategy(t *testing.T) {
@@ -36,13 +35,12 @@ func TestPodDisruptionBudgetStrategy(t *testing.T) {
 	}
 
 	validSelector := map[string]string{"a": "b"}
-	minAvailable := intstr.FromInt32(3)
+	minAvailable := intstr.FromInt(3)
 	pdb := &policy.PodDisruptionBudget{
 		ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: metav1.NamespaceDefault},
 		Spec: policy.PodDisruptionBudgetSpec{
-			MinAvailable:               &minAvailable,
-			Selector:                   &metav1.LabelSelector{MatchLabels: validSelector},
-			UnhealthyPodEvictionPolicy: ptr.To(policy.AlwaysAllow),
+			MinAvailable: &minAvailable,
+			Selector:     &metav1.LabelSelector{MatchLabels: validSelector},
 		},
 	}
 
@@ -97,25 +95,6 @@ func TestPodDisruptionBudgetStrategy(t *testing.T) {
 	if len(errs) != 0 {
 		t.Errorf("Expected no error updating replacing MinAvailable with MaxUnavailable on poddisruptionbudgets.")
 	}
-
-	// Changing UnhealthyPodEvictionPolicy? OK
-	newPdb.Spec.UnhealthyPodEvictionPolicy = ptr.To(policy.IfHealthyBudget)
-	Strategy.PrepareForUpdate(ctx, newPdb, pdb)
-	errs = Strategy.ValidateUpdate(ctx, newPdb, pdb)
-	if len(errs) != 0 {
-		t.Errorf("Expected no error on changing UnhealthyPodEvictionPolicy on poddisruptionbudgets.")
-	}
-	if *newPdb.Spec.UnhealthyPodEvictionPolicy != policy.IfHealthyBudget {
-		t.Errorf("Unexpected UnhealthyPodEvictionPolicy: expected %v, got %v", *newPdb.Spec.UnhealthyPodEvictionPolicy, policy.IfHealthyBudget)
-	}
-
-	// Changing to invalid UnhealthyPodEvictionPolicy.
-	newPdb.Spec.UnhealthyPodEvictionPolicy = ptr.To(policy.UnhealthyPodEvictionPolicyType("invalid"))
-	Strategy.PrepareForUpdate(ctx, newPdb, pdb)
-	errs = Strategy.ValidateUpdate(ctx, newPdb, pdb)
-	if len(errs) == 0 {
-		t.Errorf("Expected error on changing to invalid UnhealthyPodEvictionPolicy on poddisruptionbudgets.")
-	}
 }
 
 func TestPodDisruptionBudgetStatusStrategy(t *testing.T) {
@@ -127,8 +106,8 @@ func TestPodDisruptionBudgetStatusStrategy(t *testing.T) {
 		t.Errorf("PodDisruptionBudgetStatus should not allow create on update")
 	}
 
-	oldMinAvailable := intstr.FromInt32(3)
-	newMinAvailable := intstr.FromInt32(2)
+	oldMinAvailable := intstr.FromInt(3)
+	newMinAvailable := intstr.FromInt(2)
 
 	validSelector := map[string]string{"a": "b"}
 	oldPdb := &policy.PodDisruptionBudget{
@@ -197,8 +176,8 @@ func TestPodDisruptionBudgetStatusValidationByApiVersion(t *testing.T) {
 					APIVersion: tc.apiVersion,
 				})
 
-			oldMaxUnavailable := intstr.FromInt32(2)
-			newMaxUnavailable := intstr.FromInt32(3)
+			oldMaxUnavailable := intstr.FromInt(2)
+			newMaxUnavailable := intstr.FromInt(3)
 			oldPdb := &policy.PodDisruptionBudget{
 				ObjectMeta: metav1.ObjectMeta{Name: "abc", Namespace: metav1.NamespaceDefault, ResourceVersion: "10"},
 				Spec: policy.PodDisruptionBudgetSpec{

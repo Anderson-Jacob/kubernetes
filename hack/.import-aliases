@@ -1,6 +1,5 @@
 {
   "k8s.io/api/admissionregistration/v1": "admissionregistrationv1",
-  "k8s.io/api/admissionregistration/v1alpha1": "admissionregistrationv1alpha1",
   "k8s.io/api/admissionregistration/v1beta1": "admissionregistrationv1beta1",
   "k8s.io/api/admission/v1beta1": "admissionv1beta1",
   "k8s.io/api/admission/v1": "admissionv1",
@@ -26,7 +25,6 @@
   "k8s.io/api/imagepolicy/v1alpha1": "imagepolicyv1alpha1",
   "k8s.io/api/networking/v1": "networkingv1",
   "k8s.io/api/networking/v1beta1": "networkingv1beta1",
-  "k8s.io/api/networking/v1alpha1": "networkingv1alpha1",
   "k8s.io/api/node/v1alpha1": "nodev1alpha1",
   "k8s.io/api/node/v1beta1": "nodev1beta1",
   "k8s.io/api/node/v1": "nodev1",
@@ -36,7 +34,7 @@
   "k8s.io/api/rbac/v1alpha1": "rbacv1alpha1",
   "k8s.io/api/rbac/v1beta1": "rbacv1beta1",
   "k8s.io/api/scheduling/v1": "schedulingv1",
-  "k8s.io/api/scheduling/v1alpha2": "schedulingv1alpha2",
+  "k8s.io/api/scheduling/v1alpha1": "schedulingv1alpha1",
   "k8s.io/api/scheduling/v1beta1": "schedulingv1beta1",
   "k8s.io/api/storage/v1": "storagev1",
   "k8s.io/api/storage/v1alpha1": "storagev1alpha1",
@@ -56,5 +54,7 @@
   "k8s.io/kubelet/pkg/apis/podresources/v1alpha1": "kubeletpodresourcesv1alpha1",
   "k8s.io/kubernetes/pkg/kubelet/apis/resourcemetrics/v1alpha1": "kubeletresourcemetricsv1alpha1",
   "k8s.io/kubernetes/pkg/proxy/apis/config/v1alpha1": "proxyconfigv1alpha1",
+  "k8s.io/kubernetes/pkg/scheduler/apis/config/v1beta1": "schedulerconfigv1beta1",
+  "k8s.io/kubernetes/pkg/scheduler/apis/config/v1beta2": "schedulerconfigv1beta2",
   "k8s.io/kubernetes/test/e2e/framework/([^/]*)": "e2e$1"
 }

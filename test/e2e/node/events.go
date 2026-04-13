@@ -29,18 +29,16 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
-	imageutils "k8s.io/kubernetes/test/utils/image"
 	admissionapi "k8s.io/pod-security-admission/api"
 
 	"github.com/onsi/ginkgo/v2"
-	"github.com/onsi/gomega"
 )
 
 var _ = SIGDescribe("Events", func() {
 	f := framework.NewDefaultFramework("events")
-	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelBaseline
 
-	ginkgo.It("should be sent by kubelets and the scheduler about pods scheduling and running", func(ctx context.Context) {
+	ginkgo.It("should be sent by kubelets and the scheduler about pods scheduling and running ", func() {
 
 		podClient := f.ClientSet.CoreV1().Pods(f.Namespace.Name)
 
@@ -59,7 +57,7 @@ var _ = SIGDescribe("Events", func() {
 				Containers: []v1.Container{
 					{
 						Name:  "p",
-						Image: imageutils.GetE2EImage(imageutils.Agnhost),
+						Image: framework.ServeHostnameImage,
 						Args:  []string{"serve-hostname"},
 						Ports: []v1.ContainerPort{{ContainerPort: 80}},
 					},
@@ -68,25 +66,25 @@ var _ = SIGDescribe("Events", func() {
 		}
 
 		ginkgo.By("submitting the pod to kubernetes")
-		ginkgo.DeferCleanup(func(ctx context.Context) error {
+		defer func() {
 			ginkgo.By("deleting the pod")
-			return podClient.Delete(ctx, pod.Name, metav1.DeleteOptions{})
-		})
-		if _, err := podClient.Create(ctx, pod, metav1.CreateOptions{}); err != nil {
+			podClient.Delete(context.TODO(), pod.Name, metav1.DeleteOptions{})
+		}()
+		if _, err := podClient.Create(context.TODO(), pod, metav1.CreateOptions{}); err != nil {
 			framework.Failf("Failed to create pod: %v", err)
 		}
 
-		framework.ExpectNoError(e2epod.WaitForPodNameRunningInNamespace(ctx, f.ClientSet, pod.Name, f.Namespace.Name))
+		framework.ExpectNoError(e2epod.WaitForPodNameRunningInNamespace(f.ClientSet, pod.Name, f.Namespace.Name))
 
 		ginkgo.By("verifying the pod is in kubernetes")
 		selector := labels.SelectorFromSet(labels.Set(map[string]string{"time": value}))
 		options := metav1.ListOptions{LabelSelector: selector.String()}
-		pods, err := podClient.List(ctx, options)
+		pods, err := podClient.List(context.TODO(), options)
 		framework.ExpectNoError(err)
-		gomega.Expect(pods.Items).To(gomega.HaveLen(1))
+		framework.ExpectEqual(len(pods.Items), 1)
 
 		ginkgo.By("retrieving the pod")
-		podWithUID, err := podClient.Get(ctx, pod.Name, metav1.GetOptions{})
+		podWithUID, err := podClient.Get(context.TODO(), pod.Name, metav1.GetOptions{})
 		if err != nil {
 			framework.Failf("Failed to get pod: %v", err)
 		}
@@ -102,7 +100,7 @@ var _ = SIGDescribe("Events", func() {
 				"source":                   v1.DefaultSchedulerName,
 			}.AsSelector().String()
 			options := metav1.ListOptions{FieldSelector: selector}
-			events, err := f.ClientSet.CoreV1().Events(f.Namespace.Name).List(ctx, options)
+			events, err := f.ClientSet.CoreV1().Events(f.Namespace.Name).List(context.TODO(), options)
 			if err != nil {
 				return false, err
 			}
@@ -122,7 +120,7 @@ var _ = SIGDescribe("Events", func() {
 				"source":                   "kubelet",
 			}.AsSelector().String()
 			options := metav1.ListOptions{FieldSelector: selector}
-			events, err = f.ClientSet.CoreV1().Events(f.Namespace.Name).List(ctx, options)
+			events, err = f.ClientSet.CoreV1().Events(f.Namespace.Name).List(context.TODO(), options)
 			if err != nil {
 				return false, err
 			}

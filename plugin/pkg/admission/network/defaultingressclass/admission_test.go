@@ -31,7 +31,7 @@ import (
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/apis/networking"
 	"k8s.io/kubernetes/pkg/controller"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestAdmission(t *testing.T) {
@@ -134,30 +134,30 @@ func TestAdmission(t *testing.T) {
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
 			classAnnotation: nil,
-			expectedClass:   ptr.To(defaultClass1.Name),
+			expectedClass:   utilpointer.StringPtr(defaultClass1.Name),
 			expectedError:   nil,
 		},
 		{
 			name:            "one default, no modification of Ingress with class field=''",
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
-			classField:      ptr.To(""),
+			classField:      utilpointer.StringPtr(""),
 			classAnnotation: nil,
-			expectedClass:   ptr.To(""),
+			expectedClass:   utilpointer.StringPtr(""),
 			expectedError:   nil,
 		},
 		{
 			name:            "one default, no modification of Ingress with class field='foo'",
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
-			classField:      ptr.To("foo"),
+			classField:      utilpointer.StringPtr("foo"),
 			classAnnotation: nil,
-			expectedClass:   ptr.To("foo"),
+			expectedClass:   utilpointer.StringPtr("foo"),
 			expectedError:   nil,
 		},
 		{
 			name:            "one default, no modification of Ingress with class annotation='foo'",
 			classes:         []*networkingv1.IngressClass{defaultClass1, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
-			classAnnotation: ptr.To("foo"),
+			classAnnotation: utilpointer.StringPtr("foo"),
 			expectedClass:   nil,
 			expectedError:   nil,
 		},
@@ -166,15 +166,15 @@ func TestAdmission(t *testing.T) {
 			classes:         []*networkingv1.IngressClass{defaultClass1, defaultClass2, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
 			classAnnotation: nil,
-			expectedClass:   ptr.To(defaultClass1.Name),
+			expectedClass:   utilpointer.StringPtr(defaultClass1.Name),
 			expectedError:   nil,
 		},
 		{
 			name:            "two defaults, no modification with Ingress with class field=''",
 			classes:         []*networkingv1.IngressClass{defaultClass1, defaultClass2, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
-			classField:      ptr.To(""),
+			classField:      utilpointer.StringPtr(""),
 			classAnnotation: nil,
-			expectedClass:   ptr.To(""),
+			expectedClass:   utilpointer.StringPtr(""),
 			expectedError:   nil,
 		},
 		{
@@ -182,7 +182,7 @@ func TestAdmission(t *testing.T) {
 			classes:         []*networkingv1.IngressClass{defaultClassWithCreateTime1, defaultClassWithCreateTime2, classWithFalseDefault, classWithNoDefault, classWithEmptyDefault},
 			classField:      nil,
 			classAnnotation: nil,
-			expectedClass:   ptr.To(defaultClassWithCreateTime1.Name),
+			expectedClass:   utilpointer.StringPtr(defaultClassWithCreateTime1.Name),
 			expectedError:   nil,
 		},
 	}

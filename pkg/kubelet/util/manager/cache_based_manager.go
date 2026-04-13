@@ -17,13 +17,12 @@ limitations under the License.
 package manager
 
 import (
-	"context"
 	"fmt"
 	"strconv"
 	"sync"
 	"time"
 
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 	"k8s.io/apiserver/pkg/storage"
 	"k8s.io/kubernetes/pkg/kubelet/util"
 
@@ -93,7 +92,7 @@ func isObjectOlder(newObject, oldObject runtime.Object) bool {
 	return newVersion < oldVersion
 }
 
-func (s *objectStore) AddReference(namespace, name string, _ types.UID) {
+func (s *objectStore) AddReference(namespace, name string) {
 	key := objectKey{namespace: namespace, name: name}
 
 	// AddReference is called from RegisterPod, thus it needs to be efficient.
@@ -115,7 +114,7 @@ func (s *objectStore) AddReference(namespace, name string, _ types.UID) {
 	item.data = nil
 }
 
-func (s *objectStore) DeleteReference(namespace, name string, _ types.UID) {
+func (s *objectStore) DeleteReference(namespace, name string) {
 	key := objectKey{namespace: namespace, name: name}
 
 	s.lock.Lock()
@@ -130,11 +129,9 @@ func (s *objectStore) DeleteReference(namespace, name string, _ types.UID) {
 
 // GetObjectTTLFromNodeFunc returns a function that returns TTL value
 // from a given Node object.
-func GetObjectTTLFromNodeFunc(getNode func(context.Context) (*v1.Node, error)) GetObjectTTLFunc {
+func GetObjectTTLFromNodeFunc(getNode func() (*v1.Node, error)) GetObjectTTLFunc {
 	return func() (time.Duration, bool) {
-		// TODO: Pass context from upper level instead of using context.Background().
-		// This requires changing the GetObjectTTLFunc signature to accept a context parameter.
-		node, err := getNode(context.Background())
+		node, err := getNode()
 		if err != nil {
 			return time.Duration(0), false
 		}
@@ -213,7 +210,7 @@ func (s *objectStore) Get(namespace, name string) (runtime.Object, error) {
 // (e.g. ttl-based implementation vs watch-based implementation).
 type cacheBasedManager struct {
 	objectStore          Store
-	getReferencedObjects func(*v1.Pod) sets.Set[string]
+	getReferencedObjects func(*v1.Pod) sets.String
 
 	lock           sync.Mutex
 	registeredPods map[objectKey]*v1.Pod
@@ -227,29 +224,21 @@ func (c *cacheBasedManager) RegisterPod(pod *v1.Pod) {
 	names := c.getReferencedObjects(pod)
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	for name := range names {
+		c.objectStore.AddReference(pod.Namespace, name)
+	}
 	var prev *v1.Pod
 	key := objectKey{namespace: pod.Namespace, name: pod.Name, uid: pod.UID}
 	prev = c.registeredPods[key]
 	c.registeredPods[key] = pod
-	// To minimize unnecessary API requests to the API server for the configmap/secret get API
-	// only invoke AddReference the first time RegisterPod is called for a pod.
-	if prev == nil {
-		for name := range names {
-			c.objectStore.AddReference(pod.Namespace, name, pod.UID)
-		}
-	} else {
-		prevNames := c.getReferencedObjects(prev)
-		// Add new references
-		for name := range names {
-			if !prevNames.Has(name) {
-				c.objectStore.AddReference(pod.Namespace, name, pod.UID)
-			}
-		}
-		// Remove dropped references
-		for prevName := range prevNames {
-			if !names.Has(prevName) {
-				c.objectStore.DeleteReference(pod.Namespace, prevName, pod.UID)
-			}
+	if prev != nil {
+		for name := range c.getReferencedObjects(prev) {
+			// On an update, the .Add() call above will have re-incremented the
+			// ref count of any existing object, so any objects that are in both
+			// names and prev need to have their ref counts decremented. Any that
+			// are only in prev need to be completely removed. This unconditional
+			// call takes care of both cases.
+			c.objectStore.DeleteReference(prev.Namespace, name)
 		}
 	}
 }
@@ -263,7 +252,7 @@ func (c *cacheBasedManager) UnregisterPod(pod *v1.Pod) {
 	delete(c.registeredPods, key)
 	if prev != nil {
 		for name := range c.getReferencedObjects(prev) {
-			c.objectStore.DeleteReference(prev.Namespace, name, prev.UID)
+			c.objectStore.DeleteReference(prev.Namespace, name)
 		}
 	}
 }
@@ -276,7 +265,7 @@ func (c *cacheBasedManager) UnregisterPod(pod *v1.Pod) {
 //   - every GetObject() call tries to fetch the value from local cache; if it is
 //     not there, invalidated or too old, we fetch it from apiserver and refresh the
 //     value in cache; otherwise it is just fetched from cache
-func NewCacheBasedManager(objectStore Store, getReferencedObjects func(*v1.Pod) sets.Set[string]) Manager {
+func NewCacheBasedManager(objectStore Store, getReferencedObjects func(*v1.Pod) sets.String) Manager {
 	return &cacheBasedManager{
 		objectStore:          objectStore,
 		getReferencedObjects: getReferencedObjects,

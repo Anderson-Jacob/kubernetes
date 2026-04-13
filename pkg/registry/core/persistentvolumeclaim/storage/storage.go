@@ -30,7 +30,7 @@ import (
 	printersinternal "k8s.io/kubernetes/pkg/printers/internalversion"
 	printerstorage "k8s.io/kubernetes/pkg/printers/storage"
 	"k8s.io/kubernetes/pkg/registry/core/persistentvolumeclaim"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v4/fieldpath"
 )
 
 // REST implements a RESTStorage for persistent volume claims.
@@ -41,11 +41,10 @@ type REST struct {
 // NewREST returns a RESTStorage object that will work against persistent volume claims.
 func NewREST(optsGetter generic.RESTOptionsGetter) (*REST, *StatusREST, error) {
 	store := &genericregistry.Store{
-		NewFunc:                   func() runtime.Object { return &api.PersistentVolumeClaim{} },
-		NewListFunc:               func() runtime.Object { return &api.PersistentVolumeClaimList{} },
-		PredicateFunc:             persistentvolumeclaim.MatchPersistentVolumeClaim,
-		DefaultQualifiedResource:  api.Resource("persistentvolumeclaims"),
-		SingularQualifiedResource: api.Resource("persistentvolumeclaim"),
+		NewFunc:                  func() runtime.Object { return &api.PersistentVolumeClaim{} },
+		NewListFunc:              func() runtime.Object { return &api.PersistentVolumeClaimList{} },
+		PredicateFunc:            persistentvolumeclaim.MatchPersistentVolumeClaim,
+		DefaultQualifiedResource: api.Resource("persistentvolumeclaims"),
 
 		CreateStrategy:      persistentvolumeclaim.Strategy,
 		UpdateStrategy:      persistentvolumeclaim.Strategy,

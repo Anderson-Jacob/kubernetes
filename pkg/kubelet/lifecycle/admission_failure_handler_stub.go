@@ -17,9 +17,7 @@ limitations under the License.
 package lifecycle
 
 import (
-	"context"
-
-	v1 "k8s.io/api/core/v1"
+	"k8s.io/api/core/v1"
 )
 
 // AdmissionFailureHandlerStub is an AdmissionFailureHandler that does not perform any handling of admission failure.
@@ -34,6 +32,6 @@ func NewAdmissionFailureHandlerStub() *AdmissionFailureHandlerStub {
 }
 
 // HandleAdmissionFailure simply passes admission rejection on, with no special handling.
-func (n *AdmissionFailureHandlerStub) HandleAdmissionFailure(ctx context.Context, admitPod *v1.Pod, failureReasons []PredicateFailureReason) ([]PredicateFailureReason, error) {
+func (n *AdmissionFailureHandlerStub) HandleAdmissionFailure(admitPod *v1.Pod, failureReasons []PredicateFailureReason) ([]PredicateFailureReason, error) {
 	return failureReasons, nil
 }

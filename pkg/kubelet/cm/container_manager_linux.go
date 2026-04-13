@@ -1,4 +1,5 @@
 //go:build linux
+// +build linux
 
 /*
 Copyright 2015 The Kubernetes Authors.
@@ -19,55 +20,48 @@ limitations under the License.
 package cm
 
 import (
-	"context"
+	"bytes"
 	"fmt"
 	"os"
 	"path"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/opencontainers/cgroups"
-	"github.com/opencontainers/cgroups/manager"
+	"github.com/opencontainers/runc/libcontainer/cgroups"
+	"github.com/opencontainers/runc/libcontainer/cgroups/manager"
+	"github.com/opencontainers/runc/libcontainer/configs"
 	"k8s.io/klog/v2"
 	"k8s.io/mount-utils"
 	utilpath "k8s.io/utils/path"
 
-	inuserns "github.com/moby/sys/userns"
+	libcontaineruserns "github.com/opencontainers/runc/libcontainer/userns"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"k8s.io/apimachinery/pkg/types"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apiserver/pkg/server/healthz"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/record"
 	utilsysctl "k8s.io/component-helpers/node/util/sysctl"
-	resourcehelper "k8s.io/component-helpers/resource"
 	internalapi "k8s.io/cri-api/pkg/apis"
-	pluginwatcherapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 	podresourcesapi "k8s.io/kubelet/pkg/apis/podresources/v1"
 	kubefeatures "k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/cadvisor"
+	"k8s.io/kubernetes/pkg/kubelet/cm/admission"
+	"k8s.io/kubernetes/pkg/kubelet/cm/containermap"
 	"k8s.io/kubernetes/pkg/kubelet/cm/cpumanager"
 	"k8s.io/kubernetes/pkg/kubelet/cm/devicemanager"
-	"k8s.io/kubernetes/pkg/kubelet/cm/dra"
 	"k8s.io/kubernetes/pkg/kubelet/cm/memorymanager"
 	memorymanagerstate "k8s.io/kubernetes/pkg/kubelet/cm/memorymanager/state"
-	cmqos "k8s.io/kubernetes/pkg/kubelet/cm/qos"
-	"k8s.io/kubernetes/pkg/kubelet/cm/resourceupdates"
 	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	cmutil "k8s.io/kubernetes/pkg/kubelet/cm/util"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
-	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
-	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	"k8s.io/kubernetes/pkg/kubelet/stats/pidlimit"
 	"k8s.io/kubernetes/pkg/kubelet/status"
-	"k8s.io/kubernetes/pkg/kubelet/util/swap"
 	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
 	"k8s.io/kubernetes/pkg/util/oom"
 )
@@ -133,12 +127,6 @@ type containerManagerImpl struct {
 	memoryManager memorymanager.Manager
 	// Interface for Topology resource co-ordination
 	topologyManager topologymanager.Manager
-	// Implementation of Dynamic Resource Allocation (DRA).
-	draManager *dra.Manager
-	// kubeClient is the interface to the Kubernetes API server. May be nil if the kubelet is running in standalone mode.
-	kubeClient clientset.Interface
-	// resourceUpdates is a channel that provides resource updates.
-	resourceUpdates chan resourceupdates.Update
 }
 
 type features struct {
@@ -150,7 +138,7 @@ var _ ContainerManager = &containerManagerImpl{}
 // checks if the required cgroups subsystems are mounted.
 // As of now, only 'cpu' and 'memory' are required.
 // cpu quota is a soft requirement.
-func validateSystemRequirements(logger klog.Logger, mountUtil mount.Interface) (features, error) {
+func validateSystemRequirements(mountUtil mount.Interface) (features, error) {
 	const (
 		cgroupMountType = "cgroup"
 		localErr        = "system validation failed"
@@ -169,7 +157,7 @@ func validateSystemRequirements(logger klog.Logger, mountUtil mount.Interface) (
 		return f, nil
 	}
 
-	expectedCgroups := sets.New("cpu", "cpuacct", "cpuset", "memory")
+	expectedCgroups := sets.NewString("cpu", "cpuacct", "cpuset", "memory")
 	for _, mountPoint := range mountPoints {
 		if mountPoint.Type == cgroupMountType {
 			for _, opt := range mountPoint.Opts {
@@ -184,18 +172,18 @@ func validateSystemRequirements(logger klog.Logger, mountUtil mount.Interface) (
 	}
 
 	if expectedCgroups.Len() > 0 {
-		return f, fmt.Errorf("%s - Following Cgroup subsystem not mounted: %v", localErr, sets.List(expectedCgroups))
+		return f, fmt.Errorf("%s - Following Cgroup subsystem not mounted: %v", localErr, expectedCgroups.List())
 	}
 
 	// Check if cpu quota is available.
 	// CPU cgroup is required and so it expected to be mounted at this point.
 	periodExists, err := utilpath.Exists(utilpath.CheckFollowSymlink, path.Join(cpuMountPoint, "cpu.cfs_period_us"))
 	if err != nil {
-		logger.Error(err, "Failed to detect if CPU cgroup cpu.cfs_period_us is available")
+		klog.ErrorS(err, "Failed to detect if CPU cgroup cpu.cfs_period_us is available")
 	}
 	quotaExists, err := utilpath.Exists(utilpath.CheckFollowSymlink, path.Join(cpuMountPoint, "cpu.cfs_quota_us"))
 	if err != nil {
-		logger.Error(err, "Failed to detect if CPU cgroup cpu.cfs_quota_us is available")
+		klog.ErrorS(err, "Failed to detect if CPU cgroup cpu.cfs_quota_us is available")
 	}
 	if quotaExists && periodExists {
 		f.cpuHardcapping = true
@@ -206,30 +194,31 @@ func validateSystemRequirements(logger klog.Logger, mountUtil mount.Interface) (
 // TODO(vmarmol): Add limits to the system containers.
 // Takes the absolute name of the specified containers.
 // Empty container name disables use of the specified container.
-func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadvisorInterface cadvisor.Interface, nodeConfig NodeConfig, failSwapOn bool, recorder record.EventRecorder, kubeClient clientset.Interface) (ContainerManager, error) {
-	logger := klog.FromContext(ctx)
-
+func NewContainerManager(mountUtil mount.Interface, cadvisorInterface cadvisor.Interface, nodeConfig NodeConfig, failSwapOn bool, recorder record.EventRecorder) (ContainerManager, error) {
 	subsystems, err := GetCgroupSubsystems()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get mounted cgroup subsystems: %v", err)
 	}
 
-	isSwapOn, err := swap.IsSwapOn()
-	if err != nil {
-		return nil, fmt.Errorf("failed to determine if swap is on: %w", err)
-	}
+	if failSwapOn {
+		// Check whether swap is enabled. The Kubelet does not support running with swap enabled.
+		swapFile := "/proc/swaps"
+		swapData, err := os.ReadFile(swapFile)
+		if err != nil {
+			if os.IsNotExist(err) {
+				klog.InfoS("File does not exist, assuming that swap is disabled", "path", swapFile)
+			} else {
+				return nil, err
+			}
+		} else {
+			swapData = bytes.TrimSpace(swapData) // extra trailing \n
+			swapLines := strings.Split(string(swapData), "\n")
 
-	if isSwapOn {
-		if failSwapOn {
-			return nil, fmt.Errorf("running with swap on is not supported, please disable swap or set --fail-swap-on flag to false")
-		}
-
-		if !swap.IsTmpfsNoswapOptionSupported(mountUtil, nodeConfig.KubeletRootDir) {
-			nodeRef := nodeRefFromNode(string(nodeConfig.NodeName))
-			recorder.Event(nodeRef, v1.EventTypeWarning, events.PossibleMemoryBackedVolumesOnDisk,
-				"The tmpfs noswap option is not supported. Memory-backed volumes (e.g. secrets, emptyDirs, etc.) "+
-					"might be swapped to disk and should no longer be considered secure.",
-			)
+			// If there is more than one line (table headers) in /proc/swaps, swap is enabled and we should
+			// error out unless --fail-swap-on is set to false.
+			if len(swapLines) > 1 {
+				return nil, fmt.Errorf("running with swap on is not supported, please disable swap! or set --fail-swap-on flag to false. /proc/swaps contained: %v", swapLines)
+			}
 		}
 	}
 
@@ -254,8 +243,7 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 
 	// Turn CgroupRoot from a string (in cgroupfs path format) to internal CgroupName
 	cgroupRoot := ParseCgroupfsToCgroupName(nodeConfig.CgroupRoot)
-	cgroupManager := NewCgroupManager(logger, subsystems, nodeConfig.CgroupDriver)
-	nodeConfig.CgroupVersion = cgroupManager.Version()
+	cgroupManager := NewCgroupManager(subsystems, nodeConfig.CgroupDriver)
 	// Check if Cgroup-root actually exists on the node
 	if nodeConfig.CgroupsPerQOS {
 		// this does default to / when enabled, but this tests against regressions.
@@ -270,12 +258,12 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 		if err := cgroupManager.Validate(cgroupRoot); err != nil {
 			return nil, fmt.Errorf("invalid configuration: %w", err)
 		}
-		logger.Info("Container manager verified user specified cgroup-root exists", "cgroupRoot", cgroupRoot)
+		klog.InfoS("Container manager verified user specified cgroup-root exists", "cgroupRoot", cgroupRoot)
 		// Include the top level cgroup for enforcing node allocatable into cgroup-root.
 		// This way, all sub modules can avoid having to understand the concept of node allocatable.
 		cgroupRoot = NewCgroupName(cgroupRoot, defaultNodeAllocatableCgroupName)
 	}
-	logger.Info("Creating Container Manager object based on Node Config", "nodeConfig", nodeConfig)
+	klog.InfoS("Creating Container Manager object based on Node Config", "nodeConfig", nodeConfig)
 
 	qosContainerManager, err := NewQOSContainerManager(subsystems, cgroupRoot, nodeConfig, cgroupManager)
 	if err != nil {
@@ -295,38 +283,30 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 		qosContainerManager: qosContainerManager,
 	}
 
-	cm.topologyManager, err = topologymanager.NewManager(
-		machineInfo.Topology,
-		nodeConfig.TopologyManagerPolicy,
-		nodeConfig.TopologyManagerScope,
-		nodeConfig.TopologyManagerPolicyOptions,
-	)
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.TopologyManager) {
+		cm.topologyManager, err = topologymanager.NewManager(
+			machineInfo.Topology,
+			nodeConfig.ExperimentalTopologyManagerPolicy,
+			nodeConfig.ExperimentalTopologyManagerScope,
+		)
 
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
+
+	} else {
+		cm.topologyManager = topologymanager.NewFakeManager()
 	}
 
-	logger.Info("Creating device plugin manager")
+	klog.InfoS("Creating device plugin manager")
 	cm.deviceManager, err = devicemanager.NewManagerImpl(machineInfo.Topology, cm.topologyManager)
 	if err != nil {
 		return nil, err
 	}
-	cm.topologyManager.AddHintProvider(logger, cm.deviceManager)
-
-	// Initialize DRA manager
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) {
-		logger.Info("Creating Dynamic Resource Allocation (DRA) manager")
-		cm.draManager, err = dra.NewManager(logger, kubeClient, nodeConfig.KubeletRootDir)
-		if err != nil {
-			return nil, err
-		}
-		metrics.RegisterCollectors(cm.draManager.NewMetricsCollector())
-	}
-	cm.kubeClient = kubeClient
+	cm.topologyManager.AddHintProvider(cm.deviceManager)
 
 	// Initialize CPU manager
 	cm.cpuManager, err = cpumanager.NewManager(
-		logger,
 		nodeConfig.CPUManagerPolicy,
 		nodeConfig.CPUManagerPolicyOptions,
 		nodeConfig.CPUManagerReconcilePeriod,
@@ -337,58 +317,26 @@ func NewContainerManager(ctx context.Context, mountUtil mount.Interface, cadviso
 		cm.topologyManager,
 	)
 	if err != nil {
-		logger.Error(err, "Failed to initialize cpu manager")
+		klog.ErrorS(err, "Failed to initialize cpu manager")
 		return nil, err
 	}
-	cm.topologyManager.AddHintProvider(logger, cm.cpuManager)
+	cm.topologyManager.AddHintProvider(cm.cpuManager)
 
-	cm.memoryManager, err = memorymanager.NewManager(
-		logger,
-		nodeConfig.MemoryManagerPolicy,
-		machineInfo,
-		cm.GetNodeAllocatableReservation(),
-		nodeConfig.MemoryManagerReservedMemory,
-		nodeConfig.KubeletRootDir,
-		cm.topologyManager,
-	)
-	if err != nil {
-		logger.Error(err, "Failed to initialize memory manager")
-		return nil, err
-	}
-	cm.topologyManager.AddHintProvider(logger, cm.memoryManager)
-
-	// Create a single channel for all resource updates. This channel is consumed
-	// by the Kubelet's main sync loop.
-	cm.resourceUpdates = make(chan resourceupdates.Update, 10)
-
-	// Start goroutines to fan-in updates from the various sub-managers
-	// (e.g., device manager, DRA manager) into the single updates channel.
-	var wg sync.WaitGroup
-	sources := map[string]<-chan resourceupdates.Update{}
-	if cm.deviceManager != nil {
-		sources["deviceManager"] = cm.deviceManager.Updates()
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) && cm.draManager != nil {
-		if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.ResourceHealthStatus) {
-			sources["draManager"] = cm.draManager.Updates()
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.MemoryManager) {
+		cm.memoryManager, err = memorymanager.NewManager(
+			nodeConfig.ExperimentalMemoryManagerPolicy,
+			machineInfo,
+			cm.GetNodeAllocatableReservation(),
+			nodeConfig.ExperimentalMemoryManagerReservedMemory,
+			nodeConfig.KubeletRootDir,
+			cm.topologyManager,
+		)
+		if err != nil {
+			klog.ErrorS(err, "Failed to initialize memory manager")
+			return nil, err
 		}
+		cm.topologyManager.AddHintProvider(cm.memoryManager)
 	}
-
-	for name, ch := range sources {
-		wg.Add(1)
-		go func(name string, c <-chan resourceupdates.Update) {
-			defer wg.Done()
-			for v := range c {
-				logger.V(4).Info("Container Manager: forwarding resource update", "source", name, "pods", v.PodUIDs)
-				cm.resourceUpdates <- v
-			}
-		}(name, ch)
-	}
-
-	go func() {
-		wg.Wait()
-		close(cm.resourceUpdates)
-	}()
 
 	return cm, nil
 }
@@ -402,54 +350,16 @@ func (cm *containerManagerImpl) NewPodContainerManager() PodContainerManager {
 			qosContainersInfo: cm.GetQOSContainersInfo(),
 			subsystems:        cm.subsystems,
 			cgroupManager:     cm.cgroupManager,
-			podPidsLimit:      cm.PodPidsLimit,
+			podPidsLimit:      cm.ExperimentalPodPidsLimit,
 			enforceCPULimits:  cm.EnforceCPULimits,
 			// cpuCFSQuotaPeriod is in microseconds. NodeConfig.CPUCFSQuotaPeriod is time.Duration (measured in nano seconds).
 			// Convert (cm.CPUCFSQuotaPeriod) [nanoseconds] / time.Microsecond (1000) to get cpuCFSQuotaPeriod in microseconds.
-			cpuCFSQuotaPeriod:       uint64(cm.CPUCFSQuotaPeriod / time.Microsecond),
-			podContainerManager:     cm,
-			memoryReservationPolicy: cm.MemoryReservationPolicy,
+			cpuCFSQuotaPeriod: uint64(cm.CPUCFSQuotaPeriod / time.Microsecond),
 		}
 	}
 	return &podContainerManagerNoop{
 		cgroupRoot: cm.cgroupRoot,
 	}
-}
-
-func (cm *containerManagerImpl) PodHasExclusiveCPUs(pod *v1.Pod) bool {
-	// Use klog.TODO() because we currently do not have a proper logger to pass in.
-	// Replace this with an appropriate logger when refactoring this function to accept a logger parameter.
-	logger := klog.TODO()
-
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResourceManagers) && resourcehelper.IsPodLevelResourcesSet(pod) {
-		for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
-			if cm.cpuManager.GetResourceIsolationLevel(pod, &container) != cmqos.ResourceIsolationContainer {
-				return false
-			}
-		}
-
-		logger.V(4).Info("Pod has pinned cpus", "podName", pod.Name)
-		return true
-	}
-
-	return podHasExclusiveCPUs(logger, cm.cpuManager, pod)
-}
-
-func (cm *containerManagerImpl) ContainerHasExclusiveCPUs(pod *v1.Pod, container *v1.Container) bool {
-	// Use klog.TODO() because we currently do not have a proper logger to pass in.
-	// Replace this with an appropriate logger when refactoring this function to accept a logger parameter.
-	logger := klog.TODO()
-
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.PodLevelResourceManagers) {
-		if cm.cpuManager.GetResourceIsolationLevel(pod, container) != cmqos.ResourceIsolationContainer {
-			return false
-		}
-
-		logger.V(4).Info("Container has pinned cpus", "podName", pod.Name, "containerName", container.Name)
-		return true
-	}
-
-	return containerHasExclusiveCPUs(logger, cm.cpuManager, pod, container)
 }
 
 func (cm *containerManagerImpl) InternalContainerLifecycle() InternalContainerLifecycle {
@@ -458,10 +368,10 @@ func (cm *containerManagerImpl) InternalContainerLifecycle() InternalContainerLi
 
 // Create a cgroup container manager.
 func createManager(containerName string) (cgroups.Manager, error) {
-	cg := &cgroups.Cgroup{
+	cg := &configs.Cgroup{
 		Parent: "/",
 		Name:   containerName,
-		Resources: &cgroups.Resources{
+		Resources: &configs.Resources{
 			SkipDevices: true,
 		},
 		Systemd: false,
@@ -480,7 +390,7 @@ const (
 
 // setupKernelTunables validates kernel tunable flags are set as expected
 // depending upon the specified option, it will either warn, error, or modify the kernel tunable flags
-func setupKernelTunables(logger klog.Logger, option KernelTunableBehavior) error {
+func setupKernelTunables(option KernelTunableBehavior) error {
 	desiredState := map[string]int{
 		utilsysctl.VMOvercommitMemory: utilsysctl.VMOvercommitMemoryAlways,
 		utilsysctl.VMPanicOnOOM:       utilsysctl.VMPanicOnOOMInvokeOOMKiller,
@@ -507,17 +417,17 @@ func setupKernelTunables(logger klog.Logger, option KernelTunableBehavior) error
 		case KernelTunableError:
 			errList = append(errList, fmt.Errorf("invalid kernel flag: %v, expected value: %v, actual value: %v", flag, expectedValue, val))
 		case KernelTunableWarn:
-			logger.V(2).Info("Invalid kernel flag", "flag", flag, "expectedValue", expectedValue, "actualValue", val)
+			klog.V(2).InfoS("Invalid kernel flag", "flag", flag, "expectedValue", expectedValue, "actualValue", val)
 		case KernelTunableModify:
-			logger.V(2).Info("Updating kernel flag", "flag", flag, "expectedValue", expectedValue, "actualValue", val)
+			klog.V(2).InfoS("Updating kernel flag", "flag", flag, "expectedValue", expectedValue, "actualValue", val)
 			err = sysctl.SetSysctl(flag, expectedValue)
 			if err != nil {
-				if inuserns.RunningInUserNS() {
+				if libcontaineruserns.RunningInUserNS() {
 					if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.KubeletInUserNamespace) {
-						logger.V(2).Info("Updating kernel flag failed (running in UserNS, ignoring)", "flag", flag, "err", err)
+						klog.V(2).InfoS("Updating kernel flag failed (running in UserNS, ignoring)", "flag", flag, "err", err)
 						continue
 					}
-					logger.Error(err, "Updating kernel flag failed (Hint: enable KubeletInUserNamespace feature flag to ignore the error)", "flag", flag)
+					klog.ErrorS(err, "Updating kernel flag failed (Hint: enable KubeletInUserNamespace feature flag to ignore the error)", "flag", flag)
 				}
 				errList = append(errList, err)
 			}
@@ -526,10 +436,8 @@ func setupKernelTunables(logger klog.Logger, option KernelTunableBehavior) error
 	return utilerrors.NewAggregate(errList)
 }
 
-func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods ActivePodsFunc) error {
-	logger := klog.FromContext(ctx)
-
-	f, err := validateSystemRequirements(logger, cm.mountUtil)
+func (cm *containerManagerImpl) setupNode(activePods ActivePodsFunc) error {
+	f, err := validateSystemRequirements(cm.mountUtil)
 	if err != nil {
 		return err
 	}
@@ -540,23 +448,23 @@ func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods Active
 	if cm.GetNodeConfig().ProtectKernelDefaults {
 		b = KernelTunableError
 	}
-	if err := setupKernelTunables(logger, b); err != nil {
+	if err := setupKernelTunables(b); err != nil {
 		return err
 	}
 
 	// Setup top level qos containers only if CgroupsPerQOS flag is specified as true
 	if cm.NodeConfig.CgroupsPerQOS {
-		if err := cm.createNodeAllocatableCgroups(logger); err != nil {
+		if err := cm.createNodeAllocatableCgroups(); err != nil {
 			return err
 		}
-		err = cm.qosContainerManager.Start(ctx, cm.GetNodeAllocatableAbsolute, activePods)
+		err = cm.qosContainerManager.Start(cm.GetNodeAllocatableAbsolute, activePods)
 		if err != nil {
 			return fmt.Errorf("failed to initialize top level QOS containers: %v", err)
 		}
 	}
 
 	// Enforce Node Allocatable (if required)
-	if err := cm.enforceNodeAllocatableCgroups(logger); err != nil {
+	if err := cm.enforceNodeAllocatableCgroups(); err != nil {
 		return err
 	}
 
@@ -571,7 +479,7 @@ func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods Active
 			return err
 		}
 		cont.ensureStateFunc = func(manager cgroups.Manager) error {
-			return ensureSystemCgroups(logger, "/", manager)
+			return ensureSystemCgroups("/", manager)
 		}
 		systemContainers = append(systemContainers, cont)
 	}
@@ -583,18 +491,18 @@ func (cm *containerManagerImpl) setupNode(ctx context.Context, activePods Active
 		}
 
 		cont.ensureStateFunc = func(_ cgroups.Manager) error {
-			return ensureProcessInContainerWithOOMScore(logger, os.Getpid(), int(cm.KubeletOOMScoreAdj), cont.manager)
+			return ensureProcessInContainerWithOOMScore(os.Getpid(), int(cm.KubeletOOMScoreAdj), cont.manager)
 		}
 		systemContainers = append(systemContainers, cont)
 	} else {
 		cm.periodicTasks = append(cm.periodicTasks, func() {
-			if err := ensureProcessInContainerWithOOMScore(logger, os.Getpid(), int(cm.KubeletOOMScoreAdj), nil); err != nil {
-				logger.Error(err, "Failed to ensure process in container with oom score")
+			if err := ensureProcessInContainerWithOOMScore(os.Getpid(), int(cm.KubeletOOMScoreAdj), nil); err != nil {
+				klog.ErrorS(err, "Failed to ensure process in container with oom score")
 				return
 			}
-			cont, err := getContainer(logger, os.Getpid())
+			cont, err := getContainer(os.Getpid())
 			if err != nil {
-				logger.Error(err, "Failed to find cgroups of kubelet")
+				klog.ErrorS(err, "Failed to find cgroups of kubelet")
 				return
 			}
 			cm.Lock()
@@ -627,8 +535,8 @@ func (cm *containerManagerImpl) GetQOSContainersInfo() QOSContainersInfo {
 	return cm.qosContainerManager.GetQOSContainersInfo()
 }
 
-func (cm *containerManagerImpl) UpdateQOSCgroups(logger klog.Logger) error {
-	return cm.qosContainerManager.UpdateCgroups(logger)
+func (cm *containerManagerImpl) UpdateQOSCgroups() error {
+	return cm.qosContainerManager.UpdateCgroups()
 }
 
 func (cm *containerManagerImpl) Status() Status {
@@ -637,35 +545,27 @@ func (cm *containerManagerImpl) Status() Status {
 	return cm.status
 }
 
-func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
+func (cm *containerManagerImpl) Start(node *v1.Node,
 	activePods ActivePodsFunc,
-	getNode GetNodeFunc,
 	sourcesReady config.SourcesReady,
 	podStatusProvider status.PodStatusProvider,
 	runtimeService internalapi.RuntimeService,
 	localStorageCapacityIsolation bool) error {
-	logger := klog.FromContext(ctx)
-
-	containerMap, containerRunningSet := buildContainerMapAndRunningSetFromRuntime(ctx, runtimeService)
-
-	// Initialize DRA manager
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) {
-		err := cm.draManager.Start(ctx, dra.ActivePodsFunc(activePods), dra.GetNodeFunc(getNode), sourcesReady)
-		if err != nil {
-			return fmt.Errorf("start dra manager error: %w", err)
-		}
-	}
 
 	// Initialize CPU manager
-	err := cm.cpuManager.Start(ctx, cpumanager.ActivePodsFunc(activePods), sourcesReady, podStatusProvider, runtimeService, containerMap.Clone())
+	containerMap := buildContainerMapFromRuntime(runtimeService)
+	err := cm.cpuManager.Start(cpumanager.ActivePodsFunc(activePods), sourcesReady, podStatusProvider, runtimeService, containerMap)
 	if err != nil {
-		return fmt.Errorf("start cpu manager error: %w", err)
+		return fmt.Errorf("start cpu manager error: %v", err)
 	}
 
 	// Initialize memory manager
-	err = cm.memoryManager.Start(ctx, memorymanager.ActivePodsFunc(activePods), sourcesReady, podStatusProvider, runtimeService, containerMap.Clone())
-	if err != nil {
-		return fmt.Errorf("start memory manager error: %w", err)
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.MemoryManager) {
+		containerMap := buildContainerMapFromRuntime(runtimeService)
+		err := cm.memoryManager.Start(memorymanager.ActivePodsFunc(activePods), sourcesReady, podStatusProvider, runtimeService, containerMap)
+		if err != nil {
+			return fmt.Errorf("start memory manager error: %v", err)
+		}
 	}
 
 	// cache the node Info including resource capacity and
@@ -677,11 +577,9 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 		if err != nil {
 			return fmt.Errorf("failed to get rootfs info: %v", err)
 		}
-		cm.Lock()
 		for rName, rCap := range cadvisor.EphemeralStorageCapacityFromFsInfo(rootfs) {
 			cm.capacity[rName] = rCap
 		}
-		cm.Unlock()
 	}
 
 	// Ensure that node allocatable configuration is valid.
@@ -690,7 +588,7 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 	}
 
 	// Setup the node
-	if err := cm.setupNode(ctx, activePods); err != nil {
+	if err := cm.setupNode(activePods); err != nil {
 		return err
 	}
 
@@ -708,7 +606,7 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 			for _, cont := range cm.systemContainers {
 				if cont.ensureStateFunc != nil {
 					if err := cont.ensureStateFunc(cont.manager); err != nil {
-						logger.Info("Failed to ensure state", "containerName", cont.name, "err", err)
+						klog.InfoS("Failed to ensure state", "containerName", cont.name, "err", err)
 					}
 				}
 			}
@@ -727,44 +625,23 @@ func (cm *containerManagerImpl) Start(ctx context.Context, node *v1.Node,
 	}
 
 	// Starts device manager.
-	if err := cm.deviceManager.Start(klog.FromContext(ctx), devicemanager.ActivePodsFunc(activePods), sourcesReady, containerMap.Clone(), containerRunningSet); err != nil {
+	if err := cm.deviceManager.Start(devicemanager.ActivePodsFunc(activePods), sourcesReady); err != nil {
 		return err
 	}
 
 	return nil
 }
 
-func (cm *containerManagerImpl) GetPluginRegistrationHandlers() map[string]cache.PluginHandler {
-	res := map[string]cache.PluginHandler{
-		pluginwatcherapi.DevicePlugin: cm.deviceManager.GetWatcherHandler(),
-	}
-
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) {
-		res[pluginwatcherapi.DRAPlugin] = cm.draManager.GetWatcherHandler()
-	}
-
-	return res
-}
-
-func (cm *containerManagerImpl) GetHealthCheckers() []healthz.HealthChecker {
-	return []healthz.HealthChecker{cm.deviceManager.GetHealthChecker()}
+func (cm *containerManagerImpl) GetPluginRegistrationHandler() cache.PluginHandler {
+	return cm.deviceManager.GetWatcherHandler()
 }
 
 // TODO: move the GetResources logic to PodContainerManager.
-func (cm *containerManagerImpl) GetResources(ctx context.Context, pod *v1.Pod, container *v1.Container) (*kubecontainer.RunContainerOptions, error) {
-	logger := klog.FromContext(ctx)
+func (cm *containerManagerImpl) GetResources(pod *v1.Pod, container *v1.Container) (*kubecontainer.RunContainerOptions, error) {
 	opts := &kubecontainer.RunContainerOptions{}
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) {
-		resOpts, err := cm.draManager.GetResources(pod, container)
-		if err != nil {
-			return nil, err
-		}
-		logger.V(5).Info("Determined CDI devices for pod", "pod", klog.KObj(pod), "cdiDevices", resOpts.CDIDevices)
-		opts.CDIDevices = append(opts.CDIDevices, resOpts.CDIDevices...)
-	}
 	// Allocate should already be called during predicateAdmitHandler.Admit(),
 	// just try to fetch device runtime information from cached state here
-	devOpts, err := cm.deviceManager.GetDeviceRunContainerOptions(ctx, pod, container)
+	devOpts, err := cm.deviceManager.GetDeviceRunContainerOptions(pod, container)
 	if err != nil {
 		return nil, err
 	} else if devOpts == nil {
@@ -774,7 +651,6 @@ func (cm *containerManagerImpl) GetResources(ctx context.Context, pod *v1.Pod, c
 	opts.Mounts = append(opts.Mounts, devOpts.Mounts...)
 	opts.Envs = append(opts.Envs, devOpts.Envs...)
 	opts.Annotations = append(opts.Annotations, devOpts.Annotations...)
-	opts.CDIDevices = append(opts.CDIDevices, devOpts.CDIDevices...)
 	return opts, nil
 }
 
@@ -783,7 +659,49 @@ func (cm *containerManagerImpl) UpdatePluginResources(node *schedulerframework.N
 }
 
 func (cm *containerManagerImpl) GetAllocateResourcesPodAdmitHandler() lifecycle.PodAdmitHandler {
-	return cm.topologyManager
+	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.TopologyManager) {
+		return cm.topologyManager
+	}
+	// TODO: we need to think about a better way to do this. This will work for
+	// now so long as we have only the cpuManager and deviceManager relying on
+	// allocations here. However, going forward it is not generalized enough to
+	// work as we add more and more hint providers that the TopologyManager
+	// needs to call Allocate() on (that may not be directly intstantiated
+	// inside this component).
+	return &resourceAllocator{cm.cpuManager, cm.memoryManager, cm.deviceManager}
+}
+
+type resourceAllocator struct {
+	cpuManager    cpumanager.Manager
+	memoryManager memorymanager.Manager
+	deviceManager devicemanager.Manager
+}
+
+func (m *resourceAllocator) Admit(attrs *lifecycle.PodAdmitAttributes) lifecycle.PodAdmitResult {
+	pod := attrs.Pod
+
+	for _, container := range append(pod.Spec.InitContainers, pod.Spec.Containers...) {
+		err := m.deviceManager.Allocate(pod, &container)
+		if err != nil {
+			return admission.GetPodAdmitResult(err)
+		}
+
+		if m.cpuManager != nil {
+			err = m.cpuManager.Allocate(pod, &container)
+			if err != nil {
+				return admission.GetPodAdmitResult(err)
+			}
+		}
+
+		if m.memoryManager != nil {
+			err = m.memoryManager.Allocate(pod, &container)
+			if err != nil {
+				return admission.GetPodAdmitResult(err)
+			}
+		}
+	}
+
+	return admission.GetPodAdmitResult(nil)
 }
 
 func (cm *containerManagerImpl) SystemCgroupsLimit() v1.ResourceList {
@@ -801,34 +719,54 @@ func (cm *containerManagerImpl) SystemCgroupsLimit() v1.ResourceList {
 	}
 }
 
-func isProcessRunningInHost(logger klog.Logger, pid int) (bool, error) {
+func buildContainerMapFromRuntime(runtimeService internalapi.RuntimeService) containermap.ContainerMap {
+	podSandboxMap := make(map[string]string)
+	podSandboxList, _ := runtimeService.ListPodSandbox(nil)
+	for _, p := range podSandboxList {
+		podSandboxMap[p.Id] = p.Metadata.Uid
+	}
+
+	containerMap := containermap.NewContainerMap()
+	containerList, _ := runtimeService.ListContainers(nil)
+	for _, c := range containerList {
+		if _, exists := podSandboxMap[c.PodSandboxId]; !exists {
+			klog.InfoS("no PodSandBox found for the container", "podSandboxId", c.PodSandboxId, "containerName", c.Metadata.Name, "containerId", c.Id)
+			continue
+		}
+		containerMap.Add(podSandboxMap[c.PodSandboxId], c.Metadata.Name, c.Id)
+	}
+
+	return containerMap
+}
+
+func isProcessRunningInHost(pid int) (bool, error) {
 	// Get init pid namespace.
 	initPidNs, err := os.Readlink("/proc/1/ns/pid")
 	if err != nil {
 		return false, fmt.Errorf("failed to find pid namespace of init process")
 	}
-	logger.V(10).Info("Found init PID namespace", "namespace", initPidNs)
+	klog.V(10).InfoS("Found init PID namespace", "namespace", initPidNs)
 	processPidNs, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", pid))
 	if err != nil {
-		return false, fmt.Errorf("failed to find pid namespace of process %d", pid)
+		return false, fmt.Errorf("failed to find pid namespace of process %q", pid)
 	}
-	logger.V(10).Info("Process info", "pid", pid, "namespace", processPidNs)
+	klog.V(10).InfoS("Process info", "pid", pid, "namespace", processPidNs)
 	return initPidNs == processPidNs, nil
 }
 
-func ensureProcessInContainerWithOOMScore(logger klog.Logger, pid int, oomScoreAdj int, manager cgroups.Manager) error {
-	if runningInHost, err := isProcessRunningInHost(logger, pid); err != nil {
+func ensureProcessInContainerWithOOMScore(pid int, oomScoreAdj int, manager cgroups.Manager) error {
+	if runningInHost, err := isProcessRunningInHost(pid); err != nil {
 		// Err on the side of caution. Avoid moving the docker daemon unless we are able to identify its context.
 		return err
 	} else if !runningInHost {
 		// Process is running inside a container. Don't touch that.
-		logger.V(2).Info("PID is not running in the host namespace", "pid", pid)
+		klog.V(2).InfoS("PID is not running in the host namespace", "pid", pid)
 		return nil
 	}
 
 	var errs []error
 	if manager != nil {
-		cont, err := getContainer(logger, pid)
+		cont, err := getContainer(pid)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("failed to find container of PID %d: %v", pid, err))
 		}
@@ -851,9 +789,9 @@ func ensureProcessInContainerWithOOMScore(logger klog.Logger, pid int, oomScoreA
 
 	// Also apply oom-score-adj to processes
 	oomAdjuster := oom.NewOOMAdjuster()
-	logger.V(5).Info("Attempting to apply oom_score_adj to process", "oomScoreAdj", oomScoreAdj, "pid", pid)
+	klog.V(5).InfoS("Attempting to apply oom_score_adj to process", "oomScoreAdj", oomScoreAdj, "pid", pid)
 	if err := oomAdjuster.ApplyOOMScoreAdj(pid, oomScoreAdj); err != nil {
-		logger.V(3).Info("Failed to apply oom_score_adj to process", "oomScoreAdj", oomScoreAdj, "pid", pid, "err", err)
+		klog.V(3).InfoS("Failed to apply oom_score_adj to process", "oomScoreAdj", oomScoreAdj, "pid", pid, "err", err)
 		errs = append(errs, fmt.Errorf("failed to apply oom score %d to PID %d: %v", oomScoreAdj, pid, err))
 	}
 	return utilerrors.NewAggregate(errs)
@@ -862,7 +800,7 @@ func ensureProcessInContainerWithOOMScore(logger klog.Logger, pid int, oomScoreA
 // getContainer returns the cgroup associated with the specified pid.
 // It enforces a unified hierarchy for memory and cpu cgroups.
 // On systemd environments, it uses the name=systemd cgroup for the specified pid.
-func getContainer(logger klog.Logger, pid int) (string, error) {
+func getContainer(pid int) (string, error) {
 	cgs, err := cgroups.ParseCgroupFile(fmt.Sprintf("/proc/%d/cgroup", pid))
 	if err != nil {
 		return "", err
@@ -901,10 +839,10 @@ func getContainer(logger klog.Logger, pid int) (string, error) {
 	// in addition, you would not get memory or cpu accounting for the runtime unless accounting was enabled on its unit (or globally).
 	if systemd, found := cgs["name=systemd"]; found {
 		if systemd != cpu {
-			logger.Info("CPUAccounting not enabled for process", "pid", pid)
+			klog.InfoS("CPUAccounting not enabled for process", "pid", pid)
 		}
 		if systemd != memory {
-			logger.Info("MemoryAccounting not enabled for process", "pid", pid)
+			klog.InfoS("MemoryAccounting not enabled for process", "pid", pid)
 		}
 		return systemd, nil
 	}
@@ -917,7 +855,7 @@ func getContainer(logger klog.Logger, pid int) (string, error) {
 //
 // The reason of leaving kernel threads at root cgroup is that we don't want to tie the
 // execution of these threads with to-be defined /system quota and create priority inversions.
-func ensureSystemCgroups(logger klog.Logger, rootCgroupPath string, manager cgroups.Manager) error {
+func ensureSystemCgroups(rootCgroupPath string, manager cgroups.Manager) error {
 	// Move non-kernel PIDs to the system container.
 	// Only keep errors on latest attempt.
 	var finalErr error
@@ -943,7 +881,7 @@ func ensureSystemCgroups(logger klog.Logger, rootCgroupPath string, manager cgro
 			return nil
 		}
 
-		logger.V(3).Info("Moving non-kernel processes", "pids", pids)
+		klog.V(3).InfoS("Moving non-kernel processes", "pids", pids)
 		for _, pid := range pids {
 			err := manager.Apply(pid)
 			if err != nil {
@@ -972,11 +910,6 @@ func isKernelPid(pid int) bool {
 // GetCapacity returns node capacity data for "cpu", "memory", "ephemeral-storage", and "huge-pages*"
 // At present this method is only invoked when introspecting ephemeral storage
 func (cm *containerManagerImpl) GetCapacity(localStorageCapacityIsolation bool) v1.ResourceList {
-	cm.RLock()
-	defer cm.RUnlock()
-	// Use klog.TODO() because we currently do not have a proper logger to pass in.
-	// Replace this with an appropriate logger when refactoring this function to accept a logger parameter.
-	logger := klog.TODO()
 	if localStorageCapacityIsolation {
 		// We store allocatable ephemeral-storage in the capacity property once we Start() the container manager
 		if _, ok := cm.capacity[v1.ResourceEphemeralStorage]; !ok {
@@ -984,7 +917,7 @@ func (cm *containerManagerImpl) GetCapacity(localStorageCapacityIsolation bool) 
 			if cm.cadvisorInterface != nil {
 				rootfs, err := cm.cadvisorInterface.RootFsInfo()
 				if err != nil {
-					logger.Error(err, "Unable to get rootfs data from cAdvisor interface")
+					klog.ErrorS(err, "Unable to get rootfs data from cAdvisor interface")
 					// If the rootfsinfo retrieval from cAdvisor fails for any reason, fallback to returning the capacity property with no ephemeral storage data
 					return cm.capacity
 				}
@@ -1016,14 +949,14 @@ func (cm *containerManagerImpl) GetAllocatableDevices() []*podresourcesapi.Conta
 
 func (cm *containerManagerImpl) GetCPUs(podUID, containerName string) []int64 {
 	if cm.cpuManager != nil {
-		return int64Slice(cm.cpuManager.GetExclusiveCPUs(podUID, containerName).UnsortedList())
+		return cm.cpuManager.GetExclusiveCPUs(podUID, containerName).ToSliceNoSortInt64()
 	}
 	return []int64{}
 }
 
 func (cm *containerManagerImpl) GetAllocatableCPUs() []int64 {
 	if cm.cpuManager != nil {
-		return int64Slice(cm.cpuManager.GetAllocatableCPUs().UnsortedList())
+		return cm.cpuManager.GetAllocatableCPUs().ToSliceNoSortInt64()
 	}
 	return []int64{}
 }
@@ -1033,8 +966,6 @@ func (cm *containerManagerImpl) GetMemory(podUID, containerName string) []*podre
 		return []*podresourcesapi.ContainerMemory{}
 	}
 
-	// This is tempporary as part of migration of memory manager to Contextual logging.
-	// Direct context to be passed when container manager is migrated.
 	return containerMemoryFromBlock(cm.memoryManager.GetMemory(podUID, containerName))
 }
 
@@ -1043,51 +974,7 @@ func (cm *containerManagerImpl) GetAllocatableMemory() []*podresourcesapi.Contai
 		return []*podresourcesapi.ContainerMemory{}
 	}
 
-	// This is tempporary as part of migration of memory manager to Contextual logging.
-	// Direct context to be passed when container manager is migrated.
 	return containerMemoryFromBlock(cm.memoryManager.GetAllocatableMemory())
-}
-
-func (cm *containerManagerImpl) GetDynamicResources(pod *v1.Pod, container *v1.Container) []*podresourcesapi.DynamicResource {
-	// Use klog.TODO() because we currently do not have a proper logger to pass in.
-	// Replace this with an appropriate logger when refactoring this function to accept a logger parameter.
-	logger := klog.TODO()
-	if !utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) {
-		return []*podresourcesapi.DynamicResource{}
-	}
-
-	var containerDynamicResources []*podresourcesapi.DynamicResource
-	containerClaimInfos, err := cm.draManager.GetContainerClaimInfos(pod, container)
-	if err != nil {
-		logger.Error(err, "Unable to get container claim info state")
-		return []*podresourcesapi.DynamicResource{}
-	}
-	for _, containerClaimInfo := range containerClaimInfos {
-		var claimResources []*podresourcesapi.ClaimResource
-		for driverName, driverState := range containerClaimInfo.DriverState {
-			var cdiDevices []*podresourcesapi.CDIDevice
-			for _, device := range driverState.Devices {
-				for _, cdiDeviceID := range device.CDIDeviceIDs {
-					cdiDevices = append(cdiDevices, &podresourcesapi.CDIDevice{Name: cdiDeviceID})
-				}
-				resources := &podresourcesapi.ClaimResource{
-					CdiDevices: cdiDevices,
-					DriverName: driverName,
-					PoolName:   device.PoolName,
-					DeviceName: device.DeviceName,
-					ShareId:    (*string)(device.ShareID),
-				}
-				claimResources = append(claimResources, resources)
-			}
-		}
-		containerDynamicResource := podresourcesapi.DynamicResource{
-			ClaimName:      containerClaimInfo.ClaimName,
-			ClaimNamespace: containerClaimInfo.Namespace,
-			ClaimResources: claimResources,
-		}
-		containerDynamicResources = append(containerDynamicResources, &containerDynamicResource)
-	}
-	return containerDynamicResources
 }
 
 func (cm *containerManagerImpl) ShouldResetExtendedResourceCapacity() bool {
@@ -1104,7 +991,7 @@ func containerMemoryFromBlock(blocks []memorymanagerstate.Block) []*podresources
 	for _, b := range blocks {
 		containerMemory := podresourcesapi.ContainerMemory{
 			MemoryType: string(b.Type),
-			Size:       b.Size,
+			Size_:      b.Size,
 			Topology: &podresourcesapi.TopologyInfo{
 				Nodes: []*podresourcesapi.NUMANode{},
 			},
@@ -1118,33 +1005,4 @@ func containerMemoryFromBlock(blocks []memorymanagerstate.Block) []*podresources
 	}
 
 	return containerMemories
-}
-
-func (cm *containerManagerImpl) PrepareDynamicResources(ctx context.Context, pod *v1.Pod) error {
-	return cm.draManager.PrepareResources(ctx, pod)
-}
-
-func (cm *containerManagerImpl) UnprepareDynamicResources(ctx context.Context, pod *v1.Pod) error {
-	return cm.draManager.UnprepareResources(ctx, pod)
-}
-
-func (cm *containerManagerImpl) PodMightNeedToUnprepareResources(UID types.UID) bool {
-	return cm.draManager.PodMightNeedToUnprepareResources(UID)
-}
-
-func (cm *containerManagerImpl) UpdateAllocatedResourcesStatus(pod *v1.Pod, status *v1.PodStatus) {
-
-	// For now we only support Device Plugin
-	cm.deviceManager.UpdateAllocatedResourcesStatus(pod, status)
-
-	// Update DRA resources if the feature is enabled and the manager exists
-	if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.DynamicResourceAllocation) && cm.draManager != nil {
-		if utilfeature.DefaultFeatureGate.Enabled(kubefeatures.ResourceHealthStatus) {
-			cm.draManager.UpdateAllocatedResourcesStatus(pod, status)
-		}
-	}
-}
-
-func (cm *containerManagerImpl) Updates() <-chan resourceupdates.Update {
-	return cm.resourceUpdates
 }

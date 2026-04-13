@@ -23,10 +23,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/jonboulle/clockwork"
-
 	"go.etcd.io/etcd/client/pkg/v3/types"
 	"go.etcd.io/etcd/server/v3/etcdserver/api/v2error"
+
+	"github.com/jonboulle/clockwork"
 )
 
 // The default version to set when the store is first initialized.
@@ -99,7 +99,7 @@ func newStore(namespaces ...string) *store {
 	}
 	s.Stats = newStats()
 	s.WatcherHub = newWatchHub(1000)
-	s.ttlKeyHeap = newTTLKeyHeap()
+	s.ttlKeyHeap = newTtlKeyHeap()
 	s.readonlySet = types.NewUnsafeSet(append(namespaces, "/")...)
 	return s
 }
@@ -257,8 +257,8 @@ func getCompareFailCause(n *node, which int, prevValue string, prevIndex uint64)
 }
 
 func (s *store) CompareAndSwap(nodePath string, prevValue string, prevIndex uint64,
-	value string, expireOpts TTLOptionSet,
-) (*Event, error) {
+	value string, expireOpts TTLOptionSet) (*Event, error) {
+
 	var err *v2error.Error
 
 	s.worldLock.Lock()
@@ -535,7 +535,7 @@ func (s *store) Update(nodePath string, newValue string, expireOpts TTLOptionSet
 	eNode := e.Node
 
 	if err := n.Write(newValue, nextIndex); err != nil {
-		return nil, fmt.Errorf("nodePath %v : %w", nodePath, err)
+		return nil, fmt.Errorf("nodePath %v : %v", nodePath, err)
 	}
 
 	if n.IsDir() {
@@ -564,8 +564,8 @@ func (s *store) Update(nodePath string, newValue string, expireOpts TTLOptionSet
 }
 
 func (s *store) internalCreate(nodePath string, dir bool, value string, unique, replace bool,
-	expireTime time.Time, action string,
-) (*Event, *v2error.Error) {
+	expireTime time.Time, action string) (*Event, *v2error.Error) {
+
 	currIndex, nextIndex := s.CurrentIndex, s.CurrentIndex+1
 
 	if unique { // append unique item under the node path
@@ -589,6 +589,7 @@ func (s *store) internalCreate(nodePath string, dir bool, value string, unique, 
 
 	// walk through the nodePath, create dirs and get the last directory node
 	d, err := s.walk(dirName, s.checkDir)
+
 	if err != nil {
 		s.Stats.Inc(SetFail)
 		reportWriteFailure(action)
@@ -603,16 +604,17 @@ func (s *store) internalCreate(nodePath string, dir bool, value string, unique, 
 
 	// force will try to replace an existing file
 	if n != nil {
-		if !replace {
-			return nil, v2error.NewError(v2error.EcodeNodeExist, nodePath, currIndex)
-		}
-		if n.IsDir() {
-			return nil, v2error.NewError(v2error.EcodeNotFile, nodePath, currIndex)
-		}
-		e.PrevNode = n.Repr(false, false, s.clock)
+		if replace {
+			if n.IsDir() {
+				return nil, v2error.NewError(v2error.EcodeNotFile, nodePath, currIndex)
+			}
+			e.PrevNode = n.Repr(false, false, s.clock)
 
-		if err := n.Remove(false, false, nil); err != nil {
-			return nil, err
+			if err := n.Remove(false, false, nil); err != nil {
+				return nil, err
+			}
+		} else {
+			return nil, v2error.NewError(v2error.EcodeNodeExist, nodePath, currIndex)
 		}
 	}
 
@@ -622,6 +624,7 @@ func (s *store) internalCreate(nodePath string, dir bool, value string, unique, 
 		eNode.Value = &valueCopy
 
 		n = newKV(s, nodePath, value, nextIndex, d, expireTime)
+
 	} else { // create directory
 		eNode.Dir = true
 
@@ -650,6 +653,7 @@ func (s *store) internalGet(nodePath string) (*node, *v2error.Error) {
 	nodePath = path.Clean(path.Join("/", nodePath))
 
 	walkFunc := func(parent *node, name string) (*node, *v2error.Error) {
+
 		if !parent.IsDir() {
 			err := v2error.NewError(v2error.EcodeNotDir, parent.Path, s.CurrentIndex)
 			return nil, err
@@ -664,6 +668,7 @@ func (s *store) internalGet(nodePath string) (*node, *v2error.Error) {
 	}
 
 	f, err := s.walk(nodePath, walkFunc)
+
 	if err != nil {
 		return nil, err
 	}
@@ -702,6 +707,7 @@ func (s *store) DeleteExpiredKeys(cutoff time.Time) {
 
 		s.WatcherHub.notify(e)
 	}
+
 }
 
 // checkDir will check whether the component is a directory under parent node.
@@ -770,21 +776,20 @@ func (s *store) Recovery(state []byte) error {
 	s.worldLock.Lock()
 	defer s.worldLock.Unlock()
 	err := json.Unmarshal(state, s)
+
 	if err != nil {
 		return err
 	}
 
-	s.ttlKeyHeap = newTTLKeyHeap()
+	s.ttlKeyHeap = newTtlKeyHeap()
 
 	s.Root.recoverAndclean()
 	return nil
 }
 
-//revive:disable:var-naming
 func (s *store) JsonStats() []byte {
-	//revive:enable:var-naming
 	s.Stats.Watchers = uint64(s.WatcherHub.count)
-	return s.Stats.toJSON()
+	return s.Stats.toJson()
 }
 
 func (s *store) HasTTLKeys() bool {

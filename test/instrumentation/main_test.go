@@ -18,13 +18,12 @@ package main
 
 import (
 	"fmt"
+	"os"
 	"reflect"
+	"strings"
 	"testing"
 
-	"github.com/google/go-cmp/cmp"
-
 	"k8s.io/component-base/metrics"
-	"k8s.io/kubernetes/test/instrumentation/internal/metric"
 )
 
 const fakeFilename = "testdata/metric.go"
@@ -108,7 +107,7 @@ var _ = NewCounter(
 `},
 	} {
 		t.Run(test.testName, func(t *testing.T) {
-			metrics, errors := searchFileForStableMetrics(fakeFilename, test.src, nil)
+			metrics, errors := searchFileForStableMetrics(fakeFilename, test.src)
 			if len(metrics) != 0 {
 				t.Errorf("Didn't expect any stable metrics found, got: %d", len(metrics))
 			}
@@ -120,21 +119,27 @@ var _ = NewCounter(
 }
 
 func TestStableMetric(t *testing.T) {
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("unable to fetch path to testing package - needed for simulating import path tests")
+	}
+
 	for _, test := range []struct {
 		testName string
 		src      string
-		metric   metric.Metric
+		metric   metric
+		kubeRoot string
 	}{
 		{
 			testName: "Counter",
-			metric: metric.Metric{
+			metric: metric{
 				Name:              "metric",
 				Namespace:         "namespace",
 				Subsystem:         "subsystem",
 				StabilityLevel:    "STABLE",
 				DeprecatedVersion: "1.16",
 				Help:              "help",
-				Type:              metric.TypeCounter,
+				Type:              counterMetricType,
 			},
 			src: `
 package test
@@ -152,7 +157,7 @@ var _ = metrics.NewCounter(
 `},
 		{
 			testName: "CounterVec",
-			metric: metric.Metric{
+			metric: metric{
 				Name:              "metric",
 				Namespace:         "namespace",
 				Subsystem:         "subsystem",
@@ -160,7 +165,7 @@ var _ = metrics.NewCounter(
 				StabilityLevel:    "STABLE",
 				DeprecatedVersion: "1.16",
 				Help:              "help",
-				Type:              metric.TypeCounter,
+				Type:              counterMetricType,
 			},
 			src: `
 package test
@@ -179,14 +184,14 @@ var _ = metrics.NewCounterVec(
 `},
 		{
 			testName: "Gauge",
-			metric: metric.Metric{
+			metric: metric{
 				Name:              "gauge",
 				Namespace:         "namespace",
 				Subsystem:         "subsystem",
 				StabilityLevel:    "STABLE",
 				DeprecatedVersion: "1.16",
 				Help:              "help",
-				Type:              metric.TypeGauge,
+				Type:              gaugeMetricType,
 			},
 			src: `
 package test
@@ -204,14 +209,14 @@ var _ = metrics.NewGauge(
 `},
 		{
 			testName: "GaugeVec",
-			metric: metric.Metric{
+			metric: metric{
 				Name:              "gauge",
 				Namespace:         "namespace",
 				Subsystem:         "subsystem",
 				StabilityLevel:    "STABLE",
 				DeprecatedVersion: "1.16",
 				Help:              "help",
-				Type:              metric.TypeGauge,
+				Type:              gaugeMetricType,
 				Labels:            []string{"label-1", "label-2"},
 			},
 			src: `
@@ -231,7 +236,7 @@ var _ = metrics.NewGaugeVec(
 `},
 		{
 			testName: "Histogram",
-			metric: metric.Metric{
+			metric: metric{
 				Name:              "histogram",
 				Namespace:         "namespace",
 				Subsystem:         "subsystem",
@@ -239,7 +244,7 @@ var _ = metrics.NewGaugeVec(
 				StabilityLevel:    "STABLE",
 				Buckets:           []float64{0.001, 0.01, 0.1, 1, 10, 100},
 				Help:              "help",
-				Type:              metric.TypeHistogram,
+				Type:              histogramMetricType,
 			},
 			src: `
 package test
@@ -258,7 +263,7 @@ var _ = metrics.NewHistogram(
 `},
 		{
 			testName: "HistogramVec",
-			metric: metric.Metric{
+			metric: metric{
 				Name:              "histogram",
 				Namespace:         "namespace",
 				Subsystem:         "subsystem",
@@ -266,7 +271,7 @@ var _ = metrics.NewHistogram(
 				StabilityLevel:    "STABLE",
 				Buckets:           []float64{0.001, 0.01, 0.1, 1, 10, 100},
 				Help:              "help",
-				Type:              metric.TypeHistogram,
+				Type:              histogramMetricType,
 				Labels:            []string{"label-1", "label-2"},
 			},
 			src: `
@@ -287,10 +292,10 @@ var _ = metrics.NewHistogramVec(
 `},
 		{
 			testName: "Custom import",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "metric",
 				StabilityLevel: "STABLE",
-				Type:           metric.TypeCounter,
+				Type:           counterMetricType,
 			},
 			src: `
 package test
@@ -303,26 +308,11 @@ var _ = custom.NewCounter(
 	)
 `},
 		{
-			testName: "Custom import NewDesc",
-			metric: metric.Metric{
-				Name:           "apiserver_storage_size_bytes",
-				Help:           "Size of the storage database file physically allocated in bytes.",
-				Labels:         []string{"server"},
-				StabilityLevel: "STABLE",
-				Type:           metric.TypeCustom,
-				ConstLabels:    map[string]string{},
-			},
-			src: `
-package test
-import custom "k8s.io/component-base/metrics"
-var _ = custom.NewDesc("apiserver_storage_size_bytes", "Size of the storage database file physically allocated in bytes.", []string{"server"}, nil, custom.STABLE, "")
-`},
-		{
 			testName: "Const",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "metric",
 				StabilityLevel: "STABLE",
-				Type:           metric.TypeCounter,
+				Type:           counterMetricType,
 			},
 			src: `
 package test
@@ -337,10 +327,10 @@ var _ = metrics.NewCounter(
 `},
 		{
 			testName: "Variable",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "metric",
 				StabilityLevel: "STABLE",
-				Type:           metric.TypeCounter,
+				Type:           counterMetricType,
 			},
 			src: `
 package test
@@ -355,10 +345,10 @@ var _ = metrics.NewCounter(
 `},
 		{
 			testName: "Multiple consts in block",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "metric",
 				StabilityLevel: "STABLE",
-				Type:           metric.TypeCounter,
+				Type:           counterMetricType,
 			},
 			src: `
 package test
@@ -377,10 +367,10 @@ var _ = metrics.NewCounter(
 `},
 		{
 			testName: "Multiple variables in Block",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "metric",
 				StabilityLevel: "STABLE",
-				Type:           metric.TypeCounter,
+				Type:           counterMetricType,
 			},
 			src: `
 package test
@@ -398,11 +388,11 @@ var (
 `},
 		{
 			testName: "Histogram with linear buckets",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "histogram",
 				StabilityLevel: "STABLE",
 				Buckets:        metrics.LinearBuckets(1, 1, 3),
-				Type:           metric.TypeHistogram,
+				Type:           histogramMetricType,
 			},
 			src: `
 package test
@@ -417,11 +407,11 @@ var _ = metrics.NewHistogram(
 `},
 		{
 			testName: "Histogram with exponential buckets",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "histogram",
 				StabilityLevel: "STABLE",
 				Buckets:        metrics.ExponentialBuckets(1, 2, 3),
-				Type:           metric.TypeHistogram,
+				Type:           histogramMetricType,
 			},
 			src: `
 package test
@@ -436,11 +426,11 @@ var _ = metrics.NewHistogram(
 `},
 		{
 			testName: "Histogram with default buckets",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "histogram",
 				StabilityLevel: "STABLE",
 				Buckets:        metrics.DefBuckets,
-				Type:           metric.TypeHistogram,
+				Type:           histogramMetricType,
 			},
 			src: `
 package test
@@ -454,13 +444,34 @@ var _ = metrics.NewHistogram(
 	)
 `},
 		{
+			testName: "Imported stdlib constant",
+			metric: metric{
+				Name:           "importedCounter",
+				StabilityLevel: "STABLE",
+				Subsystem:      "GET",
+				Type:           counterMetricType,
+			},
+			src: `
+package test
+import "k8s.io/component-base/metrics"
+import "net/http"
+var _ = metrics.NewCounter(
+	&metrics.CounterOpts{
+			Name: "importedCounter",
+			StabilityLevel: metrics.STABLE,
+			Subsystem: http.MethodGet,
+		},
+	)
+`},
+		{
 			testName: "Imported k8s.io constant",
-			metric: metric.Metric{
+			metric: metric{
 				Name:           "importedCounter",
 				StabilityLevel: "STABLE",
 				Subsystem:      "kubelet",
-				Type:           metric.TypeCounter,
+				Type:           counterMetricType,
 			},
+			kubeRoot: strings.Join([]string{wd, "testdata"}, string(os.PathSeparator)),
 			src: `
 package test
 import compbasemetrics "k8s.io/component-base/metrics"
@@ -473,9 +484,39 @@ var _ = compbasemetrics.NewCounter(
 	},
 	)
 `},
+		{
+			testName: "Imported k8s.io/staging constant",
+			metric: metric{
+				Name:           "importedCounter",
+				StabilityLevel: "STABLE",
+				Subsystem:      "ThisIsNotTheSoundOfTheTrain",
+				Type:           counterMetricType,
+			},
+			kubeRoot: strings.Join([]string{wd, "testdata"}, string(os.PathSeparator)),
+			src: `
+package test
+import compbasemetrics "k8s.io/component-base/metrics"
+import "k8s.io/metrics"
+var _ = compbasemetrics.NewCounter(
+	&compbasemetrics.CounterOpts{
+		Name: "importedCounter",
+		StabilityLevel: compbasemetrics.STABLE,
+		Subsystem: metrics.OKGO,
+	},
+	)
+`},
 	} {
 		t.Run(test.testName, func(t *testing.T) {
-			metrics, errors := searchFileForStableMetrics(fakeFilename, test.src, nil)
+			// these sub-tests cannot be run in parallel with the below
+			if test.kubeRoot != "" {
+				priorKRoot := KUBE_ROOT
+				KUBE_ROOT = test.kubeRoot
+				defer func() {
+					KUBE_ROOT = priorKRoot
+				}()
+			}
+
+			metrics, errors := searchFileForStableMetrics(fakeFilename, test.src)
 			if len(errors) != 0 {
 				t.Errorf("Unexpected errors: %s", errors)
 			}
@@ -485,8 +526,8 @@ var _ = compbasemetrics.NewCounter(
 			if test.metric.Labels == nil {
 				test.metric.Labels = []string{}
 			}
-			if diff := cmp.Diff(metrics[0], test.metric); diff != "" {
-				t.Errorf("metric diff: %s", diff)
+			if !reflect.DeepEqual(metrics[0], test.metric) {
+				t.Errorf("metric:\ngot  %v\nwant %v", metrics[0], test.metric)
 			}
 		})
 	}
@@ -533,17 +574,17 @@ var _ = metrics.NewCounter(
 			src: `
 package test
 import "k8s.io/component-base/metrics"
-import "os"
+import "k8s.io/kubernetes/utils"
 var _ = metrics.NewCounter(
 		&metrics.CounterOpts{
-			Name:           os.Getenv("name"), // any imported function will do
+			Name:           utils.getMetricName(),
 			StabilityLevel: metrics.STABLE,
 		},
 	)
 `},
 		{
 			testName: "Fail on metric with stability set to function return",
-			err:      fmt.Errorf("testdata/metric.go:9:20: %s", errStabilityLevel),
+			err:      fmt.Errorf("testdata/metric.go:9:20: StabilityLevel should be passed STABLE, ALPHA or removed"),
 			src: `
 package test
 import "k8s.io/component-base/metrics"
@@ -558,7 +599,7 @@ var _ = metrics.NewCounter(
 `},
 		{
 			testName: "error for passing stability as string",
-			err:      fmt.Errorf("testdata/metric.go:6:20: %s", errStabilityLevel),
+			err:      fmt.Errorf("testdata/metric.go:6:20: StabilityLevel should be passed STABLE, ALPHA or removed"),
 			src: `
 package test
 import "k8s.io/component-base/metrics"
@@ -570,7 +611,7 @@ var _ = metrics.NewCounter(
 `},
 		{
 			testName: "error for passing stability as variable",
-			err:      fmt.Errorf("testdata/metric.go:7:20: %s", errStabilityLevel),
+			err:      fmt.Errorf("testdata/metric.go:7:20: StabilityLevel should be passed STABLE, ALPHA or removed"),
 			src: `
 package test
 import "k8s.io/component-base/metrics"
@@ -666,7 +707,7 @@ var _ = metrics.NewSummary(
 			src: `
 package test
 import "k8s.io/component-base/metrics"
-import "github.com/prometheus/client_golang/prometheus"
+import "github.com/fake_prometheus/prometheus"
 var _ = metrics.NewHistogram(
 		&metrics.HistogramOpts{
 			Name: "histogram",
@@ -677,12 +718,65 @@ var _ = metrics.NewHistogram(
 `},
 	} {
 		t.Run(test.testName, func(t *testing.T) {
-			_, errors := searchFileForStableMetrics(fakeFilename, test.src, nil)
+			_, errors := searchFileForStableMetrics(fakeFilename, test.src)
 			if len(errors) != 1 {
 				t.Errorf("Unexpected number of errors, got %d, want 1", len(errors))
 			}
 			if !reflect.DeepEqual(errors[0], test.err) {
 				t.Errorf("error:\ngot  %v\nwant %v", errors[0], test.err)
+			}
+		})
+	}
+}
+
+func Test_localImportPath(t *testing.T) {
+	KUBE_ROOT = "/home/pchristopher/go/src/k8s.io/kubernetes"
+	GOROOT := os.Getenv("GOROOT")
+
+	for _, test := range []struct {
+		name         string
+		importExpr   string
+		expectedPath string
+		errorExp     bool
+	}{
+		{
+			name:         "k8s local package",
+			importExpr:   "k8s.io/kubernetes/pkg/kubelet/metrics",
+			expectedPath: strings.Join([]string{KUBE_ROOT, "pkg", "kubelet", "metrics"}, string(os.PathSeparator)),
+			errorExp:     false,
+		},
+		{
+			name:         "k8s staging package",
+			importExpr:   "k8s.io/kubelet/metrics",
+			expectedPath: strings.Join([]string{KUBE_ROOT, "staging", "src", "k8s.io", "kubelet", "metrics"}, string(os.PathSeparator)),
+			errorExp:     false,
+		},
+		{
+			name:       "public package",
+			importExpr: "github.com/thisisnot/thesoundofthetrain",
+			errorExp:   true,
+		},
+		{
+			name:         "stl package",
+			importExpr:   "os",
+			expectedPath: strings.Join([]string{GOROOT, "src", "os"}, string(os.PathSeparator)),
+			errorExp:     false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path, err := localImportPath(test.importExpr)
+			if test.errorExp {
+				if err == nil {
+					t.Error("did not receive error as expected")
+				}
+			} else {
+				if err != nil {
+					t.Errorf("received unexpected error %s", err)
+				}
+			}
+
+			if path != test.expectedPath {
+				t.Errorf("did not received expected path.  \nwant: %s \ngot:  %s", test.expectedPath, path)
 			}
 		})
 	}

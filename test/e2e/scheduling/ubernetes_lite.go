@@ -24,7 +24,6 @@ import (
 
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
-
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -44,15 +43,16 @@ import (
 
 var _ = SIGDescribe("Multi-AZ Clusters", func() {
 	f := framework.NewDefaultFramework("multi-az")
-	f.NamespacePodSecurityLevel = admissionapi.LevelBaseline
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelBaseline
 	var zoneCount int
 	var err error
-	var zoneNames sets.Set[string]
-	ginkgo.BeforeEach(func(ctx context.Context) {
+	var cleanUp func()
+	var zoneNames sets.String
+	ginkgo.BeforeEach(func() {
 		cs := f.ClientSet
 
 		if zoneCount <= 0 {
-			zoneNames, err = e2enode.GetSchedulableClusterZones(ctx, cs)
+			zoneNames, err = e2enode.GetSchedulableClusterZones(cs)
 			framework.ExpectNoError(err)
 			zoneCount = len(zoneNames)
 		}
@@ -61,26 +61,31 @@ var _ = SIGDescribe("Multi-AZ Clusters", func() {
 		e2eskipper.SkipUnlessAtLeast(zoneCount, 2, msg)
 		// TODO: SkipUnlessDefaultScheduler() // Non-default schedulers might not spread
 
-		e2enode.WaitForTotalHealthy(ctx, cs, time.Minute)
-		nodeList, err := e2enode.GetReadySchedulableNodes(ctx, cs)
+		e2enode.WaitForTotalHealthy(cs, time.Minute)
+		nodeList, err := e2enode.GetReadySchedulableNodes(cs)
 		framework.ExpectNoError(err)
 
 		// make the nodes have balanced cpu,mem usage
-		err = createBalancedPodForNodes(ctx, f, cs, f.Namespace.Name, nodeList.Items, podRequestedResource, 0.0)
+		cleanUp, err = createBalancedPodForNodes(f, cs, f.Namespace.Name, nodeList.Items, podRequestedResource, 0.0)
 		framework.ExpectNoError(err)
 	})
-	f.It("should spread the pods of a service across zones", f.WithSerial(), func(ctx context.Context) {
-		SpreadServiceOrFail(ctx, f, 5*zoneCount, zoneNames, imageutils.GetPauseImageName())
+	ginkgo.AfterEach(func() {
+		if cleanUp != nil {
+			cleanUp()
+		}
+	})
+	ginkgo.It("should spread the pods of a service across zones [Serial]", func() {
+		SpreadServiceOrFail(f, 5*zoneCount, zoneNames, imageutils.GetPauseImageName())
 	})
 
-	f.It("should spread the pods of a replication controller across zones", f.WithSerial(), func(ctx context.Context) {
-		SpreadRCOrFail(ctx, f, int32(5*zoneCount), zoneNames, imageutils.GetE2EImage(imageutils.Agnhost), []string{"serve-hostname"})
+	ginkgo.It("should spread the pods of a replication controller across zones [Serial]", func() {
+		SpreadRCOrFail(f, int32(5*zoneCount), zoneNames, framework.ServeHostnameImage, []string{"serve-hostname"})
 	})
 })
 
 // SpreadServiceOrFail check that the pods comprising a service
 // get spread evenly across available zones
-func SpreadServiceOrFail(ctx context.Context, f *framework.Framework, replicaCount int, zoneNames sets.Set[string], image string) {
+func SpreadServiceOrFail(f *framework.Framework, replicaCount int, zoneNames sets.String, image string) {
 	// First create the service
 	serviceName := "test-service"
 	serviceSpec := &v1.Service{
@@ -94,11 +99,11 @@ func SpreadServiceOrFail(ctx context.Context, f *framework.Framework, replicaCou
 			},
 			Ports: []v1.ServicePort{{
 				Port:       80,
-				TargetPort: intstr.FromInt32(80),
+				TargetPort: intstr.FromInt(80),
 			}},
 		},
 	}
-	_, err := f.ClientSet.CoreV1().Services(f.Namespace.Name).Create(ctx, serviceSpec, metav1.CreateOptions{})
+	_, err := f.ClientSet.CoreV1().Services(f.Namespace.Name).Create(context.TODO(), serviceSpec, metav1.CreateOptions{})
 	framework.ExpectNoError(err)
 
 	// Now create some pods behind the service
@@ -125,11 +130,11 @@ func SpreadServiceOrFail(ctx context.Context, f *framework.Framework, replicaCou
 
 	// Wait for all of them to be scheduled
 	selector := labels.SelectorFromSet(labels.Set(map[string]string{"service": serviceName}))
-	pods, err := e2epod.WaitForPodsWithLabelScheduled(ctx, f.ClientSet, f.Namespace.Name, selector)
+	pods, err := e2epod.WaitForPodsWithLabelScheduled(f.ClientSet, f.Namespace.Name, selector)
 	framework.ExpectNoError(err)
 
 	// Now make sure they're spread across zones
-	checkZoneSpreading(ctx, f.ClientSet, pods, sets.List(zoneNames))
+	checkZoneSpreading(f.ClientSet, pods, zoneNames.List())
 }
 
 // Find the name of the zone in which a Node is running
@@ -144,16 +149,16 @@ func getZoneNameForNode(node v1.Node) (string, error) {
 }
 
 // Find the name of the zone in which the pod is scheduled
-func getZoneNameForPod(ctx context.Context, c clientset.Interface, pod v1.Pod) (string, error) {
+func getZoneNameForPod(c clientset.Interface, pod v1.Pod) (string, error) {
 	ginkgo.By(fmt.Sprintf("Getting zone name for pod %s, on node %s", pod.Name, pod.Spec.NodeName))
-	node, err := c.CoreV1().Nodes().Get(ctx, pod.Spec.NodeName, metav1.GetOptions{})
+	node, err := c.CoreV1().Nodes().Get(context.TODO(), pod.Spec.NodeName, metav1.GetOptions{})
 	framework.ExpectNoError(err)
 	return getZoneNameForNode(*node)
 }
 
 // Determine whether a set of pods are approximately evenly spread
 // across a given set of zones
-func checkZoneSpreading(ctx context.Context, c clientset.Interface, pods *v1.PodList, zoneNames []string) {
+func checkZoneSpreading(c clientset.Interface, pods *v1.PodList, zoneNames []string) {
 	podsPerZone := make(map[string]int)
 	for _, zoneName := range zoneNames {
 		podsPerZone[zoneName] = 0
@@ -162,7 +167,7 @@ func checkZoneSpreading(ctx context.Context, c clientset.Interface, pods *v1.Pod
 		if pod.DeletionTimestamp != nil {
 			continue
 		}
-		zoneName, err := getZoneNameForPod(ctx, c, pod)
+		zoneName, err := getZoneNameForPod(c, pod)
 		framework.ExpectNoError(err)
 		podsPerZone[zoneName] = podsPerZone[zoneName] + 1
 	}
@@ -183,22 +188,22 @@ func checkZoneSpreading(ctx context.Context, c clientset.Interface, pods *v1.Pod
 
 // SpreadRCOrFail Check that the pods comprising a replication
 // controller get spread evenly across available zones
-func SpreadRCOrFail(ctx context.Context, f *framework.Framework, replicaCount int32, zoneNames sets.Set[string], image string, args []string) {
+func SpreadRCOrFail(f *framework.Framework, replicaCount int32, zoneNames sets.String, image string, args []string) {
 	name := "ubelite-spread-rc-" + string(uuid.NewUUID())
-	rcLabels := map[string]string{"name": name}
-
 	ginkgo.By(fmt.Sprintf("Creating replication controller %s", name))
-	controller, err := f.ClientSet.CoreV1().ReplicationControllers(f.Namespace.Name).Create(ctx, &v1.ReplicationController{
+	controller, err := f.ClientSet.CoreV1().ReplicationControllers(f.Namespace.Name).Create(context.TODO(), &v1.ReplicationController{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: f.Namespace.Name,
 			Name:      name,
 		},
 		Spec: v1.ReplicationControllerSpec{
 			Replicas: &replicaCount,
-			Selector: rcLabels,
+			Selector: map[string]string{
+				"name": name,
+			},
 			Template: &v1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: rcLabels,
+					Labels: map[string]string{"name": name},
 				},
 				Spec: v1.PodSpec{
 					Containers: []v1.Container{
@@ -217,20 +222,20 @@ func SpreadRCOrFail(ctx context.Context, f *framework.Framework, replicaCount in
 	// Cleanup the replication controller when we are done.
 	defer func() {
 		// Resize the replication controller to zero to get rid of pods.
-		if err := e2erc.DeleteRCAndWaitForGC(ctx, f.ClientSet, f.Namespace.Name, controller.Name); err != nil {
+		if err := e2erc.DeleteRCAndWaitForGC(f.ClientSet, f.Namespace.Name, controller.Name); err != nil {
 			framework.Logf("Failed to cleanup replication controller %v: %v.", controller.Name, err)
 		}
 	}()
 	// List the pods, making sure we observe all the replicas.
-	selector := labels.SelectorFromSet(rcLabels)
-	_, err = e2epod.PodsCreatedByLabel(ctx, f.ClientSet, f.Namespace.Name, name, replicaCount, selector)
+	selector := labels.SelectorFromSet(labels.Set(map[string]string{"name": name}))
+	_, err = e2epod.PodsCreated(f.ClientSet, f.Namespace.Name, name, replicaCount)
 	framework.ExpectNoError(err)
 
 	// Wait for all of them to be scheduled
 	ginkgo.By(fmt.Sprintf("Waiting for %d replicas of %s to be scheduled.  Selector: %v", replicaCount, name, selector))
-	pods, err := e2epod.WaitForPodsWithLabelScheduled(ctx, f.ClientSet, f.Namespace.Name, selector)
+	pods, err := e2epod.WaitForPodsWithLabelScheduled(f.ClientSet, f.Namespace.Name, selector)
 	framework.ExpectNoError(err)
 
 	// Now make sure they're spread across zones
-	checkZoneSpreading(ctx, f.ClientSet, pods, sets.List(zoneNames))
+	checkZoneSpreading(f.ClientSet, pods, zoneNames.List())
 }

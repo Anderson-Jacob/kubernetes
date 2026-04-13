@@ -20,26 +20,24 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	dto "github.com/prometheus/client_model/go"
 	"k8s.io/component-base/metrics"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 func samples2Histogram(samples []float64, upperBounds []float64) Histogram {
 	histogram := dto.Histogram{
-		SampleCount: ptr.To[uint64](0),
-		SampleSum:   ptr.To[float64](0.0),
+		SampleCount: uint64Ptr(0),
+		SampleSum:   pointer.Float64Ptr(0.0),
 	}
 
 	for _, ub := range upperBounds {
 		histogram.Bucket = append(histogram.Bucket, &dto.Bucket{
-			CumulativeCount: ptr.To[uint64](0),
-			UpperBound:      ptr.To[float64](ub),
+			CumulativeCount: uint64Ptr(0),
+			UpperBound:      pointer.Float64Ptr(ub),
 		})
 	}
 
@@ -142,7 +140,7 @@ func TestHistogramValidate(t *testing.T) {
 			name: "empty SampleCount",
 			h: Histogram{
 				&dto.Histogram{
-					SampleCount: ptr.To[uint64](0),
+					SampleCount: uint64Ptr(0),
 				},
 			},
 			err: fmt.Errorf("nil or empty histogram SampleCount"),
@@ -151,7 +149,7 @@ func TestHistogramValidate(t *testing.T) {
 			name: "nil SampleSum",
 			h: Histogram{
 				&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
+					SampleCount: uint64Ptr(1),
 				},
 			},
 			err: fmt.Errorf("nil or empty histogram SampleSum"),
@@ -160,8 +158,8 @@ func TestHistogramValidate(t *testing.T) {
 			name: "empty SampleSum",
 			h: Histogram{
 				&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](0.0),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(0.0),
 				},
 			},
 			err: fmt.Errorf("nil or empty histogram SampleSum"),
@@ -170,8 +168,8 @@ func TestHistogramValidate(t *testing.T) {
 			name: "nil bucket",
 			h: Histogram{
 				&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](1.0),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(1.0),
 					Bucket: []*dto.Bucket{
 						nil,
 					},
@@ -183,8 +181,8 @@ func TestHistogramValidate(t *testing.T) {
 			name: "nil bucket UpperBound",
 			h: Histogram{
 				&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](1.0),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(1.0),
 					Bucket: []*dto.Bucket{
 						{},
 					},
@@ -196,10 +194,10 @@ func TestHistogramValidate(t *testing.T) {
 			name: "negative bucket UpperBound",
 			h: Histogram{
 				&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](1.0),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(1.0),
 					Bucket: []*dto.Bucket{
-						{UpperBound: ptr.To[float64](-1.0)},
+						{UpperBound: pointer.Float64Ptr(-1.0)},
 					},
 				},
 			},
@@ -237,9 +235,9 @@ func TestLabelsMatch(t *testing.T) {
 	}{
 		{name: "metric labels and labelFilter have the same labels and values", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("a"), Value: ptr.To("1")},
-				{Name: ptr.To("b"), Value: ptr.To("2")},
-				{Name: ptr.To("c"), Value: ptr.To("3")},
+				{Name: pointer.StringPtr("a"), Value: pointer.StringPtr("1")},
+				{Name: pointer.StringPtr("b"), Value: pointer.StringPtr("2")},
+				{Name: pointer.StringPtr("c"), Value: pointer.StringPtr("3")},
 			}}, labelFilter: map[string]string{
 			"a": "1",
 			"b": "2",
@@ -247,17 +245,17 @@ func TestLabelsMatch(t *testing.T) {
 		}, expectedMatch: true},
 		{name: "metric labels contain all labelFilter labels, and labelFilter is a subset of metric labels", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("a"), Value: ptr.To("1")},
-				{Name: ptr.To("b"), Value: ptr.To("2")},
-				{Name: ptr.To("c"), Value: ptr.To("3")},
+				{Name: pointer.StringPtr("a"), Value: pointer.StringPtr("1")},
+				{Name: pointer.StringPtr("b"), Value: pointer.StringPtr("2")},
+				{Name: pointer.StringPtr("c"), Value: pointer.StringPtr("3")},
 			}}, labelFilter: map[string]string{
 			"a": "1",
 			"b": "2",
 		}, expectedMatch: true},
 		{name: "metric labels don't have all labelFilter labels and value", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("a"), Value: ptr.To("1")},
-				{Name: ptr.To("b"), Value: ptr.To("2")},
+				{Name: pointer.StringPtr("a"), Value: pointer.StringPtr("1")},
+				{Name: pointer.StringPtr("b"), Value: pointer.StringPtr("2")},
 			}}, labelFilter: map[string]string{
 			"a": "1",
 			"b": "2",
@@ -265,9 +263,9 @@ func TestLabelsMatch(t *testing.T) {
 		}, expectedMatch: false},
 		{name: "The intersection of metric labels and labelFilter labels is empty", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("aa"), Value: ptr.To("11")},
-				{Name: ptr.To("bb"), Value: ptr.To("22")},
-				{Name: ptr.To("cc"), Value: ptr.To("33")},
+				{Name: pointer.StringPtr("aa"), Value: pointer.StringPtr("11")},
+				{Name: pointer.StringPtr("bb"), Value: pointer.StringPtr("22")},
+				{Name: pointer.StringPtr("cc"), Value: pointer.StringPtr("33")},
 			}}, labelFilter: map[string]string{
 			"a": "1",
 			"b": "2",
@@ -275,9 +273,9 @@ func TestLabelsMatch(t *testing.T) {
 		}, expectedMatch: false},
 		{name: "metric labels have the same labels names but different values with labelFilter labels and value", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("a"), Value: ptr.To("1")},
-				{Name: ptr.To("b"), Value: ptr.To("2")},
-				{Name: ptr.To("c"), Value: ptr.To("3")},
+				{Name: pointer.StringPtr("a"), Value: pointer.StringPtr("1")},
+				{Name: pointer.StringPtr("b"), Value: pointer.StringPtr("2")},
+				{Name: pointer.StringPtr("c"), Value: pointer.StringPtr("3")},
 			}}, labelFilter: map[string]string{
 			"a": "11",
 			"b": "2",
@@ -285,10 +283,10 @@ func TestLabelsMatch(t *testing.T) {
 		}, expectedMatch: false},
 		{name: "metric labels contain label name but different values with labelFilter labels and value", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("a"), Value: ptr.To("1")},
-				{Name: ptr.To("b"), Value: ptr.To("2")},
-				{Name: ptr.To("c"), Value: ptr.To("33")},
-				{Name: ptr.To("d"), Value: ptr.To("4")},
+				{Name: pointer.StringPtr("a"), Value: pointer.StringPtr("1")},
+				{Name: pointer.StringPtr("b"), Value: pointer.StringPtr("2")},
+				{Name: pointer.StringPtr("c"), Value: pointer.StringPtr("33")},
+				{Name: pointer.StringPtr("d"), Value: pointer.StringPtr("4")},
 			}}, labelFilter: map[string]string{
 			"a": "1",
 			"b": "2",
@@ -302,8 +300,8 @@ func TestLabelsMatch(t *testing.T) {
 		}, expectedMatch: false},
 		{name: "metric labels is not empty and labelFilter is empty", metric: &dto.Metric{
 			Label: []*dto.LabelPair{
-				{Name: ptr.To("a"), Value: ptr.To("1")},
-				{Name: ptr.To("b"), Value: ptr.To("2")},
+				{Name: pointer.StringPtr("a"), Value: pointer.StringPtr("1")},
+				{Name: pointer.StringPtr("b"), Value: pointer.StringPtr("2")},
 			}}, labelFilter: map[string]string{}, expectedMatch: true},
 	}
 	for _, tt := range cases {
@@ -329,25 +327,25 @@ func TestHistogramVec_GetAggregatedSampleCount(t *testing.T) {
 		{
 			name: "zero case",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](0), SampleSum: ptr.To[float64](0.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(0), SampleSum: pointer.Float64Ptr(0.0)}},
 			},
 			want: 0,
 		},
 		{
 			name: "standard case",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](1), SampleSum: ptr.To[float64](2.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](2), SampleSum: ptr.To[float64](4.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](4), SampleSum: ptr.To[float64](8.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(1), SampleSum: pointer.Float64Ptr(2.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(2), SampleSum: pointer.Float64Ptr(4.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(4), SampleSum: pointer.Float64Ptr(8.0)}},
 			},
 			want: 7,
 		},
 		{
 			name: "mixed case",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](1), SampleSum: ptr.To[float64](2.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](0), SampleSum: ptr.To[float64](0.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](2), SampleSum: ptr.To[float64](4.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(1), SampleSum: pointer.Float64Ptr(2.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(0), SampleSum: pointer.Float64Ptr(0.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(2), SampleSum: pointer.Float64Ptr(4.0)}},
 			},
 			want: 3,
 		},
@@ -375,25 +373,25 @@ func TestHistogramVec_GetAggregatedSampleSum(t *testing.T) {
 		{
 			name: "zero case",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](0), SampleSum: ptr.To[float64](0.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(0), SampleSum: pointer.Float64Ptr(0.0)}},
 			},
 			want: 0.0,
 		},
 		{
 			name: "standard case",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](1), SampleSum: ptr.To[float64](2.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](2), SampleSum: ptr.To[float64](4.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](4), SampleSum: ptr.To[float64](8.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(1), SampleSum: pointer.Float64Ptr(2.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(2), SampleSum: pointer.Float64Ptr(4.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(4), SampleSum: pointer.Float64Ptr(8.0)}},
 			},
 			want: 14.0,
 		},
 		{
 			name: "mixed case",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](1), SampleSum: ptr.To[float64](2.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](0), SampleSum: ptr.To[float64](0.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](2), SampleSum: ptr.To[float64](4.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(1), SampleSum: pointer.Float64Ptr(2.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(0), SampleSum: pointer.Float64Ptr(0.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(2), SampleSum: pointer.Float64Ptr(4.0)}},
 			},
 			want: 6.0,
 		},
@@ -471,36 +469,36 @@ func TestHistogramVec_Validate(t *testing.T) {
 		{
 			name: "nil SampleCount",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](1), SampleSum: ptr.To[float64](1.0)}},
-				&Histogram{&dto.Histogram{SampleSum: ptr.To[float64](2.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(1), SampleSum: pointer.Float64Ptr(1.0)}},
+				&Histogram{&dto.Histogram{SampleSum: pointer.Float64Ptr(2.0)}},
 			},
 			want: fmt.Errorf("nil or empty histogram SampleCount"),
 		},
 		{
 			name: "valid HistogramVec",
 			vec: HistogramVec{
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](1), SampleSum: ptr.To[float64](1.0)}},
-				&Histogram{&dto.Histogram{SampleCount: ptr.To[uint64](2), SampleSum: ptr.To[float64](2.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(1), SampleSum: pointer.Float64Ptr(1.0)}},
+				&Histogram{&dto.Histogram{SampleCount: uint64Ptr(2), SampleSum: pointer.Float64Ptr(2.0)}},
 			},
 		},
 		{
 			name: "different bucket size",
 			vec: HistogramVec{
 				&Histogram{&dto.Histogram{
-					SampleCount: ptr.To[uint64](4),
-					SampleSum:   ptr.To[float64](10.0),
+					SampleCount: uint64Ptr(4),
+					SampleSum:   pointer.Float64Ptr(10.0),
 					Bucket: []*dto.Bucket{
-						{CumulativeCount: ptr.To[uint64](1), UpperBound: ptr.To[float64](1)},
-						{CumulativeCount: ptr.To[uint64](2), UpperBound: ptr.To[float64](2)},
-						{CumulativeCount: ptr.To[uint64](5), UpperBound: ptr.To[float64](4)},
+						{CumulativeCount: uint64Ptr(1), UpperBound: pointer.Float64Ptr(1)},
+						{CumulativeCount: uint64Ptr(2), UpperBound: pointer.Float64Ptr(2)},
+						{CumulativeCount: uint64Ptr(5), UpperBound: pointer.Float64Ptr(4)},
 					},
 				}},
 				&Histogram{&dto.Histogram{
-					SampleCount: ptr.To[uint64](3),
-					SampleSum:   ptr.To[float64](8.0),
+					SampleCount: uint64Ptr(3),
+					SampleSum:   pointer.Float64Ptr(8.0),
 					Bucket: []*dto.Bucket{
-						{CumulativeCount: ptr.To[uint64](1), UpperBound: ptr.To[float64](2)},
-						{CumulativeCount: ptr.To[uint64](3), UpperBound: ptr.To[float64](4)},
+						{CumulativeCount: uint64Ptr(1), UpperBound: pointer.Float64Ptr(2)},
+						{CumulativeCount: uint64Ptr(3), UpperBound: pointer.Float64Ptr(4)},
 					},
 				}},
 			},
@@ -527,21 +525,21 @@ func TestGetHistogramVecFromGatherer(t *testing.T) {
 			lvMap: map[string]string{"label1": "value1-0"},
 			wantVec: HistogramVec{
 				&Histogram{&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](1.5),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(1.5),
 					Bucket: []*dto.Bucket{
-						{CumulativeCount: ptr.To[uint64](0), UpperBound: ptr.To[float64](0.5)},
-						{CumulativeCount: ptr.To[uint64](1), UpperBound: ptr.To[float64](2.0)},
-						{CumulativeCount: ptr.To[uint64](1), UpperBound: ptr.To[float64](5.0)},
+						{CumulativeCount: uint64Ptr(0), UpperBound: pointer.Float64Ptr(0.5)},
+						{CumulativeCount: uint64Ptr(1), UpperBound: pointer.Float64Ptr(2.0)},
+						{CumulativeCount: uint64Ptr(1), UpperBound: pointer.Float64Ptr(5.0)},
 					},
 				}},
 				&Histogram{&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](2.5),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(2.5),
 					Bucket: []*dto.Bucket{
-						{CumulativeCount: ptr.To[uint64](0), UpperBound: ptr.To[float64](0.5)},
-						{CumulativeCount: ptr.To[uint64](0), UpperBound: ptr.To[float64](2.0)},
-						{CumulativeCount: ptr.To[uint64](1), UpperBound: ptr.To[float64](5.0)},
+						{CumulativeCount: uint64Ptr(0), UpperBound: pointer.Float64Ptr(0.5)},
+						{CumulativeCount: uint64Ptr(0), UpperBound: pointer.Float64Ptr(2.0)},
+						{CumulativeCount: uint64Ptr(1), UpperBound: pointer.Float64Ptr(5.0)},
 					},
 				}},
 			},
@@ -551,12 +549,12 @@ func TestGetHistogramVecFromGatherer(t *testing.T) {
 			lvMap: map[string]string{"label1": "value1-0", "label2": "value2-1"},
 			wantVec: HistogramVec{
 				&Histogram{&dto.Histogram{
-					SampleCount: ptr.To[uint64](1),
-					SampleSum:   ptr.To[float64](2.5),
+					SampleCount: uint64Ptr(1),
+					SampleSum:   pointer.Float64Ptr(2.5),
 					Bucket: []*dto.Bucket{
-						{CumulativeCount: ptr.To[uint64](0), UpperBound: ptr.To[float64](0.5)},
-						{CumulativeCount: ptr.To[uint64](0), UpperBound: ptr.To[float64](2.0)},
-						{CumulativeCount: ptr.To[uint64](1), UpperBound: ptr.To[float64](5.0)},
+						{CumulativeCount: uint64Ptr(0), UpperBound: pointer.Float64Ptr(0.5)},
+						{CumulativeCount: uint64Ptr(0), UpperBound: pointer.Float64Ptr(2.0)},
+						{CumulativeCount: uint64Ptr(1), UpperBound: pointer.Float64Ptr(5.0)},
 					},
 				}},
 			},
@@ -586,108 +584,7 @@ func TestGetHistogramVecFromGatherer(t *testing.T) {
 			vec.WithLabelValues("value1-1", "value2-1").Observe(4.5)
 			metricName := fmt.Sprintf("%s_%s_%s", HistogramOpts.Namespace, HistogramOpts.Subsystem, HistogramOpts.Name)
 			histogramVec, _ := GetHistogramVecFromGatherer(gather, metricName, tt.lvMap)
-			if diff := cmp.Diff(tt.wantVec, histogramVec, cmpopts.IgnoreFields(dto.Histogram{}, "state", "sizeCache", "unknownFields", "CreatedTimestamp"), cmpopts.IgnoreFields(dto.Bucket{}, "state", "sizeCache", "unknownFields")); diff != "" {
-				t.Errorf("Got unexpected HistogramVec (-want +got):\n%s", diff)
-			}
-		})
-	}
-}
-
-func TestGetCounterValuesFromGatherer(t *testing.T) {
-	namespace := "namespace"
-	subsystem := "subsystem"
-	name := "metric_test_name"
-	metricName := fmt.Sprintf("%s_%s_%s", namespace, subsystem, name)
-
-	tests := map[string]struct {
-		metricName string // Empty is replaced with valid name.
-		lvMap      map[string]string
-		labelName  string
-
-		wantCounterValues map[string]float64
-		wantErr           string
-	}{
-		"wrong-metric": {
-			metricName: "no-such-metric",
-			wantErr:    `metric "no-such-metric" not found`,
-		},
-
-		"none": {
-			metricName: metricName,
-			lvMap:      map[string]string{"no-such-label": "a"},
-
-			wantCounterValues: map[string]float64{},
-		},
-
-		"value1-0": {
-			metricName: metricName,
-			lvMap:      map[string]string{"label1": "value1-0"},
-			labelName:  "label2",
-
-			wantCounterValues: map[string]float64{"value2-0": 1.5, "value2-1": 2.5},
-		},
-
-		"value1-1": {
-			metricName: metricName,
-			lvMap:      map[string]string{"label1": "value1-1"},
-			labelName:  "label2",
-
-			wantCounterValues: map[string]float64{"value2-0": 3.5, "value2-1": 4.5},
-		},
-
-		"value1-1-value2-0-none": {
-			metricName: metricName,
-			lvMap:      map[string]string{"label1": "value1-1", "label2": "value2-0"},
-			labelName:  "none",
-
-			wantCounterValues: map[string]float64{},
-		},
-
-		"value1-0-value2-0-one": {
-			metricName: metricName,
-			lvMap:      map[string]string{"label1": "value1-0", "label2": "value2-0"},
-			labelName:  "label2",
-
-			wantCounterValues: map[string]float64{"value2-0": 1.5},
-		},
-	}
-	for name, tt := range tests {
-		t.Run(name, func(t *testing.T) {
-			// CounterVec has two labels defined.
-			labels := []string{"label1", "label2"}
-			counterOpts := &metrics.CounterOpts{
-				Namespace: "namespace",
-				Name:      "metric_test_name",
-				Subsystem: "subsystem",
-				Help:      "counter help message",
-			}
-			vec := metrics.NewCounterVec(counterOpts, labels)
-			// Use local registry
-			var registry = metrics.NewKubeRegistry()
-			var gather metrics.Gatherer = registry
-			registry.MustRegister(vec)
-			// Observe two metrics with same value for label1 but different value of label2.
-			vec.WithLabelValues("value1-0", "value2-0").Add(1.5)
-			vec.WithLabelValues("value1-0", "value2-1").Add(2.5)
-			vec.WithLabelValues("value1-1", "value2-0").Add(3.5)
-			vec.WithLabelValues("value1-1", "value2-1").Add(4.5)
-
-			// The check for empty metric apparently cannot be tested: registering
-			// a NewCounterVec with no values has the affect that it doesn't get
-			// returned, leading to "not found".
-
-			counterValues, err := GetCounterValuesFromGatherer(gather, tt.metricName, tt.lvMap, tt.labelName)
-			if err != nil {
-				if tt.wantErr != "" && !strings.Contains(err.Error(), tt.wantErr) {
-					t.Errorf("expected error %q, got instead: %v", tt.wantErr, err)
-				}
-				return
-			}
-			if tt.wantErr != "" {
-				t.Fatalf("expected error %q, got none", tt.wantErr)
-			}
-
-			if diff := cmp.Diff(tt.wantCounterValues, counterValues); diff != "" {
+			if diff := cmp.Diff(tt.wantVec, histogramVec); diff != "" {
 				t.Errorf("Got unexpected HistogramVec (-want +got):\n%s", diff)
 			}
 		})

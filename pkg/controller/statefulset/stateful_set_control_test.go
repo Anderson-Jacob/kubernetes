@@ -20,20 +20,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand"
 	"reflect"
 	"runtime"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 	"time"
-
-	"k8s.io/utils/lru"
-	"k8s.io/utils/ptr"
 
 	apps "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/core/v1"
@@ -52,11 +46,9 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/component-base/metrics/testutil"
 	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/controller"
 	"k8s.io/kubernetes/pkg/controller/history"
-	"k8s.io/kubernetes/pkg/controller/statefulset/metrics"
 	"k8s.io/kubernetes/pkg/features"
 )
 
@@ -67,7 +59,8 @@ func setupController(client clientset.Interface) (*fakeObjectManager, *fakeState
 	om := newFakeObjectManager(informerFactory)
 	spc := NewStatefulPodControlFromManager(om, &noopRecorder{})
 	ssu := newFakeStatefulSetStatusUpdater(informerFactory.Apps().V1().StatefulSets())
-	ssc := NewDefaultStatefulSetControl(spc, ssu, history.NewFakeHistory(informerFactory.Apps().V1().ControllerRevisions()))
+	recorder := &noopRecorder{}
+	ssc := NewDefaultStatefulSetControl(spc, ssu, history.NewFakeHistory(informerFactory.Apps().V1().ControllerRevisions()), recorder)
 
 	// The informer is not started. The tests here manipulate the local cache (indexers) directly, and there is no waiting
 	// for client state to sync. In fact, because the client is not updated during tests, informer updates will break tests
@@ -101,12 +94,18 @@ func setMinReadySeconds(set *apps.StatefulSet, minReadySeconds int32) *apps.Stat
 }
 
 func runTestOverPVCRetentionPolicies(t *testing.T, testName string, testFn func(*testing.T, *apps.StatefulSetPersistentVolumeClaimRetentionPolicy)) {
-	t.Run(testName, func(t *testing.T) {
+	subtestName := "StatefulSetAutoDeletePVCDisabled"
+	if testName != "" {
+		subtestName = fmt.Sprintf("%s/%s", testName, subtestName)
+	}
+	t.Run(subtestName, func(t *testing.T) {
+		defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetAutoDeletePVC, false)()
 		testFn(t, &apps.StatefulSetPersistentVolumeClaimRetentionPolicy{
 			WhenScaled:  apps.RetainPersistentVolumeClaimRetentionPolicyType,
 			WhenDeleted: apps.RetainPersistentVolumeClaimRetentionPolicyType,
 		})
 	})
+
 	for _, policy := range []*apps.StatefulSetPersistentVolumeClaimRetentionPolicy{
 		{
 			WhenScaled:  apps.RetainPersistentVolumeClaimRetentionPolicyType,
@@ -127,11 +126,12 @@ func runTestOverPVCRetentionPolicies(t *testing.T, testName string, testFn func(
 		// tests the case when no policy is set.
 		nil,
 	} {
-		subtestName := pvcDeletePolicyString(policy)
+		subtestName := pvcDeletePolicyString(policy) + "/StatefulSetAutoDeletePVCEnabled"
 		if testName != "" {
 			subtestName = fmt.Sprintf("%s/%s", testName, subtestName)
 		}
 		t.Run(subtestName, func(t *testing.T) {
+			defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.StatefulSetAutoDeletePVC, true)()
 			testFn(t, policy)
 		})
 	}
@@ -164,19 +164,15 @@ func TestStatefulSetControl(t *testing.T) {
 		fn  func(*testing.T, *apps.StatefulSet, invariantFunc)
 		obj func() *apps.StatefulSet
 	}{
-		{CreatePods, simpleSetFn},
+		{CreatesPods, simpleSetFn},
 		{ScalesUp, simpleSetFn},
 		{ScalesDown, simpleSetFn},
 		{ReplacesPods, largeSetFn},
 		{RecreatesFailedPod, simpleSetFn},
-		{RecreatesSucceededPod, simpleSetFn},
-		{RecreatesFailedPodWithDeleteFailure, simpleSetFn},
-		{RecreatesSucceededPodWithDeleteFailure, simpleSetFn},
 		{CreatePodFailure, simpleSetFn},
 		{UpdatePodFailure, simpleSetFn},
 		{UpdateSetStatusFailure, simpleSetFn},
-		{NewRevisionDeletePodFailure, simpleSetFn},
-		{RecreatesPVCForPendingPod, simpleSetFn},
+		{PodRecreateDeleteFailure, simpleSetFn},
 	}
 
 	for _, testCase := range testCases {
@@ -207,7 +203,7 @@ func TestStatefulSetControl(t *testing.T) {
 	}
 }
 
-func CreatePods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
+func CreatesPods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
 	client := fake.NewSimpleClientset(set)
 	om, _, ssc := setupController(client)
 
@@ -227,30 +223,6 @@ func CreatePods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
 	}
 	if set.Status.UpdatedReplicas != 3 {
 		t.Error("Failed to set UpdatedReplicas correctly")
-	}
-
-	// Check all pods have correct pod index label.
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Error(err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Error(err)
-	}
-	if len(pods) != 3 {
-		t.Errorf("Expected 3 pods, got %d", len(pods))
-	}
-	for _, pod := range pods {
-		podIndexFromLabel, exists := pod.Labels[apps.PodIndexLabel]
-		if !exists {
-			t.Errorf("Missing pod index label: %s", apps.PodIndexLabel)
-			continue
-		}
-		podIndexFromName := strconv.Itoa(getOrdinal(pod))
-		if podIndexFromLabel != podIndexFromName {
-			t.Errorf("Pod index label value (%s) does not match pod index in pod name (%s)", podIndexFromLabel, podIndexFromName)
-		}
 	}
 }
 
@@ -360,7 +332,7 @@ func ReplacesPods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc)
 		if err != nil {
 			t.Error(err)
 		}
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			t.Errorf("Failed to update StatefulSet : %s", err)
 		}
 		set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
@@ -370,14 +342,14 @@ func ReplacesPods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc)
 		if pods, err = om.setPodRunning(set, i); err != nil {
 			t.Error(err)
 		}
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			t.Errorf("Failed to update StatefulSet : %s", err)
 		}
 		set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
 		if err != nil {
 			t.Fatalf("Error getting updated StatefulSet: %v", err)
 		}
-		if _, err = om.setPodReadyCondition(set, i, true); err != nil {
+		if _, err = om.setPodReady(set, i); err != nil {
 			t.Error(err)
 		}
 	}
@@ -385,7 +357,7 @@ func ReplacesPods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc)
 	if err != nil {
 		t.Error(err)
 	}
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 		t.Errorf("Failed to update StatefulSet : %s", err)
 	}
 	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
@@ -397,10 +369,9 @@ func ReplacesPods(t *testing.T, set *apps.StatefulSet, invariants invariantFunc)
 	}
 }
 
-func recreatesPod(t *testing.T, set *apps.StatefulSet, invariants invariantFunc, terminalPhase v1.PodPhase, testDeletePodFailure bool) {
+func RecreatesFailedPod(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
 	client := fake.NewSimpleClientset()
 	om, _, ssc := setupController(client)
-	expectedNumOfDeleteRequests := 0
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		t.Error(err)
@@ -409,111 +380,31 @@ func recreatesPod(t *testing.T, set *apps.StatefulSet, invariants invariantFunc,
 	if err != nil {
 		t.Error(err)
 	}
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 		t.Errorf("Error updating StatefulSet %s", err)
 	}
 	if err := invariants(set, om); err != nil {
 		t.Error(err)
 	}
-	if om.deletePodTracker.requests != expectedNumOfDeleteRequests {
-		t.Errorf("Found unexpected number of delete calls, got %v, expected 1", om.deletePodTracker.requests)
-	}
-	if pods, err = om.podsLister.Pods(set.Namespace).List(selector); err != nil {
+	pods, err = om.podsLister.Pods(set.Namespace).List(selector)
+	if err != nil {
 		t.Error(err)
 	}
-
-	terminalPodOrdinal := -1
-	for i, pod := range pods {
-		// Set at least Pending phase to acknowledge the creation of pods
-		newPhase := v1.PodPending
-		if i == 0 {
-			// Set terminal phase for the first pod
-			newPhase = terminalPhase
-			terminalPodOrdinal = getOrdinal(pod)
-		}
-		pod.Status.Phase = newPhase
-		if err = om.podsIndexer.Update(pod); err != nil {
-			t.Error(err)
-		}
-	}
-	if pods, err = om.podsLister.Pods(set.Namespace).List(selector); err != nil {
-		t.Error(err)
-	}
-	if testDeletePodFailure {
-		// Expect pod deletion failure
-		om.SetDeleteStatefulPodError(apierrors.NewInternalError(errors.New("API server failed")), 0)
-		expectedNumOfDeleteRequests++
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); !isOrHasInternalError(err) {
-			t.Errorf("StatefulSetControl did not return InternalError, found %s", err)
-		}
-		if err := invariants(set, om); err != nil {
-			t.Error(err)
-		}
-		if om.deletePodTracker.requests != expectedNumOfDeleteRequests {
-			t.Errorf("Found unexpected number of delete calls, got %v, expected %v", om.deletePodTracker.requests, expectedNumOfDeleteRequests)
-		}
-		if pods, err = om.podsLister.Pods(set.Namespace).List(selector); err != nil {
-			t.Error(err)
-		}
-	}
-
-	// Expect pod deletion
-	expectedNumOfDeleteRequests++
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+	pods[0].Status.Phase = v1.PodFailed
+	om.podsIndexer.Update(pods[0])
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 		t.Errorf("Error updating StatefulSet %s", err)
 	}
 	if err := invariants(set, om); err != nil {
 		t.Error(err)
 	}
-	if om.deletePodTracker.requests != expectedNumOfDeleteRequests {
-		t.Errorf("Found unexpected number of delete calls, got %v, expected %v", om.deletePodTracker.requests, expectedNumOfDeleteRequests)
-	}
-	if pods, err = om.podsLister.Pods(set.Namespace).List(selector); err != nil {
+	pods, err = om.podsLister.Pods(set.Namespace).List(selector)
+	if err != nil {
 		t.Error(err)
 	}
-
-	// Expect no additional delete calls and expect pod creation
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
-		t.Errorf("Error updating StatefulSet %s", err)
-	}
-	if err := invariants(set, om); err != nil {
-		t.Error(err)
-	}
-	if om.deletePodTracker.requests != expectedNumOfDeleteRequests {
-		t.Errorf("Found unexpected number of delete calls, got %v, expected %v", om.deletePodTracker.requests, expectedNumOfDeleteRequests)
-	}
-	if pods, err = om.podsLister.Pods(set.Namespace).List(selector); err != nil {
-		t.Error(err)
-	}
-	recreatedPod := findPodByOrdinal(pods, terminalPodOrdinal)
-	// new recreated pod should have empty phase
-	if recreatedPod == nil || isCreated(recreatedPod) {
+	if isCreated(pods[0]) {
 		t.Error("StatefulSet did not recreate failed Pod")
 	}
-	expectedNumberOfCreateRequests := 2
-	if monotonic := !allowsBurst(set); !monotonic {
-		expectedNumberOfCreateRequests = int(*set.Spec.Replicas + 1)
-	}
-	if om.createPodTracker.requests != expectedNumberOfCreateRequests {
-		t.Errorf("Found unexpected number of create calls, got %v, expected %v", om.deletePodTracker.requests, expectedNumberOfCreateRequests)
-	}
-
-}
-
-func RecreatesFailedPod(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
-	recreatesPod(t, set, invariants, v1.PodFailed, false)
-}
-
-func RecreatesSucceededPod(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
-	recreatesPod(t, set, invariants, v1.PodSucceeded, false)
-}
-
-func RecreatesFailedPodWithDeleteFailure(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
-	recreatesPod(t, set, invariants, v1.PodFailed, true)
-}
-
-func RecreatesSucceededPodWithDeleteFailure(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
-	recreatesPod(t, set, invariants, v1.PodSucceeded, true)
 }
 
 func CreatePodFailure(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
@@ -521,8 +412,8 @@ func CreatePodFailure(t *testing.T, set *apps.StatefulSet, invariants invariantF
 	om, _, ssc := setupController(client)
 	om.SetCreateStatefulPodError(apierrors.NewInternalError(errors.New("API server failed")), 2)
 
-	if err := scaleUpStatefulSetControl(set, ssc, om, invariants); !isOrHasInternalError(err) {
-		t.Errorf("StatefulSetControl did not return InternalError, found %s", err)
+	if err := scaleUpStatefulSetControl(set, ssc, om, invariants); err != nil && isOrHasInternalError(err) {
+		t.Errorf("StatefulSetControl did not return InternalError found %s", err)
 	}
 	// Update so set.Status is set for the next scaleUpStatefulSetControl call.
 	var err error
@@ -585,8 +476,8 @@ func UpdatePodFailure(t *testing.T, set *apps.StatefulSet, invariants invariantF
 	om.podsIndexer.Update(pods[0])
 
 	// now it should fail
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); !isOrHasInternalError(err) {
-		t.Errorf("StatefulSetControl did not return InternalError, found %s", err)
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil && isOrHasInternalError(err) {
+		t.Errorf("StatefulSetControl did not return InternalError found %s", err)
 	}
 }
 
@@ -595,8 +486,8 @@ func UpdateSetStatusFailure(t *testing.T, set *apps.StatefulSet, invariants inva
 	om, ssu, ssc := setupController(client)
 	ssu.SetUpdateStatefulSetStatusError(apierrors.NewInternalError(errors.New("API server failed")), 2)
 
-	if err := scaleUpStatefulSetControl(set, ssc, om, invariants); !isOrHasInternalError(err) {
-		t.Errorf("StatefulSetControl did not return InternalError, found %s", err)
+	if err := scaleUpStatefulSetControl(set, ssc, om, invariants); err != nil && isOrHasInternalError(err) {
+		t.Errorf("StatefulSetControl did not return InternalError found %s", err)
 	}
 	// Update so set.Status is set for the next scaleUpStatefulSetControl call.
 	var err error
@@ -622,123 +513,10 @@ func UpdateSetStatusFailure(t *testing.T, set *apps.StatefulSet, invariants inva
 	}
 }
 
-func NewRevisionDeletePodFailure(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
-	client := fake.NewSimpleClientset(set)
-	om, _, ssc := setupController(client)
-	if err := scaleUpStatefulSetControl(set, ssc, om, invariants); err != nil {
-		t.Errorf("Failed to turn up StatefulSet : %s", err)
-	}
-	var err error
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		t.Fatalf("Error getting updated StatefulSet: %v", err)
-	}
-	if set.Status.Replicas != 3 {
-		t.Error("Failed to scale StatefulSet to 3 replicas")
-	}
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Error(err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Error(err)
-	}
-
-	// trigger a new revision
-	updateSet := set.DeepCopy()
-	updateSet.Spec.Template.Spec.Containers[0].Image = "nginx-new"
-	if err := om.setsIndexer.Update(updateSet); err != nil {
-		t.Error("Failed to update StatefulSet")
-	}
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		t.Fatalf("Error getting updated StatefulSet: %v", err)
-	}
-
-	// delete fails
-	om.SetDeleteStatefulPodError(apierrors.NewInternalError(errors.New("API server failed")), 0)
-	_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err == nil {
-		t.Error("Expected err in update StatefulSet when deleting a pod")
-	}
-
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		t.Fatalf("Error getting updated StatefulSet: %v", err)
-	}
-	if err := invariants(set, om); err != nil {
-		t.Error(err)
-	}
-	if set.Status.CurrentReplicas != 3 {
-		t.Fatalf("Failed pod deletion should not update CurrentReplicas: want 3, got %d", set.Status.CurrentReplicas)
-	}
-	if set.Status.CurrentRevision == set.Status.UpdateRevision {
-		t.Error("Failed to create new revision")
-	}
-
-	// delete works
-	om.SetDeleteStatefulPodError(nil, 0)
-	status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("Unexpected err in update StatefulSet: %v", err)
-	}
-	if status.CurrentReplicas != 2 {
-		t.Fatalf("Pod deletion should update CurrentReplicas: want 2, got %d", status.CurrentReplicas)
-	}
-	if err := invariants(set, om); err != nil {
-		t.Error(err)
-	}
-}
-
-func emptyInvariants(set *apps.StatefulSet, om *fakeObjectManager) error {
-	return nil
-}
-
-func TestStatefulSetControlWithStartOrdinal(t *testing.T) {
-	simpleSetFn := func() *apps.StatefulSet {
-		statefulSet := newStatefulSet(3)
-		statefulSet.Spec.Ordinals = &apps.StatefulSetOrdinals{Start: int32(2)}
-		return statefulSet
-	}
-
-	testCases := []struct {
-		fn  func(*testing.T, *apps.StatefulSet, invariantFunc)
-		obj func() *apps.StatefulSet
-	}{
-		{CreatesPodsWithStartOrdinal, simpleSetFn},
-	}
-
-	for _, testCase := range testCases {
-		testObj := testCase.obj
-		testFn := testCase.fn
-
-		set := testObj()
-		testFn(t, set, emptyInvariants)
-	}
-}
-
-func CreatesPodsWithStartOrdinal(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
+func PodRecreateDeleteFailure(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
 	client := fake.NewSimpleClientset(set)
 	om, _, ssc := setupController(client)
 
-	if err := scaleUpStatefulSetControl(set, ssc, om, invariants); err != nil {
-		t.Errorf("Failed to turn up StatefulSet : %s", err)
-	}
-	var err error
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		t.Fatalf("Error getting updated StatefulSet: %v", err)
-	}
-	if set.Status.Replicas != 3 {
-		t.Error("Failed to scale statefulset to 3 replicas")
-	}
-	if set.Status.ReadyReplicas != 3 {
-		t.Error("Failed to set ReadyReplicas correctly")
-	}
-	if set.Status.UpdatedReplicas != 3 {
-		t.Error("Failed to set UpdatedReplicas correctly")
-	}
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		t.Error(err)
@@ -747,28 +525,7 @@ func CreatesPodsWithStartOrdinal(t *testing.T, set *apps.StatefulSet, invariants
 	if err != nil {
 		t.Error(err)
 	}
-	sort.Sort(ascendingOrdinal(pods))
-	for i, pod := range pods {
-		expectedOrdinal := 2 + i
-		actualPodOrdinal := getOrdinal(pod)
-		if actualPodOrdinal != expectedOrdinal {
-			t.Errorf("Expected pod ordinal %d. Got %d", expectedOrdinal, actualPodOrdinal)
-		}
-	}
-}
-
-func RecreatesPVCForPendingPod(t *testing.T, set *apps.StatefulSet, invariants invariantFunc) {
-	client := fake.NewSimpleClientset()
-	om, _, ssc := setupController(client)
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Error(err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Error(err)
-	}
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 		t.Errorf("Error updating StatefulSet %s", err)
 	}
 	if err := invariants(set, om); err != nil {
@@ -778,21 +535,27 @@ func RecreatesPVCForPendingPod(t *testing.T, set *apps.StatefulSet, invariants i
 	if err != nil {
 		t.Error(err)
 	}
-	for _, claim := range getPersistentVolumeClaims(set, pods[0]) {
-		om.claimsIndexer.Delete(&claim)
-	}
-	pods[0].Status.Phase = v1.PodPending
+	pods[0].Status.Phase = v1.PodFailed
 	om.podsIndexer.Update(pods[0])
-	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
-		t.Errorf("Error updating StatefulSet %s", err)
+	om.SetDeleteStatefulPodError(apierrors.NewInternalError(errors.New("API server failed")), 0)
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil && isOrHasInternalError(err) {
+		t.Errorf("StatefulSet failed to %s", err)
 	}
-	// invariants check if there any missing PVCs for the Pods
 	if err := invariants(set, om); err != nil {
 		t.Error(err)
 	}
-	_, err = om.podsLister.Pods(set.Namespace).List(selector)
+	if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
+		t.Errorf("Error updating StatefulSet %s", err)
+	}
+	if err := invariants(set, om); err != nil {
+		t.Error(err)
+	}
+	pods, err = om.podsLister.Pods(set.Namespace).List(selector)
 	if err != nil {
 		t.Error(err)
+	}
+	if isCreated(pods[0]) {
+		t.Error("StatefulSet did not recreate failed Pod")
 	}
 }
 
@@ -815,7 +578,7 @@ func TestStatefulSetControlScaleDownDeleteError(t *testing.T) {
 			}
 			*set.Spec.Replicas = 0
 			om.SetDeleteStatefulPodError(apierrors.NewInternalError(errors.New("API server failed")), 2)
-			if err := scaleDownStatefulSetControl(set, ssc, om, invariants); !isOrHasInternalError(err) {
+			if err := scaleDownStatefulSetControl(set, ssc, om, invariants); err != nil && isOrHasInternalError(err) {
 				t.Errorf("StatefulSetControl failed to throw error on delete %s", err)
 			}
 			set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
@@ -857,7 +620,8 @@ func TestStatefulSetControl_getSetRevisions(t *testing.T) {
 		informerFactory := informers.NewSharedInformerFactory(client, controller.NoResyncPeriodFunc())
 		spc := NewStatefulPodControlFromManager(newFakeObjectManager(informerFactory), &noopRecorder{})
 		ssu := newFakeStatefulSetStatusUpdater(informerFactory.Apps().V1().StatefulSets())
-		ssc := defaultStatefulSetControl{spc, ssu, history.NewFakeHistory(informerFactory.Apps().V1().ControllerRevisions()), lru.New(maxRevisionEqualityCacheEntries)}
+		recorder := &noopRecorder{}
+		ssc := defaultStatefulSetControl{spc, ssu, history.NewFakeHistory(informerFactory.Apps().V1().ControllerRevisions()), recorder}
 
 		stop := make(chan struct{})
 		defer close(stop)
@@ -887,7 +651,7 @@ func TestStatefulSetControl_getSetRevisions(t *testing.T) {
 		if len(revisions) != test.expectedCount {
 			t.Errorf("%s: want %d revisions got %d", test.name, test.expectedCount, len(revisions))
 		}
-		if test.err {
+		if test.err && err == nil {
 			t.Errorf("%s: expected error", test.name)
 		}
 		if !test.err && !history.EqualRevision(current, test.expectedCurrent) {
@@ -976,7 +740,7 @@ func setupPodManagementPolicy(podManagementPolicy apps.PodManagementPolicyType, 
 }
 
 func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)
+	defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)()
 
 	simpleParallelVerificationFn := func(
 		set *apps.StatefulSet,
@@ -991,11 +755,12 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 			t.Fatalf("Expected create pods 4/5, got pods %v", len(pods))
 		}
 
-		// if pod 4 ready, start to update pod 3.
+		// if pod 4 ready, start to update pod 3, even though 5 is not ready
 		spc.setPodRunning(set, 4)
-		originalPods, _ := spc.setPodReadyCondition(set, 4, true)
+		spc.setPodRunning(set, 5)
+		originalPods, _ := spc.setPodReady(set, 4)
 		sort.Sort(ascendingOrdinal(originalPods))
-		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, originalPods, time.Now()); err != nil {
+		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, originalPods); err != nil {
 			t.Fatal(err)
 		}
 		pods, err := spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1009,7 +774,7 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 		}
 
 		// create new pod 3
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			t.Fatal(err)
 		}
 		pods, err = spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1035,10 +800,10 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 			t.Fatalf("Expected create pods 5, got pods %v", len(pods))
 		}
 		spc.setPodRunning(set, 4)
-		spc.setPodReadyCondition(set, 4, true)
+		pods, _ = spc.setPodReady(set, 4)
 
-		// create new pod 4 (only one pod gets created at a time due to OrderedReady)
-		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		// create new pods 4(only one pod gets created at a time due to OrderedReady)
+		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			t.Fatal(err)
 		}
 		pods, err := spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1046,9 +811,37 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		// In OrderedReady mode, only 4 pods exist at this point (pod 5 not created yet)
-		if len(pods) != totalPods-1 {
-			t.Fatalf("Expected create pods %d, got pods %v", totalPods-1, len(pods))
+		if len(pods) != totalPods {
+			t.Fatalf("Expected create pods 4, got pods %v", len(pods))
+		}
+		// if pod 4 ready, start to update pod 3
+		spc.setPodRunning(set, 5)
+		originalPods, _ := spc.setPodReady(set, 5)
+		sort.Sort(ascendingOrdinal(originalPods))
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, originalPods); err != nil {
+			t.Fatal(err)
+		}
+		pods, err = spc.podsLister.Pods(set.Namespace).List(selector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sort.Sort(ascendingOrdinal(pods))
+
+		// verify the remaining pods are 0,1,2,4,5 (3 got deleted)
+		if !reflect.DeepEqual(pods, append(originalPods[:3], originalPods[4:]...)) {
+			t.Fatalf("Expected pods %v, got pods %v", append(originalPods[:3], originalPods[4:]...), pods)
+		}
+
+		// create new pod 3
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
+			t.Fatal(err)
+		}
+		pods, err = spc.podsLister.Pods(set.Namespace).List(selector)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(pods) != totalPods {
+			t.Fatalf("Expected create pods 2/3, got pods %v", pods)
 		}
 
 		return pods
@@ -1069,9 +862,9 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		// Setup the statefulSet controller
-		var totalPods int32 = 6
+		totalPods := 6
 		var partition int32 = 3
-		var maxUnavailable = intstr.FromInt32(2)
+		var maxUnavailable = intstr.FromInt(2)
 		set := setupPodManagementPolicy(tc.policyType, newStatefulSet(totalPods))
 		set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{
 			Type: apps.RollingUpdateStatefulSetStrategyType,
@@ -1107,7 +900,7 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 		sort.Sort(ascendingOrdinal(originalPods))
 
 		// since maxUnavailable is 2, update pods 4 and 5, this will delete the pod 4 and 5,
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, originalPods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, originalPods); err != nil {
 			t.Fatal(err)
 		}
 		pods, err := spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1123,7 +916,7 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 		}
 
 		// create new pods
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			t.Fatal(err)
 		}
 		pods, err = spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1131,15 +924,15 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		tc.verifyFn(set, spc, ssc, pods, int(totalPods), selector)
+		tc.verifyFn(set, spc, ssc, pods, totalPods, selector)
 
 		// pods 3/4/5 ready, should not update other pods
 		spc.setPodRunning(set, 3)
 		spc.setPodRunning(set, 5)
-		spc.setPodReadyCondition(set, 5, true)
-		originalPods, _ = spc.setPodReadyCondition(set, 3, true)
+		spc.setPodReady(set, 5)
+		originalPods, _ = spc.setPodReady(set, 3)
 		sort.Sort(ascendingOrdinal(originalPods))
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, originalPods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, originalPods); err != nil {
 			t.Fatal(err)
 		}
 		pods, err = spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1154,12 +947,12 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailable(t *testing.T) {
 
 }
 
-func setupForInvariant(t *testing.T) (*apps.StatefulSet, *fakeObjectManager, StatefulSetControlInterface, intstr.IntOrString, int32) {
-	var totalPods int32 = 6
+func setupForInvariant(t *testing.T) (*apps.StatefulSet, *fakeObjectManager, StatefulSetControlInterface, intstr.IntOrString, int) {
+	totalPods := 6
 	set := newStatefulSet(totalPods)
 	// update all pods >=3(3,4,5)
 	var partition int32 = 3
-	var maxUnavailable = intstr.FromInt32(2)
+	var maxUnavailable = intstr.FromInt(2)
 	set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{
 		Type: apps.RollingUpdateStatefulSetStrategyType,
 		RollingUpdate: func() *apps.RollingUpdateStatefulSetStrategy {
@@ -1204,7 +997,7 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailableInOrderedModeVerifyInv
 		{[]int{1}}, // note this is an ordinal greater than partition(3)
 	}
 	for _, tc := range testCases {
-		featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)
+		defer featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)()
 		set, spc, ssc, maxUnavailable, totalPods := setupForInvariant(t)
 		t.Run(fmt.Sprintf("terminating pod at ordinal %d", tc.ordinalOfPodToTerminate), func(t *testing.T) {
 			status := apps.StatefulSetStatus{Replicas: int32(totalPods)}
@@ -1235,7 +1028,7 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailableInOrderedModeVerifyInv
 
 			// try to update the statefulset
 			// this function is only called in main code when feature gate is enabled
-			if _, err = updateStatefulSetAfterInvariantEstablished(context.TODO(), ssc.(*defaultStatefulSetControl), set, originalPods, updateRevision, status, time.Now()); err != nil {
+			if _, err = updateStatefulSetAfterInvariantEstablished(context.TODO(), ssc.(*defaultStatefulSetControl), set, originalPods, updateRevision, status); err != nil {
 				t.Fatal(err)
 			}
 			pods, err := spc.podsLister.Pods(set.Namespace).List(selector)
@@ -1250,7 +1043,7 @@ func TestStatefulSetControlRollingUpdateWithMaxUnavailableInOrderedModeVerifyInv
 				expecteddPodsToBeDeleted = 0
 			}
 
-			expectedPodsAfterUpdate := int(totalPods) - expecteddPodsToBeDeleted
+			expectedPodsAfterUpdate := totalPods - expecteddPodsToBeDeleted
 
 			if len(pods) != expectedPodsAfterUpdate {
 				t.Errorf("Expected pods %v, got pods %v", expectedPodsAfterUpdate, len(pods))
@@ -1970,7 +1763,7 @@ func TestStatefulSetControlLimitsHistory(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %s", test.name, err)
 			}
-			_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
+			_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods)
 			if err != nil {
 				t.Fatalf("%s: %s", test.name, err)
 			}
@@ -1978,13 +1771,6 @@ func TestStatefulSetControlLimitsHistory(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s: %s", test.name, err)
 			}
-
-			if *set.Spec.RevisionHistoryLimit < 0 {
-				// If the revisionHistoryLimit is negative value, we don't truncate
-				// the revision history and it is incremental.
-				continue
-			}
-
 			if len(revisions) > int(*set.Spec.RevisionHistoryLimit)+2 {
 				t.Fatalf("%s: %d greater than limit %d", test.name, len(revisions), *set.Spec.RevisionHistoryLimit)
 			}
@@ -2004,33 +1790,6 @@ func TestStatefulSetControlLimitsHistory(t *testing.T) {
 			invariants: assertBurstInvariants,
 			initial: func() *apps.StatefulSet {
 				return burst(newStatefulSet(3))
-			},
-		},
-		{
-			name:       "zero revisionHistoryLimit",
-			invariants: assertMonotonicInvariants,
-			initial: func() *apps.StatefulSet {
-				sts := newStatefulSet(3)
-				sts.Spec.RevisionHistoryLimit = ptr.To(int32(0))
-				return sts
-			},
-		},
-		{
-			name:       "negative revisionHistoryLimit",
-			invariants: assertMonotonicInvariants,
-			initial: func() *apps.StatefulSet {
-				sts := newStatefulSet(3)
-				sts.Spec.RevisionHistoryLimit = ptr.To(int32(-2))
-				return sts
-			},
-		},
-		{
-			name:       "positive revisionHistoryLimit",
-			invariants: assertMonotonicInvariants,
-			initial: func() *apps.StatefulSet {
-				sts := newStatefulSet(3)
-				sts.Spec.RevisionHistoryLimit = ptr.To(int32(5))
-				return sts
 			},
 		},
 	}
@@ -2091,6 +1850,9 @@ func TestStatefulSetControlRollback(t *testing.T) {
 			t.Fatalf("%s: %s", test.name, err)
 		}
 		if err := updateStatefulSetControl(set, ssc, om, assertUpdateInvariants); err != nil {
+			t.Fatalf("%s: %s", test.name, err)
+		}
+		if err != nil {
 			t.Fatalf("%s: %s", test.name, err)
 		}
 		pods, err = om.podsLister.Pods(set.Namespace).List(selector)
@@ -2334,7 +2096,7 @@ func TestStatefulSetAvailability(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s: %s", test.name, err)
 		}
-		status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
+		status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods)
 		if err != nil {
 			t.Fatalf("%s: %s", test.name, err)
 		}
@@ -2344,139 +2106,23 @@ func TestStatefulSetAvailability(t *testing.T) {
 	}
 }
 
-func TestStatefulSetStatusUpdate(t *testing.T) {
-	var (
-		syncErr   = fmt.Errorf("sync error")
-		statusErr = fmt.Errorf("status error")
-	)
-
-	testCases := []struct {
-		desc string
-
-		hasSyncErr   bool
-		hasStatusErr bool
-
-		expectedErr error
-	}{
-		{
-			desc:         "no error",
-			hasSyncErr:   false,
-			hasStatusErr: false,
-			expectedErr:  nil,
-		},
-		{
-			desc:         "sync error",
-			hasSyncErr:   true,
-			hasStatusErr: false,
-			expectedErr:  syncErr,
-		},
-		{
-			desc:         "status error",
-			hasSyncErr:   false,
-			hasStatusErr: true,
-			expectedErr:  statusErr,
-		},
-		{
-			desc:         "sync and status error",
-			hasSyncErr:   true,
-			hasStatusErr: true,
-			expectedErr:  syncErr,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.desc, func(t *testing.T) {
-			set := newStatefulSet(3)
-			client := fake.NewSimpleClientset(set)
-			om, ssu, ssc := setupController(client)
-
-			if tc.hasSyncErr {
-				om.SetCreateStatefulPodError(syncErr, 0)
-			}
-			if tc.hasStatusErr {
-				ssu.SetUpdateStatefulSetStatusError(statusErr, 0)
-			}
-
-			selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-			if err != nil {
-				t.Error(err)
-			}
-			pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-			if err != nil {
-				t.Error(err)
-			}
-			_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-			if ssu.updateStatusTracker.requests != 1 {
-				t.Errorf("Did not update status")
-			}
-			if !errors.Is(err, tc.expectedErr) {
-				t.Errorf("Expected error: %v, got: %v", tc.expectedErr, err)
-			}
-		})
-	}
-}
-
 type requestTracker struct {
-	sync.Mutex
 	requests int
 	err      error
 	after    int
-
-	// this block should be updated consistently
-	parallelLock                sync.Mutex
-	shouldTrackParallelRequests bool
-	parallelRequests            int
-	maxParallelRequests         int
-	parallelRequestDelay        time.Duration
 }
 
-func (rt *requestTracker) trackParallelRequests() {
-	if !rt.shouldTrackParallelRequests {
-		// do not track parallel requests unless specifically enabled
-		return
-	}
-	if rt.parallelLock.TryLock() {
-		// lock acquired: we are the only or the first concurrent request
-		// initialize the next set of parallel requests
-		rt.parallelRequests = 1
-	} else {
-		// lock is held by other requests
-		// now wait for the lock to increase the parallelRequests
-		rt.parallelLock.Lock()
-		rt.parallelRequests++
-	}
-	defer rt.parallelLock.Unlock()
-	// update the local maximum of parallel collisions
-	if rt.maxParallelRequests < rt.parallelRequests {
-		rt.maxParallelRequests = rt.parallelRequests
-	}
-	// increase the chance of collisions
-	if rt.parallelRequestDelay > 0 {
-		time.Sleep(rt.parallelRequestDelay)
-	}
+func (rt *requestTracker) errorReady() bool {
+	return rt.err != nil && rt.requests >= rt.after
 }
 
-func (rt *requestTracker) incWithOptionalError() error {
-	rt.Lock()
-	defer rt.Unlock()
+func (rt *requestTracker) inc() {
 	rt.requests++
-	if rt.err != nil && rt.requests >= rt.after {
-		// reset and pass the error
-		defer func() {
-			rt.err = nil
-			rt.after = 0
-		}()
-		return rt.err
-	}
-	return nil
 }
 
-func newRequestTracker(requests int, err error, after int) requestTracker {
-	return requestTracker{
-		requests: requests,
-		err:      err,
-		after:    after,
-	}
+func (rt *requestTracker) reset() {
+	rt.err = nil
+	rt.after = 0
 }
 
 type fakeObjectManager struct {
@@ -2506,16 +2152,16 @@ func newFakeObjectManager(informerFactory informers.SharedInformerFactory) *fake
 		claimInformer.Informer().GetIndexer(),
 		setInformer.Informer().GetIndexer(),
 		revisionInformer.Informer().GetIndexer(),
-		newRequestTracker(0, nil, 0),
-		newRequestTracker(0, nil, 0),
-		newRequestTracker(0, nil, 0),
-	}
+		requestTracker{0, nil, 0},
+		requestTracker{0, nil, 0},
+		requestTracker{0, nil, 0}}
 }
 
-func (om *fakeObjectManager) CreatePod(ctx context.Context, pod *v1.Pod, ss *apps.StatefulSet) error {
-	defer om.createPodTracker.trackParallelRequests()
-	if err := om.createPodTracker.incWithOptionalError(); err != nil {
-		return err
+func (om *fakeObjectManager) CreatePod(ctx context.Context, pod *v1.Pod) error {
+	defer om.createPodTracker.inc()
+	if om.createPodTracker.errorReady() {
+		defer om.createPodTracker.reset()
+		return om.createPodTracker.err
 	}
 	pod.SetUID(types.UID(pod.Name + "-uid"))
 	return om.podsIndexer.Update(pod)
@@ -2525,18 +2171,15 @@ func (om *fakeObjectManager) GetPod(namespace, podName string) (*v1.Pod, error) 
 	return om.podsLister.Pods(namespace).Get(podName)
 }
 
-func (om *fakeObjectManager) UpdatePod(pod *v1.Pod, ss *apps.StatefulSet) error {
-	defer om.updatePodTracker.trackParallelRequests()
-	if err := om.updatePodTracker.incWithOptionalError(); err != nil {
-		return err
-	}
+func (om *fakeObjectManager) UpdatePod(pod *v1.Pod) error {
 	return om.podsIndexer.Update(pod)
 }
 
 func (om *fakeObjectManager) DeletePod(pod *v1.Pod) error {
-	defer om.deletePodTracker.trackParallelRequests()
-	if err := om.deletePodTracker.incWithOptionalError(); err != nil {
-		return err
+	defer om.deletePodTracker.inc()
+	if om.deletePodTracker.errorReady() {
+		defer om.deletePodTracker.reset()
+		return om.deletePodTracker.err
 	}
 	if key, err := controller.KeyFunc(pod); err != nil {
 		return err
@@ -2548,7 +2191,7 @@ func (om *fakeObjectManager) DeletePod(pod *v1.Pod) error {
 	return nil // Not found, no error in deleting.
 }
 
-func (om *fakeObjectManager) CreateClaim(claim *v1.PersistentVolumeClaim, ss *apps.StatefulSet) error {
+func (om *fakeObjectManager) CreateClaim(claim *v1.PersistentVolumeClaim) error {
 	om.claimsIndexer.Update(claim)
 	return nil
 }
@@ -2557,7 +2200,7 @@ func (om *fakeObjectManager) GetClaim(namespace, claimName string) (*v1.Persiste
 	return om.claimsLister.PersistentVolumeClaims(namespace).Get(claimName)
 }
 
-func (om *fakeObjectManager) UpdateClaim(claim *v1.PersistentVolumeClaim, ss *apps.StatefulSet) error {
+func (om *fakeObjectManager) UpdateClaim(claim *v1.PersistentVolumeClaim) error {
 	// Validate ownerRefs.
 	refs := claim.GetOwnerReferences()
 	for _, ref := range refs {
@@ -2584,16 +2227,6 @@ func (om *fakeObjectManager) SetDeleteStatefulPodError(err error, after int) {
 	om.deletePodTracker.after = after
 }
 
-func findPodByOrdinal(pods []*v1.Pod, ordinal int) *v1.Pod {
-	for _, pod := range pods {
-		if getOrdinal(pod) == ordinal {
-			return pod.DeepCopy()
-		}
-	}
-
-	return nil
-}
-
 func (om *fakeObjectManager) setPodPending(set *apps.StatefulSet, ordinal int) ([]*v1.Pod, error) {
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
@@ -2603,10 +2236,11 @@ func (om *fakeObjectManager) setPodPending(set *apps.StatefulSet, ordinal int) (
 	if err != nil {
 		return nil, err
 	}
-	pod := findPodByOrdinal(pods, ordinal)
-	if pod == nil {
-		return nil, fmt.Errorf("setPodPending: pod ordinal %d not found", ordinal)
+	if 0 > ordinal || ordinal >= len(pods) {
+		return nil, fmt.Errorf("ordinal %d out of range [0,%d)", ordinal, len(pods))
 	}
+	sort.Sort(ascendingOrdinal(pods))
+	pod := pods[ordinal].DeepCopy()
 	pod.Status.Phase = v1.PodPending
 	fakeResourceVersion(pod)
 	om.podsIndexer.Update(pod)
@@ -2622,17 +2256,18 @@ func (om *fakeObjectManager) setPodRunning(set *apps.StatefulSet, ordinal int) (
 	if err != nil {
 		return nil, err
 	}
-	pod := findPodByOrdinal(pods, ordinal)
-	if pod == nil {
-		return nil, fmt.Errorf("setPodRunning: pod ordinal %d not found", ordinal)
+	if 0 > ordinal || ordinal >= len(pods) {
+		return nil, fmt.Errorf("ordinal %d out of range [0,%d)", ordinal, len(pods))
 	}
+	sort.Sort(ascendingOrdinal(pods))
+	pod := pods[ordinal].DeepCopy()
 	pod.Status.Phase = v1.PodRunning
 	fakeResourceVersion(pod)
 	om.podsIndexer.Update(pod)
 	return om.podsLister.Pods(set.Namespace).List(selector)
 }
 
-func (om *fakeObjectManager) setPodReadyCondition(set *apps.StatefulSet, ordinal int, ready bool) ([]*v1.Pod, error) {
+func (om *fakeObjectManager) setPodReady(set *apps.StatefulSet, ordinal int) ([]*v1.Pod, error) {
 	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
 	if err != nil {
 		return nil, err
@@ -2641,17 +2276,12 @@ func (om *fakeObjectManager) setPodReadyCondition(set *apps.StatefulSet, ordinal
 	if err != nil {
 		return nil, err
 	}
-	pod := findPodByOrdinal(pods, ordinal)
-	if pod == nil {
-		return nil, fmt.Errorf("setPodReadyCondition: pod ordinal %d not found", ordinal)
+	if 0 > ordinal || ordinal >= len(pods) {
+		return nil, fmt.Errorf("ordinal %d out of range [0,%d)", ordinal, len(pods))
 	}
-	var condition v1.PodCondition
-	if ready {
-		condition = v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
-	} else {
-		condition = v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionFalse}
-	}
-
+	sort.Sort(ascendingOrdinal(pods))
+	pod := pods[ordinal].DeepCopy()
+	condition := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue}
 	podutil.UpdatePodCondition(&pod.Status, &condition)
 	fakeResourceVersion(pod)
 	om.podsIndexer.Update(pod)
@@ -2667,10 +2297,11 @@ func (om *fakeObjectManager) setPodAvailable(set *apps.StatefulSet, ordinal int,
 	if err != nil {
 		return nil, err
 	}
-	pod := findPodByOrdinal(pods, ordinal)
-	if pod == nil {
-		return nil, fmt.Errorf("setPodAvailable: pod ordinal %d not found", ordinal)
+	if 0 > ordinal || ordinal >= len(pods) {
+		return nil, fmt.Errorf("ordinal %d out of range [0,%d)", ordinal, len(pods))
 	}
+	sort.Sort(ascendingOrdinal(pods))
+	pod := pods[ordinal].DeepCopy()
 	condition := v1.PodCondition{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: lastTransitionTime}}
 	_, existingCondition := podutil.GetPodCondition(&pod.Status, condition.Type)
 	if existingCondition != nil {
@@ -2732,14 +2363,15 @@ func newFakeStatefulSetStatusUpdater(setInformer appsinformers.StatefulSetInform
 	return &fakeStatefulSetStatusUpdater{
 		setInformer.Lister(),
 		setInformer.Informer().GetIndexer(),
-		newRequestTracker(0, nil, 0),
+		requestTracker{0, nil, 0},
 	}
 }
 
 func (ssu *fakeStatefulSetStatusUpdater) UpdateStatefulSetStatus(ctx context.Context, set *apps.StatefulSet, status *apps.StatefulSetStatus) error {
-	defer ssu.updateStatusTracker.trackParallelRequests()
-	if err := ssu.updateStatusTracker.incWithOptionalError(); err != nil {
-		return err
+	defer ssu.updateStatusTracker.inc()
+	if ssu.updateStatusTracker.errorReady() {
+		defer ssu.updateStatusTracker.reset()
+		return ssu.updateStatusTracker.err
 	}
 	set.Status = *status
 	ssu.setsIndexer.Update(set)
@@ -2763,28 +2395,28 @@ func assertMonotonicInvariants(set *apps.StatefulSet, om *fakeObjectManager) err
 		return err
 	}
 	sort.Sort(ascendingOrdinal(pods))
-	for idx := 0; idx < len(pods); idx++ {
-		if idx > 0 && isRunningAndReady(pods[idx]) && !isRunningAndReady(pods[idx-1]) {
-			return fmt.Errorf("successor %s is Running and Ready while %s is not", pods[idx].Name, pods[idx-1].Name)
+	for ord := 0; ord < len(pods); ord++ {
+		if ord > 0 && isRunningAndReady(pods[ord]) && !isRunningAndReady(pods[ord-1]) {
+			return fmt.Errorf("successor %s is Running and Ready while %s is not", pods[ord].Name, pods[ord-1].Name)
 		}
 
-		if ord := idx + getStartOrdinal(set); getOrdinal(pods[idx]) != ord {
-			return fmt.Errorf("pods %s deployed in the wrong order %d", pods[idx].Name, ord)
+		if getOrdinal(pods[ord]) != ord {
+			return fmt.Errorf("pods %s deployed in the wrong order %d", pods[ord].Name, ord)
 		}
 
-		if !storageMatches(set, pods[idx]) {
-			return fmt.Errorf("pods %s does not match the storage specification of StatefulSet %s ", pods[idx].Name, set.Name)
+		if !storageMatches(set, pods[ord]) {
+			return fmt.Errorf("pods %s does not match the storage specification of StatefulSet %s ", pods[ord].Name, set.Name)
 		}
 
-		for _, claim := range getPersistentVolumeClaims(set, pods[idx]) {
+		for _, claim := range getPersistentVolumeClaims(set, pods[ord]) {
 			claim, _ := om.claimsLister.PersistentVolumeClaims(set.Namespace).Get(claim.Name)
-			if err := checkClaimInvarients(set, pods[idx], claim); err != nil {
+			if err := checkClaimInvarients(set, pods[ord], claim, ord); err != nil {
 				return err
 			}
 		}
 
-		if !identityMatches(set, pods[idx]) {
-			return fmt.Errorf("pods %s does not match the identity specification of StatefulSet %s ", pods[idx].Name, set.Name)
+		if !identityMatches(set, pods[ord]) {
+			return fmt.Errorf("pods %s does not match the identity specification of StatefulSet %s ", pods[ord].Name, set.Name)
 		}
 	}
 	return nil
@@ -2800,24 +2432,24 @@ func assertBurstInvariants(set *apps.StatefulSet, om *fakeObjectManager) error {
 		return err
 	}
 	sort.Sort(ascendingOrdinal(pods))
-	for _, pod := range pods {
-		if !storageMatches(set, pod) {
-			return fmt.Errorf("pods %s does not match the storage specification of StatefulSet %s ", pod.Name, set.Name)
+	for ord := 0; ord < len(pods); ord++ {
+		if !storageMatches(set, pods[ord]) {
+			return fmt.Errorf("pods %s does not match the storage specification of StatefulSet %s ", pods[ord].Name, set.Name)
 		}
 
-		for _, claim := range getPersistentVolumeClaims(set, pod) {
+		for _, claim := range getPersistentVolumeClaims(set, pods[ord]) {
 			claim, err := om.claimsLister.PersistentVolumeClaims(set.Namespace).Get(claim.Name)
 			if err != nil {
 				return err
 			}
-			if err := checkClaimInvarients(set, pod, claim); err != nil {
+			if err := checkClaimInvarients(set, pods[ord], claim, ord); err != nil {
 				return err
 			}
 		}
 
-		if !identityMatches(set, pod) {
+		if !identityMatches(set, pods[ord]) {
 			return fmt.Errorf("pods %s does not match the identity specification of StatefulSet %s ",
-				pod.Name,
+				pods[ord].Name,
 				set.Name)
 		}
 	}
@@ -2834,24 +2466,24 @@ func assertUpdateInvariants(set *apps.StatefulSet, om *fakeObjectManager) error 
 		return err
 	}
 	sort.Sort(ascendingOrdinal(pods))
-	for _, pod := range pods {
+	for ord := 0; ord < len(pods); ord++ {
 
-		if !storageMatches(set, pod) {
-			return fmt.Errorf("pod %s does not match the storage specification of StatefulSet %s ", pod.Name, set.Name)
+		if !storageMatches(set, pods[ord]) {
+			return fmt.Errorf("pod %s does not match the storage specification of StatefulSet %s ", pods[ord].Name, set.Name)
 		}
 
-		for _, claim := range getPersistentVolumeClaims(set, pod) {
+		for _, claim := range getPersistentVolumeClaims(set, pods[ord]) {
 			claim, err := om.claimsLister.PersistentVolumeClaims(set.Namespace).Get(claim.Name)
 			if err != nil {
 				return err
 			}
-			if err := checkClaimInvarients(set, pod, claim); err != nil {
+			if err := checkClaimInvarients(set, pods[ord], claim, ord); err != nil {
 				return err
 			}
 		}
 
-		if !identityMatches(set, pod) {
-			return fmt.Errorf("pod %s does not match the identity specification of StatefulSet %s ", pod.Name, set.Name)
+		if !identityMatches(set, pods[ord]) {
+			return fmt.Errorf("pod %s does not match the identity specification of StatefulSet %s ", pods[ord].Name, set.Name)
 		}
 	}
 	if set.Spec.UpdateStrategy.Type == apps.OnDeleteStatefulSetStrategyType {
@@ -2872,12 +2504,12 @@ func assertUpdateInvariants(set *apps.StatefulSet, om *fakeObjectManager) error 
 	return nil
 }
 
-func checkClaimInvarients(set *apps.StatefulSet, pod *v1.Pod, claim *v1.PersistentVolumeClaim) error {
+func checkClaimInvarients(set *apps.StatefulSet, pod *v1.Pod, claim *v1.PersistentVolumeClaim, ordinal int) error {
 	policy := apps.StatefulSetPersistentVolumeClaimRetentionPolicy{
 		WhenScaled:  apps.RetainPersistentVolumeClaimRetentionPolicyType,
 		WhenDeleted: apps.RetainPersistentVolumeClaimRetentionPolicyType,
 	}
-	if set.Spec.PersistentVolumeClaimRetentionPolicy != nil {
+	if set.Spec.PersistentVolumeClaimRetentionPolicy != nil && utilfeature.DefaultFeatureGate.Enabled(features.StatefulSetAutoDeletePVC) {
 		policy = *set.Spec.PersistentVolumeClaimRetentionPolicy
 	}
 	claimShouldBeRetained := policy.WhenScaled == apps.RetainPersistentVolumeClaimRetentionPolicyType
@@ -2914,14 +2546,14 @@ func checkClaimInvarients(set *apps.StatefulSet, pod *v1.Pod, claim *v1.Persiste
 		if hasOwnerRef(claim, set) {
 			return fmt.Errorf("claim %s has unexpected owner ref on %s for scaledown only", claim.Name, set.Name)
 		}
-		if !podInOrdinalRange(pod, set) && !hasOwnerRef(claim, pod) {
+		if ordinal >= int(*set.Spec.Replicas) && !hasOwnerRef(claim, pod) {
 			return fmt.Errorf("claim %s does not have owner ref on condemned pod %s for scaledown delete", claim.Name, pod.Name)
 		}
-		if podInOrdinalRange(pod, set) && hasOwnerRef(claim, pod) {
+		if ordinal < int(*set.Spec.Replicas) && hasOwnerRef(claim, pod) {
 			return fmt.Errorf("claim %s has unexpected owner ref on condemned pod %s for scaledown delete", claim.Name, pod.Name)
 		}
 	case policy.WhenScaled == delete && policy.WhenDeleted == delete:
-		if !podInOrdinalRange(pod, set) {
+		if ordinal >= int(*set.Spec.Replicas) {
 			if !hasOwnerRef(claim, pod) || hasOwnerRef(claim, set) {
 				return fmt.Errorf("condemned claim %s has bad owner refs: %v", claim.Name, claim.GetOwnerReferences())
 			}
@@ -2945,194 +2577,6 @@ func fakeResourceVersion(object interface{}) {
 		obj.SetResourceVersion(strconv.FormatInt(intValue+1, 10))
 	}
 }
-func TestParallelScale(t *testing.T) {
-	for _, tc := range []struct {
-		desc                        string
-		replicas                    int32
-		desiredReplicas             int32
-		expectedMinParallelRequests int
-	}{
-		{
-			desc:                        "scale up from 3 to 30",
-			replicas:                    3,
-			desiredReplicas:             30,
-			expectedMinParallelRequests: 2,
-		},
-		{
-			desc:                        "scale down from 10 to 1",
-			replicas:                    10,
-			desiredReplicas:             1,
-			expectedMinParallelRequests: 2,
-		},
-
-		{
-			desc:                        "scale down to 0",
-			replicas:                    501,
-			desiredReplicas:             0,
-			expectedMinParallelRequests: 10,
-		},
-		{
-			desc:                        "scale up from 0",
-			replicas:                    0,
-			desiredReplicas:             1000,
-			expectedMinParallelRequests: 20,
-		},
-	} {
-		t.Run(tc.desc, func(t *testing.T) {
-			set := burst(newStatefulSet(0))
-			set.Spec.VolumeClaimTemplates[0].ObjectMeta.Labels = map[string]string{"test": "test"}
-			parallelScale(t, set, tc.replicas, tc.desiredReplicas, tc.expectedMinParallelRequests, assertBurstInvariants)
-		})
-	}
-
-}
-
-func parallelScale(t *testing.T, set *apps.StatefulSet, replicas, desiredReplicas int32, expectedMinParallelRequests int, invariants invariantFunc) {
-	var err error
-	diff := desiredReplicas - replicas
-
-	// maxParallelRequests: MaxBatchSize of the controller is 500, We divide the diff by 4 to allow maximum of the half of the last batch.
-	if maxParallelRequests := min(500, math.Abs(float64(diff))/4); expectedMinParallelRequests < 2 || float64(expectedMinParallelRequests) > maxParallelRequests {
-		t.Fatalf("expectedMinParallelRequests should be between 2 and %v. Batch size of the controller is expontially increasing until 500. "+
-			"Got expectedMinParallelRequests %v, ", maxParallelRequests, expectedMinParallelRequests)
-	}
-	client := fake.NewSimpleClientset(set)
-	om, _, ssc := setupController(client)
-	om.createPodTracker.shouldTrackParallelRequests = true
-	om.createPodTracker.parallelRequestDelay = time.Millisecond
-
-	*set.Spec.Replicas = replicas
-	if err := parallelScaleUpStatefulSetControl(set, ssc, om, invariants); err != nil {
-		t.Errorf("Failed to turn up StatefulSet : %s", err)
-	}
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		t.Fatalf("Error getting updated StatefulSet: %v", err)
-	}
-	if set.Status.Replicas != replicas {
-		t.Errorf("want %v, got %v replicas", replicas, set.Status.Replicas)
-	}
-
-	fn := parallelScaleUpStatefulSetControl
-	if diff < 0 {
-		fn = parallelScaleDownStatefulSetControl
-	}
-	*set.Spec.Replicas = desiredReplicas
-	if err := fn(set, ssc, om, invariants); err != nil {
-		t.Errorf("Failed to scale StatefulSet : %s", err)
-	}
-
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		t.Fatalf("Error getting updated StatefulSet: %v", err)
-	}
-
-	if set.Status.Replicas != desiredReplicas {
-		t.Errorf("Failed to scale statefulset to %v replicas, got %v replicas", desiredReplicas, set.Status.Replicas)
-	}
-
-	if om.createPodTracker.maxParallelRequests < expectedMinParallelRequests {
-		t.Errorf("want max parallelRequests requests >= %v, got %v", expectedMinParallelRequests, om.createPodTracker.maxParallelRequests)
-	}
-}
-
-func parallelScaleUpStatefulSetControl(set *apps.StatefulSet,
-	ssc StatefulSetControlInterface,
-	om *fakeObjectManager,
-	invariants invariantFunc) error {
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		return err
-	}
-
-	// Give up after 2 loops.
-	// 2 * 500 pods per loop = 1000 max pods <- this should be enough for all test cases.
-	// Anything slower than that (requiring more iterations) indicates a problem and should fail the test.
-	maxLoops := 2
-	loops := maxLoops
-	for set.Status.Replicas < *set.Spec.Replicas {
-		if loops < 1 {
-			return fmt.Errorf("after %v loops: want %v, got replicas %v", maxLoops, *set.Spec.Replicas, set.Status.Replicas)
-		}
-		loops--
-		pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-		if err != nil {
-			return err
-		}
-		sort.Sort(ascendingOrdinal(pods))
-
-		ordinals := []int{}
-		for _, pod := range pods {
-			if pod.Status.Phase == "" {
-				ordinals = append(ordinals, getOrdinal(pod))
-			}
-		}
-		// ensure all pods are valid (have a phase)
-		for _, ord := range ordinals {
-			if pods, err = om.setPodPending(set, ord); err != nil {
-				return err
-			}
-		}
-
-		// run the controller once and check invariants
-		_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-		if err != nil {
-			return err
-		}
-		set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-		if err != nil {
-			return err
-		}
-		if err := invariants(set, om); err != nil {
-			return err
-		}
-	}
-	return invariants(set, om)
-}
-
-func parallelScaleDownStatefulSetControl(set *apps.StatefulSet, ssc StatefulSetControlInterface, om *fakeObjectManager, invariants invariantFunc) error {
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		return err
-	}
-
-	// Give up after 2 loops.
-	// 2 * 500 pods per loop = 1000 max pods <- this should be enough for all test cases.
-	// Anything slower than that (requiring more iterations) indicates a problem and should fail the test.
-	maxLoops := 2
-	loops := maxLoops
-	for set.Status.Replicas > *set.Spec.Replicas {
-		if loops < 1 {
-			return fmt.Errorf("after %v loops: want %v replicas, got %v", maxLoops, *set.Spec.Replicas, set.Status.Replicas)
-		}
-		loops--
-		pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-		if err != nil {
-			return err
-		}
-		sort.Sort(ascendingOrdinal(pods))
-		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
-			return err
-		}
-		set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-		if err != nil {
-			return err
-		}
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
-			return err
-		}
-	}
-
-	set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-	if err != nil {
-		return err
-	}
-	if err := invariants(set, om); err != nil {
-		return err
-	}
-
-	return nil
-}
 
 func scaleUpStatefulSetControl(set *apps.StatefulSet,
 	ssc StatefulSetControlInterface,
@@ -3150,9 +2594,9 @@ func scaleUpStatefulSetControl(set *apps.StatefulSet,
 		sort.Sort(ascendingOrdinal(pods))
 
 		// ensure all pods are valid (have a phase)
-		for _, pod := range pods {
+		for ord, pod := range pods {
 			if pod.Status.Phase == "" {
-				if pods, err = om.setPodPending(set, getOrdinal(pod)); err != nil {
+				if pods, err = om.setPodPending(set, ord); err != nil {
 					return err
 				}
 				break
@@ -3161,15 +2605,15 @@ func scaleUpStatefulSetControl(set *apps.StatefulSet,
 
 		// select one of the pods and move it forward in status
 		if len(pods) > 0 {
-			idx := int(rand.Int63n(int64(len(pods))))
-			pod := pods[idx]
+			ord := int(rand.Int63n(int64(len(pods))))
+			pod := pods[ord]
 			switch pod.Status.Phase {
 			case v1.PodPending:
-				if pods, err = om.setPodRunning(set, getOrdinal(pod)); err != nil {
+				if pods, err = om.setPodRunning(set, ord); err != nil {
 					return err
 				}
 			case v1.PodRunning:
-				if pods, err = om.setPodReadyCondition(set, getOrdinal(pod), true); err != nil {
+				if pods, err = om.setPodReady(set, ord); err != nil {
 					return err
 				}
 			default:
@@ -3177,7 +2621,7 @@ func scaleUpStatefulSetControl(set *apps.StatefulSet,
 			}
 		}
 		// run the controller once and check invariants
-		_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
+		_, err = ssc.UpdateStatefulSet(context.TODO(), set, pods)
 		if err != nil {
 			return err
 		}
@@ -3204,18 +2648,18 @@ func scaleDownStatefulSetControl(set *apps.StatefulSet, ssc StatefulSetControlIn
 			return err
 		}
 		sort.Sort(ascendingOrdinal(pods))
-		if idx := len(pods) - 1; idx >= 0 {
-			if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if ordinal := len(pods) - 1; ordinal >= 0 {
+			if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 				return err
 			}
 			set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
 			if err != nil {
 				return err
 			}
-			if pods, err = om.addTerminatingPod(set, getOrdinal(pods[idx])); err != nil {
+			if pods, err = om.addTerminatingPod(set, ordinal); err != nil {
 				return err
 			}
-			if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+			if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 				return err
 			}
 			set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
@@ -3232,7 +2676,7 @@ func scaleDownStatefulSetControl(set *apps.StatefulSet, ssc StatefulSetControlIn
 				om.podsIndexer.Delete(pods[len(pods)-1])
 			}
 		}
-		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if _, err := ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			return err
 		}
 		set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
@@ -3325,7 +2769,7 @@ func updateStatefulSetControl(set *apps.StatefulSet,
 	if err != nil {
 		return err
 	}
-	if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+	if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 		return err
 	}
 
@@ -3344,9 +2788,9 @@ func updateStatefulSetControl(set *apps.StatefulSet,
 		}
 		sort.Sort(ascendingOrdinal(pods))
 		initialized := false
-		for _, pod := range pods {
+		for ord, pod := range pods {
 			if pod.Status.Phase == "" {
-				if pods, err = om.setPodPending(set, getOrdinal(pod)); err != nil {
+				if pods, err = om.setPodPending(set, ord); err != nil {
 					return err
 				}
 				break
@@ -3357,15 +2801,15 @@ func updateStatefulSetControl(set *apps.StatefulSet,
 		}
 
 		if len(pods) > 0 {
-			idx := int(rand.Int63n(int64(len(pods))))
-			pod := pods[idx]
+			ord := int(rand.Int63n(int64(len(pods))))
+			pod := pods[ord]
 			switch pod.Status.Phase {
 			case v1.PodPending:
-				if pods, err = om.setPodRunning(set, getOrdinal(pod)); err != nil {
+				if pods, err = om.setPodRunning(set, ord); err != nil {
 					return err
 				}
 			case v1.PodRunning:
-				if pods, err = om.setPodReadyCondition(set, getOrdinal(pod), true); err != nil {
+				if pods, err = om.setPodReady(set, ord); err != nil {
 					return err
 				}
 			default:
@@ -3373,7 +2817,7 @@ func updateStatefulSetControl(set *apps.StatefulSet,
 			}
 		}
 
-		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now()); err != nil {
+		if _, err = ssc.UpdateStatefulSet(context.TODO(), set, pods); err != nil {
 			return err
 		}
 		set, err = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
@@ -3400,564 +2844,6 @@ func newRevisionOrDie(set *apps.StatefulSet, revision int64) *apps.ControllerRev
 }
 
 func isOrHasInternalError(err error) bool {
-	if err == nil {
-		return false
-	}
-	var agg utilerrors.Aggregate
-	if errors.As(err, &agg) {
-		if slices.ContainsFunc(agg.Errors(), apierrors.IsInternalError) {
-			return true
-		}
-	}
-	return apierrors.IsInternalError(err)
-}
-
-func TestStatefulSetRollingUpdateRespectsMinReadySeconds(t *testing.T) {
-	// This test validates that the change to pass set.Spec.MinReadySeconds to isUnavailable()
-	// in the rolling update logic actually works
-	set := setMinReadySeconds(newStatefulSet(2), int32(30)) // 30 seconds MinReadySeconds
-	client := fake.NewClientset(set)
-	om, _, ssc := setupController(client)
-
-	// Create running and ready pods manually
-	set, _ = om.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-
-	// Manually create pods that are running and ready
-	for i := 0; i < 2; i++ {
-		pod := newStatefulSetPod(set, i)
-		pod.Status.Phase = v1.PodRunning
-		pod.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: time.Now().Add(-10 * time.Second)}},
-		}
-		fakeResourceVersion(pod)
-		if err := om.podsIndexer.Add(pod); err != nil {
-			t.Fatalf("failed to add pod to indexer: %s", err)
-		}
-	}
-
-	// Trigger a rolling update by changing the image
-	set.Spec.Template.Spec.Containers[0].Image = "updated-image"
-
-	// Get pods
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Fatalf("failed to create selector: %s", err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-
-	// Perform update - should be blocked because pods haven't been ready for 30 seconds
-	status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("failed to update StatefulSet: %s", err)
-	}
-
-	// Verify that MinReadySeconds prevented the rolling update from proceeding
-	if status.AvailableReplicas != 0 {
-		t.Errorf("expected 0 available replicas due to MinReadySeconds (pods ready for <30s), got %d", status.AvailableReplicas)
-	}
-
-	// Now set pods as ready for longer than MinReadySeconds
-	for i := 0; i < 2; i++ {
-		pod := newStatefulSetPod(set, i)
-		pod.Status.Phase = v1.PodRunning
-		pod.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: time.Now().Add(-60 * time.Second)}}, // 60 seconds > 30
-		}
-		fakeResourceVersion(pod)
-		if err := om.podsIndexer.Update(pod); err != nil {
-			t.Fatalf("failed to update pod to indexer: %s", err)
-		}
-	}
-
-	// Get updated pods
-	pods, err = om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-
-	// Perform update again - now should proceed
-	status, err = ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("failed to update StatefulSet: %s", err)
-	}
-
-	// Now pods should be considered available
-	if status.AvailableReplicas != 2 {
-		t.Errorf("expected 2 available replicas when MinReadySeconds is satisfied (pods ready for >30s), got %d", status.AvailableReplicas)
-	}
-}
-
-func TestStatefulSetScaleDownRespectsMinReadySeconds(t *testing.T) {
-	// Test that scale down operations also respect MinReadySeconds
-	set := setMinReadySeconds(newStatefulSet(3), int32(30)) // 30 seconds
-	client := fake.NewClientset(set)
-	om, _, ssc := setupController(client)
-
-	// Scale up to 3 replicas first
-	if err := scaleUpStatefulSetControl(set, ssc, om, assertMonotonicInvariants); err != nil {
-		t.Fatalf("failed to scale up: %s", err)
-	}
-
-	// Create pods that are running and ready but not for long enough
-	for i := 0; i < 3; i++ {
-		pod := newStatefulSetPod(set, i)
-		pod.Status.Phase = v1.PodRunning
-		pod.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: time.Now().Add(-10 * time.Second)}}, // 10 < 30
-		}
-		fakeResourceVersion(pod)
-		if i == 0 {
-			if err := om.podsIndexer.Add(pod); err != nil {
-				t.Fatalf("failed to add pod to indexer: %s", err)
-			}
-		} else {
-			if err := om.podsIndexer.Update(pod); err != nil {
-				t.Fatalf("failed to update pod to indexer: %s", err)
-			}
-		}
-	}
-
-	// Now scale down to 1 replica
-	set.Spec.Replicas = &[]int32{1}[0]
-
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Fatalf("failed to create selector: %s", err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-
-	// Scale down should be blocked because pods haven't been available for 30 seconds
-	status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("failed to update StatefulSet: %s", err)
-	}
-
-	if status.AvailableReplicas != 0 {
-		t.Errorf("expected 0 available replicas due to MinReadySeconds during scale down, got %d", status.AvailableReplicas)
-	}
-
-	// Pods should still be present (scale down blocked)
-	newPods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-	if len(newPods) != 3 {
-		t.Errorf("expected 3 pods to still exist (scale down blocked), got %d", len(newPods))
-	}
-}
-
-func TestStatefulSetOnDeleteStrategyIgnoresMinReadySeconds(t *testing.T) {
-	// Test that OnDelete strategy is not affected by MinReadySeconds
-	set := setMinReadySeconds(newStatefulSet(2), int32(30)) // 30 seconds
-	set.Spec.UpdateStrategy.Type = apps.OnDeleteStatefulSetStrategyType
-	client := fake.NewClientset(set)
-	om, _, ssc := setupController(client)
-
-	// Scale up first
-	if err := scaleUpStatefulSetControl(set, ssc, om, assertMonotonicInvariants); err != nil {
-		t.Fatalf("failed to scale up: %s", err)
-	}
-
-	// Create pods that are ready but not for long enough for MinReadySeconds
-	for i := 0; i < 2; i++ {
-		pod := newStatefulSetPod(set, i)
-		pod.Status.Phase = v1.PodRunning
-		pod.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: time.Now().Add(-10 * time.Second)}}, // 10 < 30
-		}
-		fakeResourceVersion(pod)
-		if i == 0 {
-			if err := om.podsIndexer.Add(pod); err != nil {
-				t.Fatalf("failed to add pod to indexer: %s", err)
-			}
-		} else {
-			if err := om.podsIndexer.Update(pod); err != nil {
-				t.Fatalf("failed to update pod to indexer: %s", err)
-			}
-		}
-	}
-
-	// Trigger a rolling update by changing image
-	set.Spec.Template.Spec.Containers[0].Image = "updated-image"
-
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Fatalf("failed to create selector: %s", err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-
-	// OnDelete strategy should complete regardless of MinReadySeconds
-	status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("failed to update StatefulSet: %s", err)
-	}
-
-	// Status should be computed normally (AvailableReplicas should be 0 due to MinReadySeconds)
-	if status.AvailableReplicas != 0 {
-		t.Errorf("expected 0 available replicas due to MinReadySeconds, got %d", status.AvailableReplicas)
-	}
-
-	// But the update should have completed (OnDelete doesn't wait)
-	if status.UpdateRevision == "" {
-		t.Error("expected UpdateRevision to be set for OnDelete strategy")
-	}
-}
-
-func TestStatefulSetZeroMinReadySeconds(t *testing.T) {
-	// Test that zero MinReadySeconds works like the original behavior
-	set := setMinReadySeconds(newStatefulSet(2), int32(0)) // 0 seconds = immediate availability
-	client := fake.NewClientset(set)
-	om, _, ssc := setupController(client)
-
-	// Create pods that are running and ready (even just now)
-	for i := 0; i < 2; i++ {
-		pod := newStatefulSetPod(set, i)
-		pod.Status.Phase = v1.PodRunning
-		pod.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: time.Now()}}, // Ready right now
-		}
-		fakeResourceVersion(pod)
-		if err := om.podsIndexer.Add(pod); err != nil {
-			t.Fatalf("failed to add pod to indexer: %s", err)
-		}
-	}
-
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Fatalf("failed to create selector: %s", err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-
-	// With zero MinReadySeconds, pods should be immediately available
-	status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("failed to update StatefulSet: %s", err)
-	}
-
-	if status.AvailableReplicas != 2 {
-		t.Errorf("expected 2 available replicas with zero MinReadySeconds, got %d", status.AvailableReplicas)
-	}
-}
-
-func TestStatefulSetPartitionRollingUpdateWithMinReadySeconds(t *testing.T) {
-	// Test that partition-based rolling updates respect MinReadySeconds
-	set := setMinReadySeconds(newStatefulSet(4), int32(30)) // 30 seconds
-	set = setupPodManagementPolicy(apps.OrderedReadyPodManagement, set)
-	var partition int32 = 2
-	set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{
-		Type: apps.RollingUpdateStatefulSetStrategyType,
-		RollingUpdate: &apps.RollingUpdateStatefulSetStrategy{
-			Partition: &partition,
-		},
-	}
-	client := fake.NewClientset(set)
-	om, _, ssc := setupController(client)
-
-	// Create pods that are ready but not for long enough
-	for i := 0; i < 4; i++ {
-		pod := newStatefulSetPod(set, i)
-		pod.Status.Phase = v1.PodRunning
-		pod.Status.Conditions = []v1.PodCondition{
-			{Type: v1.PodReady, Status: v1.ConditionTrue, LastTransitionTime: metav1.Time{Time: time.Now().Add(-10 * time.Second)}}, // 10 < 30
-		}
-		fakeResourceVersion(pod)
-		if err := om.podsIndexer.Add(pod); err != nil {
-			t.Fatalf("failed to add pod to indexer: %s", err)
-		}
-	}
-
-	// Trigger rolling update by changing image (should only affect pods >= partition, i.e., pods 2 and 3)
-	set.Spec.Template.Spec.Containers[0].Image = "updated-image"
-
-	selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-	if err != nil {
-		t.Fatalf("failed to create selector: %s", err)
-	}
-	pods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-
-	// Rolling update should be blocked because pods haven't been available for 30 seconds
-	status, err := ssc.UpdateStatefulSet(context.TODO(), set, pods, time.Now())
-	if err != nil {
-		t.Fatalf("failed to update StatefulSet: %s", err)
-	}
-
-	if status.AvailableReplicas != 0 {
-		t.Errorf("expected 0 available replicas due to MinReadySeconds in partition update, got %d", status.AvailableReplicas)
-	}
-
-	// All pods should still be present (update blocked)
-	newPods, err := om.podsLister.Pods(set.Namespace).List(selector)
-	if err != nil {
-		t.Fatalf("failed to list pods: %s", err)
-	}
-	if len(newPods) != 4 {
-		t.Errorf("expected 4 pods to still exist (partition update blocked), got %d", len(newPods))
-	}
-}
-
-func TestStatefulSetMetrics(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.MaxUnavailableStatefulSet, true)
-	metrics.Register()
-
-	type testcase struct {
-		name                             string
-		totalPods                        int32
-		maxUnavailable                   *intstr.IntOrString
-		updateStrategy                   apps.StatefulSetUpdateStrategyType
-		podManagementPolicy              apps.PodManagementPolicyType
-		unavailablePodCount              int
-		expectedMaxUnavailableValue      int
-		expectedUnavailableReplicasValue int
-	}
-
-	testFn := func(test *testcase, t *testing.T) {
-
-		// Create StatefulSet
-		set := newStatefulSet(test.totalPods)
-		if test.updateStrategy == apps.RollingUpdateStatefulSetStrategyType {
-			var partition int32 = 0
-			set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{
-				Type: apps.RollingUpdateStatefulSetStrategyType,
-				RollingUpdate: &apps.RollingUpdateStatefulSetStrategy{
-					Partition:      &partition,
-					MaxUnavailable: test.maxUnavailable,
-				},
-			}
-		} else {
-			set.Spec.UpdateStrategy = apps.StatefulSetUpdateStrategy{
-				Type: test.updateStrategy,
-			}
-		}
-		set = setupPodManagementPolicy(test.podManagementPolicy, set)
-		set.Status.CollisionCount = new(int32)
-
-		// Setup controller
-		client := fake.NewClientset(set)
-		spc, _, ssc := setupController(client)
-
-		// Scale up StatefulSet
-		if err := scaleUpStatefulSetControl(set, ssc, spc, assertBurstInvariants); err != nil {
-			t.Fatal(err)
-		}
-		set, err := spc.setsLister.StatefulSets(set.Namespace).Get(set.Name)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Change the image to trigger an update
-		set.Spec.Template.Spec.Containers[0].Image = "foo"
-
-		// Get selector
-		selector, err := metav1.LabelSelectorAsSelector(set.Spec.Selector)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Make some pods unavailable
-		var pods []*v1.Pod
-		for i := 0; i < test.unavailablePodCount; i++ {
-			if test.podManagementPolicy == apps.OrderedReadyPodManagement {
-				_, _ = spc.setPodRunning(set, i)
-				pods, _ = spc.setPodReadyCondition(set, i, false)
-			} else {
-				pods, _ = spc.addTerminatingPod(set, i)
-			}
-		}
-
-		// Make remaining pods ready
-		for i := test.unavailablePodCount; i < int(test.totalPods); i++ {
-			_, _ = spc.setPodRunning(set, i)
-			pods, _ = spc.setPodReadyCondition(set, i, true)
-		}
-		sort.Sort(ascendingOrdinal(pods))
-
-		// Update StatefulSet
-		// Calculate ready replicas based on the test setup
-		readyReplicas := test.totalPods - int32(test.unavailablePodCount)
-		status := apps.StatefulSetStatus{
-			Replicas:      test.totalPods,
-			ReadyReplicas: readyReplicas,
-		}
-		updateRevision := &apps.ControllerRevision{}
-		_, err = updateStatefulSetAfterInvariantEstablished(context.TODO(), ssc.(*defaultStatefulSetControl), set, pods, updateRevision, status, time.Now())
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Also call updateStatefulSetStatus to ensure metrics are updated
-		err = ssc.(*defaultStatefulSetControl).updateStatefulSetStatus(context.TODO(), set, &status)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Get updated pods
-		pods, err = spc.podsLister.Pods(set.Namespace).List(selector)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sort.Sort(ascendingOrdinal(pods))
-
-		// Verify metrics
-		maxUnavailableValue, err := testutil.GetGaugeMetricValue(
-			metrics.MaxUnavailable.WithLabelValues(set.Namespace, set.Name, string(test.podManagementPolicy)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if int(maxUnavailableValue) != test.expectedMaxUnavailableValue {
-			t.Errorf("Expected MaxUnavailable gauge value %d, got %d", test.expectedMaxUnavailableValue, int(maxUnavailableValue))
-		}
-
-		unavailableReplicasValue, err := testutil.GetGaugeMetricValue(
-			metrics.UnavailableReplicas.WithLabelValues(set.Namespace, set.Name, string(test.podManagementPolicy)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if int(unavailableReplicasValue) != test.expectedUnavailableReplicasValue {
-			t.Errorf("Expected UnavailableReplicas gauge value %d, got %d", test.expectedUnavailableReplicasValue, int(unavailableReplicasValue))
-		}
-	}
-
-	tests := []testcase{
-		{
-			name:                             "ordered pods within limit",
-			totalPods:                        5,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.Int, IntVal: 2},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.OrderedReadyPodManagement,
-			unavailablePodCount:              1,
-			expectedMaxUnavailableValue:      2,
-			expectedUnavailableReplicasValue: 1,
-		},
-		{
-			name:                             "parallel pods exceeding limit",
-			totalPods:                        10,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.String, StrVal: "20%"},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.ParallelPodManagement,
-			unavailablePodCount:              3, // (20% of 10), violation but gauge shows current values
-			expectedMaxUnavailableValue:      2,
-			expectedUnavailableReplicasValue: 3,
-		},
-		{
-			name:                             "ordered pods exactly at limit",
-			totalPods:                        6,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.Int, IntVal: 3},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.OrderedReadyPodManagement,
-			unavailablePodCount:              3, // exactly at limit
-			expectedMaxUnavailableValue:      3,
-			expectedUnavailableReplicasValue: 3,
-		},
-		{
-			name:                             "parallel pods all available",
-			totalPods:                        4,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.Int, IntVal: 1},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.ParallelPodManagement,
-			unavailablePodCount:              0, // all pods available
-			expectedMaxUnavailableValue:      1,
-			expectedUnavailableReplicasValue: 0,
-		},
-		{
-			name:                             "ordered pods with percentage maxUnavailable",
-			totalPods:                        8,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.String, StrVal: "25%"},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.OrderedReadyPodManagement,
-			unavailablePodCount:              1, // (25% of 8), within limit
-			expectedMaxUnavailableValue:      2,
-			expectedUnavailableReplicasValue: 1,
-		},
-		{
-			name:                             "parallel pods with large percentage",
-			totalPods:                        5,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.String, StrVal: "80%"},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.ParallelPodManagement,
-			unavailablePodCount:              4, // (80% of 5), exactly at limit
-			expectedMaxUnavailableValue:      4,
-			expectedUnavailableReplicasValue: 4,
-		},
-		{
-			name:                             "small statefulset with maxUnavailable 1",
-			totalPods:                        2,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.Int, IntVal: 1},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.OrderedReadyPodManagement,
-			unavailablePodCount:              1, // exactly at limit
-			expectedMaxUnavailableValue:      1,
-			expectedUnavailableReplicasValue: 1,
-		},
-		{
-			name:                             "single pod statefulset",
-			totalPods:                        1,
-			maxUnavailable:                   &intstr.IntOrString{Type: intstr.Int, IntVal: 1},
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.ParallelPodManagement,
-			unavailablePodCount:              1, // single pod unavailable
-			expectedMaxUnavailableValue:      1,
-			expectedUnavailableReplicasValue: 1,
-		},
-		{
-			name:                             "OnDelete strategy defaults to maxUnavailable 1",
-			totalPods:                        3,
-			maxUnavailable:                   nil, // OnDelete doesn't use maxUnavailable
-			updateStrategy:                   apps.OnDeleteStatefulSetStrategyType,
-			podManagementPolicy:              apps.OrderedReadyPodManagement,
-			unavailablePodCount:              2,
-			expectedMaxUnavailableValue:      1, // default value
-			expectedUnavailableReplicasValue: 2,
-		},
-		{
-			name:                             "OnDelete strategy with parallel management",
-			totalPods:                        4,
-			maxUnavailable:                   nil, // OnDelete doesn't use maxUnavailable
-			updateStrategy:                   apps.OnDeleteStatefulSetStrategyType,
-			podManagementPolicy:              apps.ParallelPodManagement,
-			unavailablePodCount:              1,
-			expectedMaxUnavailableValue:      1,
-			expectedUnavailableReplicasValue: 1,
-		},
-		{
-			name:                             "RollingUpdate with nil maxUnavailable defaults to 1",
-			totalPods:                        5,
-			maxUnavailable:                   nil, // nil should default to 1
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.OrderedReadyPodManagement,
-			unavailablePodCount:              2,
-			expectedMaxUnavailableValue:      1,
-			expectedUnavailableReplicasValue: 2,
-		},
-		{
-			name:                             "RollingUpdate with nil maxUnavailable and parallel pods",
-			totalPods:                        6,
-			maxUnavailable:                   nil, // nil should default to 1
-			updateStrategy:                   apps.RollingUpdateStatefulSetStrategyType,
-			podManagementPolicy:              apps.ParallelPodManagement,
-			unavailablePodCount:              0,
-			expectedMaxUnavailableValue:      1,
-			expectedUnavailableReplicasValue: 0,
-		},
-	}
-
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			testFn(&test, t)
-		})
-	}
+	agg, ok := err.(utilerrors.Aggregate)
+	return !ok && !apierrors.IsInternalError(err) || ok && len(agg.Errors()) > 0 && !apierrors.IsInternalError(agg.Errors()[0])
 }

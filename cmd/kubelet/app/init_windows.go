@@ -1,4 +1,5 @@
 //go:build windows
+// +build windows
 
 /*
 Copyright 2018 The Kubernetes Authors.
@@ -19,12 +20,11 @@ limitations under the License.
 package app
 
 import (
-	"context"
 	"fmt"
 	"unsafe"
 
+	"github.com/pkg/errors"
 	"golang.org/x/sys/windows"
-
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/windows/service"
 )
@@ -57,7 +57,7 @@ func getPriorityValue(priorityClassName string) uint32 {
 func createWindowsJobObject(pc uint32) (windows.Handle, error) {
 	job, err := windows.CreateJobObject(nil, nil)
 	if err != nil {
-		return windows.InvalidHandle, fmt.Errorf("windows.CreateJobObject failed: %w", err)
+		return windows.InvalidHandle, errors.Wrap(err, "windows.CreateJobObject failed")
 	}
 	limitInfo := windows.JOBOBJECT_BASIC_LIMIT_INFORMATION{
 		LimitFlags:    windows.JOB_OBJECT_LIMIT_PRIORITY_CLASS,
@@ -68,29 +68,28 @@ func createWindowsJobObject(pc uint32) (windows.Handle, error) {
 		windows.JobObjectBasicLimitInformation,
 		uintptr(unsafe.Pointer(&limitInfo)),
 		uint32(unsafe.Sizeof(limitInfo))); err != nil {
-		return windows.InvalidHandle, fmt.Errorf("windows.SetInformationJobObject failed: %w", err)
+		return windows.InvalidHandle, errors.Wrap(err, "windows.SetInformationJobObject failed")
 	}
 	return job, nil
 }
 
-func initForOS(ctx context.Context, windowsService bool, windowsPriorityClass string) error {
-	logger := klog.FromContext(ctx)
+func initForOS(windowsService bool, windowsPriorityClass string) error {
 	priority := getPriorityValue(windowsPriorityClass)
 	if priority == 0 {
 		return fmt.Errorf("unknown priority class %s, valid ones are available at "+
 			"https://docs.microsoft.com/en-us/windows/win32/procthread/scheduling-priorities", windowsPriorityClass)
 	}
-	logger.Info("Creating a Windows job object and adding kubelet process to it", "windowsPriorityClass", windowsPriorityClass)
+	klog.InfoS("Creating a Windows job object and adding kubelet process to it", "windowsPriorityClass", windowsPriorityClass)
 	job, err := createWindowsJobObject(priority)
 	if err != nil {
 		return err
 	}
 	if err := windows.AssignProcessToJobObject(job, windows.CurrentProcess()); err != nil {
-		return fmt.Errorf("windows.AssignProcessToJobObject failed: %w", err)
+		return errors.Wrap(err, "windows.AssignProcessToJobObject failed")
 	}
 
 	if windowsService {
-		return service.InitServiceWithShutdown(serviceName)
+		return service.InitService(serviceName)
 	}
 	return nil
 }

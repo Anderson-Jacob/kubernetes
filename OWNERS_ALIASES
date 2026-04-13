@@ -1,12 +1,4 @@
 aliases:
-  sig-api-machinery-approvers:
-    - deads2k
-    - jpbetz
-    - sttts
-  sig-api-machinery-reviewers:
-    - deads2k
-    - jpbetz
-    - sttts
   # Note: sig-architecture-approvers has approval on root files (including go.mod/go.sum) until https://github.com/kubernetes/test-infra/pull/21398 is resolved.
   # People with approve rights via this alias should defer dependency update PRs to dep-approvers.
   sig-architecture-approvers:
@@ -18,6 +10,8 @@ aliases:
     - sttts
     - tallclair
   sig-auth-audit-reviewers:
+    - hzxuzhonghu
+    - lavalamp
     - sttts
     - tallclair
   sig-auth-authenticators-approvers:
@@ -28,11 +22,11 @@ aliases:
   sig-auth-authenticators-reviewers:
     - deads2k
     - enj
+    - lavalamp
     - liggitt
     - mikedanese
     - sttts
     - wojtek-t
-    - aramase
   sig-auth-authorizers-approvers:
     - deads2k
     - liggitt
@@ -41,30 +35,39 @@ aliases:
     - deads2k
     - dims
     - enj
+    - lavalamp
+    - liggitt
+    - mikedanese
+    - ncdc
+    - smarterclayton
+    - sttts
+    - thockin
+    - wojtek-t
+  sig-auth-certificates-approvers:
+    - liggitt
+    - mikedanese
+    - smarterclayton
+  sig-auth-certificates-reviewers:
+    - caesarxuchao
+    - deads2k
+    - dims
+    - enj
+    - lavalamp
     - liggitt
     - mikedanese
     - smarterclayton
     - sttts
     - thockin
     - wojtek-t
-  # - emeritus
-  # - ncdc
-  sig-auth-certificates-approvers:
-    - liggitt
-    - mikedanese
-    - smarterclayton
-  sig-auth-certificates-reviewers:
-    - deads2k
-    - dims
-    - enj
-    - liggitt
-    - mikedanese
   sig-auth-encryption-at-rest-approvers:
     - smarterclayton
     - enj
   sig-auth-encryption-at-rest-reviewers:
-    - aramase
     - enj
+    - lavalamp
+    - liggitt
+    - smarterclayton
+    - wojtek-t
   sig-auth-node-isolation-approvers:
     - deads2k
     - liggitt
@@ -86,7 +89,6 @@ aliases:
     - krmayankk
   sig-auth-serviceaccounts-approvers:
     - deads2k
-    - enj
     - liggitt
     - mikedanese
   sig-auth-serviceaccounts-reviewers:
@@ -97,99 +99,80 @@ aliases:
   # SIG Release
   release-engineering-approvers:
     - cpanato # SIG Technical Lead / RelEng subproject owner / Release Manager
-    - jeremyrickard # SIG Chair / RelEng subproject owner / Release Manager
+    - jeremyrickard # SIG Technical Lead / RelEng subproject owner
     - justaugustus # SIG Chair / RelEng subproject owner / Release Manager
     - puerco # SIG Technical Lead / RelEng subproject owner / Release Manager
     - saschagrunert # SIG Chair / RelEng subproject owner / Release Manager
-    - Verolop # SIG Technical Lead / RelEng subproject owner / Release Manager
-    - xmudrii # RelEng subproject lead / Release Manager
   release-managers:
     - cpanato
-    - jeremyrickard
     - justaugustus
     - palnabarun
     - puerco
     - saschagrunert
     - Verolop
     - xmudrii
-  release-team-subproject-leads:
-    - gracenng # Release Team subproject lead
-    - katcosgrove # Release Team subproject lead
   build-image-approvers:
     - BenTheElder
     - cblecker
     - cpanato # SIG Technical Lead / RelEng subproject owner / Release Manager
     - dims
-    - jeremyrickard # SIG Chair / RelEng subproject owner / Release Manager
     - justaugustus # SIG Chair / RelEng subproject owner / Release Manager
     - palnabarun # Release Manager
     - puerco # SIG Technical Lead / RelEng subproject owner / Release Manager
     - saschagrunert # SIG Chair / RelEng subproject owner / Release Manager
-    - Verolop # SIG Technical Lead / RelEng subproject owner / Release Manager
-    - xmudrii # RelEng subproject lead / Release Manager
+    - Verolop # Release Manager
+    - xmudrii # Release Manager
   build-image-reviewers:
     - BenTheElder
     - cblecker
     - cpanato # SIG Technical Lead / RelEng subproject owner / Release Manager
     - dims
-    - jeremyrickard # SIG Chair / RelEng subproject owner / Release Manager
+    - jeremyrickard # SIG Technical Lead / RelEng subproject owner
     #- justaugustus # SIG Chair / RelEng subproject owner / Release Manager - approvals only
     - palnabarun # Release Manager
     - puerco # SIG Technical Lead / RelEng subproject owner / Release Manager
     - saschagrunert # SIG Chair / RelEng subproject owner / Release Manager
-    - Verolop # SIG Technical Lead / RelEng subproject owner / Release Manager
-    - xmudrii # RelEng subproject lead / Release Manager
+    - Verolop # Release Manager
+    - xmudrii # Release Manager
   sig-storage-approvers:
-    - gnufied
-    - jsafrane
-    - msau42
     - saad-ali
     - thockin
+    - jsafrane
+    - gnufied
+    - msau42
     - xing-yang
   # emeritus:
   # - rootfs
   sig-storage-reviewers:
-    - carlory
-    - gnufied
-    - humblec
     - jsafrane
     - jingxu97
-    - mattcary
-    - mauriciopoppe
     - msau42
-    - saikat-royc
-    - sunnylovestiramisu
+    - gnufied
+    - verult
+    - humblec
     - xing-yang
+    - chrishenzie
+    - Jiawei0227
+    - mattcary
+    - saikat-royc
   # emeritus:
-  # - chrishenzie
   # - davidz627
-  # - Jiawei0227
   # - rootfs
-  # - verult
+
   sig-scheduling-maintainers:
-    - ahg-g
-    - dom4ha
+    - alculquicondor
     - Huang-Wei
-    - kerthcet
-    - macsko
-    - sanposhiho
+    - ahg-g
+    - damemi
   # emeritus:
-  # - alculquicondor
-  # - damemi
   # - bsalamat
   # - k82cn
   # - ravisantoshgudimetla
   # - wojtek-t
   sig-scheduling:
-    - ania-borowiec
-    - AxeZhan
-    - damemi
+    - chendave
     - denkensk
-    - dom4ha
-    - macsko
     - sanposhiho
-    - tosi3k
-    - utam0k
     - kerthcet
   # emeritus:
   # - adtac
@@ -198,41 +181,44 @@ aliases:
   # - hex108
   # - resouer
   # - wgliang
-  # - chendave
 
   sig-cli-maintainers:
     - ardaguclu
     - apelisse
     - brianpursley
+    - deads2k
     - eddiezane
+    - KnVerey
+    - pwittrock
     - seans3
     - soltysh
   # emeritus:
   # - adohe
   # - brendandburns
-  # - deads2k
   # - droot
   # - janetkuo
   # - mengqiy
   # - monopole
   # - smarterclayton
-  # - KnVerey
-  # - pwittrock
   sig-cli-reviewers:
     - ardaguclu
     - brianpursley
     - eddiezane
-    - mpuckett159
+    - KnVerey
     - seans3
     - soltysh
   sig-testing-reviewers:
-    - aojea
     - bentheelder
     - cblecker
+    - spiffxp
     - dims
-    - pohly
-  # emeritus:
-  # - spiffxp
+  sig-testing-approvers:
+    - bentheelder
+    - cblecker
+    - spiffxp
+    # emeritus
+    # - ixdy
+    # - krzyzacy
   sig-node-approvers:
     - Random-Liu
     - dchen1107
@@ -241,26 +227,15 @@ aliases:
     - sjenning
     - mrunalp
     - klueska
-    - SergeyKanzhelev
-    - tallclair
   # emeretus:
   # - dashpole
   # - vishh
-  sig-node-cri-approvers:
-    - msau42
-    - smarterclayton
-    - thockin
-    - saschagrunert
-    - haircommander
-    - mikebrow
   sig-node-reviewers:
     - Random-Liu
     - dchen1107
     - derekwaynecarr
     - dims
-    - endocrimes
     - feiskyer
-    - HirazawaUi
     - mtaufen
     - sjenning
     - wzshiming
@@ -273,117 +248,98 @@ aliases:
     - SergeyKanzhelev
     - bobbypage
     - pacoxu
-    - bart0sh
-    - saschagrunert
-    - haircommander
-    - tzneal
-    - rphillips
-    - kannon92
-    - ffromani
-    - tallclair
-    - natasha41575
+  sig-network-driver-approvers:
+    - dcbw
+    - freehan
   sig-network-approvers:
+    - andrewsykim
     - aojea
     - bowei
+    - caseydavenport
     - danwinship
+    - dcbw
+    - freehan
+    - khenidak
+    - mrhohn
     - robscott
     - thockin
-  # emeritus:
-  # - andrewsykim
-  # - caseydavenport
-  # - dcbw
-  # - freehan
-  # - khenidak
-  # - mrhohn
   sig-network-reviewers:
-    - adrianmoisey
+    - andrewsykim
     - aojea
-    - aroradaman
     - bowei
+    - caseydavenport
     - danwinship
+    - dcbw
+    - freehan
+    - khenidak
+    - mrhohn
     - robscott
     - thockin
-    - tnqn
   sig-apps-approvers:
     - kow3ns
     - janetkuo
     - soltysh
     - smarterclayton
-    - atiratree
   sig-apps-reviewers:
-    - atiratree
     - janetkuo
     - kow3ns
-    - krmayankk
-    - mimowo
     - mortent
     - smarterclayton
     - soltysh
+    - krmayankk
+    - alculquicondor
   # sig-apps-emeritus:
   # - tnozicka
 
   sig-autoscaling-maintainers:
-    - adrianmoisey
-    - gjtempleton
-    - jackfrancis
-    - towca
-  # emeritus
-  # - maciekpytel
-  # - mwielgus
-  # - raywainman
+    - bskiba
+    - MaciekPytel
+    - mwielgus
   sig-instrumentation-approvers:
+    - logicalhan
     - dashpole
+    - ehashman
     - RainbowMango
     - serathius
     - dgrisonnet
-    - rexagod
-    - richabanker
+  sig-instrumentation-reviewers:
+    - dashpole
+    - ehashman
+    - s-urbaniak
+    - coffeepac
+    - logicalhan
+    - RainbowMango
+    - serathius
+    - dgrisonnet
     - pohly
   # sig-instrumentation-emeritus
   # - brancz
   # - DirectXMan12
-  # - ehashman
-  # - logicalhan
-  sig-instrumentation-reviewers:
-    - dashpole
-    - s-urbaniak
-    - coffeepac
-    - RainbowMango
-    - serathius
-    - dgrisonnet
-    - pohly
-    - mengjiao-liu
-    - nmn3m
-    - rexagod
-    - richabanker
+
   api-approvers:
-    - deads2k
-    - msau42
+    - lavalamp
     - smarterclayton
     - thockin
     - liggitt
   # subsets of api-approvers by sig area to help focus approval requests to those with domain knowledge
   sig-api-machinery-api-approvers:
-    - deads2k
+    - lavalamp
     - liggitt
     - smarterclayton
   sig-apps-api-approvers:
-    - deads2k
+    - lavalamp
     - liggitt
     - smarterclayton
   sig-auth-api-approvers:
-    - deads2k
     - liggitt
     - smarterclayton
   sig-cli-api-approvers:
-    - deads2k
     - liggitt
     - smarterclayton
   sig-cloud-provider-api-approvers:
     - liggitt
     - thockin
   sig-cluster-lifecycle-api-approvers:
-    - deads2k
     - liggitt
     - smarterclayton
   sig-cluster-lifecycle-leads:
@@ -395,11 +351,15 @@ aliases:
     - smarterclayton
     - thockin
   sig-network-api-reviewers:
-    - aojea
+    - andrewsykim
+    - caseydavenport
     - danwinship
     - thockin
+  sig-node-api-approvers:
+    - smarterclayton
+    - thockin
   sig-scheduling-api-approvers:
-    - msau42
+    - lavalamp
     - smarterclayton
     - thockin
   sig-security-approvers:
@@ -410,7 +370,6 @@ aliases:
     - tabbysable
   sig-storage-api-approvers:
     - liggitt
-    - msau42
     - thockin
   sig-windows-api-approvers:
     - smarterclayton
@@ -418,6 +377,7 @@ aliases:
     - liggitt
   api-reviewers:
     - andrewsykim
+    - lavalamp
     - smarterclayton
     - thockin
     - liggitt
@@ -434,14 +394,12 @@ aliases:
     - janetkuo
     - justinsb
     - pwittrock
+    - ncdc
     - tallclair
     - mwielgus
     - soltysh
     - jsafrane
     - dims
-    - cici37
-  # - emeritus
-  # - ncdc
   # api-reviewers targeted by sig area
   # see https://git.k8s.io/community/sig-architecture/api-review-process.md#training-reviews
   sig-api-machinery-api-reviewers:
@@ -449,11 +407,11 @@ aliases:
     - deads2k
     - jpbetz
     - sttts
-    - cici37
   sig-apps-api-reviewers:
     - janetkuo
     - kow3ns
     - soltysh
+    - alculquicondor
   sig-auth-api-reviewers:
     - enj
     - mikedanese
@@ -461,9 +419,8 @@ aliases:
     - pwittrock
     - soltysh
   sig-cloud-provider-api-reviewers:
-    - elmiko
+    - andrewsykim
     - cheftako
-    - joelspeed
     - dims
   # sig-cluster-lifecycle-api-reviewers:
   #   -
@@ -472,27 +429,11 @@ aliases:
     - mrbobbytables
     - cblecker
     - nikhita
-    - palnabarun
-    - kaslin
-    - MadhavJivrajani
-    - mfahlandt
-    - Priyankasaggu11929
-  # See https://github.com/kubernetes/org/blob/main/OWNERS_ALIASES
-  # for the authoritative list of SIG Docs leads, or look for
-  # https://github.com/kubernetes/website/blob/main/OWNERS_ALIASES
-  # for the list that this was derived from. SIG Docs' leads can
-  # confirm modifications here.
   sig-docs-approvers:
-    - dipesh-rawat
-    - divya-mohan0209
-    - katcosgrove
-    - lmktfy
-    - natalisucks
-    - nate-double-u
-    - reylejano
-    - salaxander
-    - SayakMukhopadhyay
-    - tengqm
+    - jimangel
+    - kbhawkey
+    - onlydole
+    - sftim
   sig-node-api-reviewers:
     - dchen1107
     - derekwaynecarr
@@ -501,22 +442,17 @@ aliases:
   sig-scalability-approvers:
     - marseel
     - mborsz
-    - mengqiy
-    - shyamjvs
     - wojtek-t
   # emeritus:
   # - mm4tt
   sig-scalability-reviewers:
     - marseel
     - mborsz
-    - mengqiy
-    - shyamjvs
     - wojtek-t
   # emeritus:
   # - mm4tt
-  # sig-scheduling-api-reviewers:
-  # emeritus:
-  # - alculquicondor
+  sig-scheduling-api-reviewers:
+    - alculquicondor
   sig-storage-api-reviewers:
     - deads2k
     - saad-ali
@@ -538,66 +474,41 @@ aliases:
     - soltysh
     - liggitt
   dep-reviewers:
-    - BenTheElder
-    - cblecker
-    - dims
-    - thockin
-    - sttts
-    - soltysh
-    - liggitt
+    - logicalhan
   feature-approvers:
-    - adrianmoisey # Autoscaling
-    - ardaguclu # CLI
-    - aojea # Network, Testing
-    - cheftako # Cloud Provider
-    - danwinship # Network
-    - dashpole # Instrumentation
+    - andrewsykim # Cloud Provider
+    - logicalhan # Instrumentation
+    - ahg-g # Scheduling
+    - caseydavenport # Network
+    - dcbw # Network
     - dchen1107 # Node
     - deads2k # API Machinery
     - derekwaynecarr # Node
-    - dgrisonnet # Instrumentation
     - dims # Architecture
-    - dom4ha # Scheduling
-    - eddiezane # CLI
-    - elmiko # Cloud Provider
-    - enj # Auth
-    - gjtempleton # Autoscaling
-    - jackfrancis # Autoscaling
+    - ehashman # Instrumentation
     - janetkuo # Apps
     - jayunit100 # Windows
-    - joelspeed # Cloud Provider
-    - jpbetz # API Machinery
     - jsafrane # Storage
     - jsturtevant # Windows
-    - justinsb # Cluster Lifecycle
     - kow3ns # Apps
+    - lavalamp # API Machinery
     - liggitt # Auth
     - luxas # Cluster Lifecycle
-    - macsko # Scheduling
     - marosset # Windows
-    - mikezappa87 # Network
-    - mrunalp # Node
     - msau42 # Storage
-    - pohly # Instrumentation
-    - rexagod # Instrumentation
-    - richabanker # Instrumentation
+    - mwielgus # Autoscaling
+    - pwittrock # CLI
+    - justinsb # Cluster Lifecycle
     - saad-ali # Storage
-    - sanposhiho # Scheduling
-    - sergeykanzhelev # Node
-    - shaneutt # Network
+    - seans3 # CLI
     - soltysh # Apps, CLI
-    - sttts # API Machinery
     - tallclair # Auth
     - thockin # Network
-    - towca # Autoscaling
     - xing-yang # Storage
     - wojtek-t # Scalability
-  # feature-approvers-emeritus:
-  # - logicalhan # Instrumentation
   # conformance aliases https://git.k8s.io/enhancements/keps/sig-architecture/20190412-conformance-behaviors.md
   conformance-behavior-approvers:
     - smarterclayton
     - johnbelamaric
+    - spiffxp
     - dims
-  # emeritus:
-  # - spiffpx

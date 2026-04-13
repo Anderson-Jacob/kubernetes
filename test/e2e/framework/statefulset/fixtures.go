@@ -17,7 +17,6 @@ limitations under the License.
 package statefulset
 
 import (
-	"context"
 	"fmt"
 	"reflect"
 	"regexp"
@@ -33,7 +32,6 @@ import (
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2epodoutput "k8s.io/kubernetes/test/e2e/framework/pod/output"
 	imageutils "k8s.io/kubernetes/test/utils/image"
-	"k8s.io/utils/ptr"
 )
 
 // NewStatefulSet creates a new Webserver StatefulSet for testing. The StatefulSet is named name, is in namespace ns,
@@ -71,7 +69,7 @@ func NewStatefulSet(name, ns, governingSvcName string, replicas int32, statefulP
 			Selector: &metav1.LabelSelector{
 				MatchLabels: labels,
 			},
-			Replicas: ptr.To[int32](replicas),
+			Replicas: func(i int32) *int32 { return &i }(replicas),
 			Template: v1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels:      labels,
@@ -81,9 +79,8 @@ func NewStatefulSet(name, ns, governingSvcName string, replicas int32, statefulP
 					Containers: []v1.Container{
 						{
 							Name:         "webserver",
-							Image:        imageutils.GetE2EImage(imageutils.AgnhostPrev),
+							Image:        imageutils.GetE2EImage(imageutils.Httpd),
 							VolumeMounts: mounts,
-							Args:         []string{"test-webserver"},
 						},
 					},
 					Volumes: vols,
@@ -106,9 +103,9 @@ func NewStatefulSetPVC(name string) v1.PersistentVolumeClaim {
 			AccessModes: []v1.PersistentVolumeAccessMode{
 				v1.ReadWriteOnce,
 			},
-			Resources: v1.VolumeResourceRequirements{
+			Resources: v1.ResourceRequirements{
 				Requests: v1.ResourceList{
-					v1.ResourceStorage: resource.MustParse("10Gi"),
+					v1.ResourceStorage: *resource.NewQuantity(1, resource.BinarySI),
 				},
 			},
 		},
@@ -156,10 +153,8 @@ func PauseNewPods(ss *appsv1.StatefulSet) {
 // It fails the test if it finds any pods that are not in phase Running,
 // or if it finds more than one paused Pod existing at the same time.
 // This is a no-op if there are no paused pods.
-func ResumeNextPod(ctx context.Context, c clientset.Interface, ss *appsv1.StatefulSet) {
-	podList, err := GetPodList(ctx, c, ss)
-	framework.ExpectNoError(err)
-
+func ResumeNextPod(c clientset.Interface, ss *appsv1.StatefulSet) {
+	podList := GetPodList(c, ss)
 	resumedPod := ""
 	for _, pod := range podList.Items {
 		if pod.Status.Phase != v1.PodRunning {

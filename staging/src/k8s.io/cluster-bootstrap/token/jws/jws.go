@@ -14,13 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
-package jws
+package bootstrap
 
 import (
 	"fmt"
 	"strings"
 
-	jose "gopkg.in/go-jose/go-jose.v2"
+	jose "gopkg.in/square/go-jose.v2"
 )
 
 // ComputeDetachedSignature takes content and token details and computes a detached

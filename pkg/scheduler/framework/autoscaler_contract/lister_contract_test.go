@@ -21,40 +21,28 @@ limitations under the License.
 package contract
 
 import (
-	v1 "k8s.io/api/core/v1"
-	resourceapi "k8s.io/api/resource/v1"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/apimachinery/pkg/util/sets"
-	"k8s.io/dynamic-resource-allocation/structured/schedulerapi"
-	fwk "k8s.io/kube-scheduler/framework"
+	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
-var _ fwk.NodeInfoLister = &nodeInfoListerContract{}
-var _ fwk.StorageInfoLister = &storageInfoListerContract{}
-var _ fwk.SharedLister = &shareListerContract{}
-var _ fwk.ResourceSliceLister = &resourceSliceListerContract{}
-var _ fwk.PodGroupStateLister = &podGroupStateListerContract{}
-var _ fwk.PodGroupState = &podGroupStateContract{}
-var _ fwk.DeviceClassLister = &deviceClassListerContract{}
-var _ fwk.ResourceClaimTracker = &resourceClaimTrackerContract{}
-var _ fwk.DeviceClassResolver = &deviceClassResolverContract{}
-var _ fwk.SharedDRAManager = &sharedDRAManagerContract{}
+var _ framework.NodeInfoLister = &nodeInfoListerContract{}
+var _ framework.StorageInfoLister = &storageInfoListerContract{}
+var _ framework.SharedLister = &shareListerContract{}
 
 type nodeInfoListerContract struct{}
 
-func (c *nodeInfoListerContract) List() ([]fwk.NodeInfo, error) {
+func (c *nodeInfoListerContract) List() ([]*framework.NodeInfo, error) {
 	return nil, nil
 }
 
-func (c *nodeInfoListerContract) HavePodsWithAffinityList() ([]fwk.NodeInfo, error) {
+func (c *nodeInfoListerContract) HavePodsWithAffinityList() ([]*framework.NodeInfo, error) {
 	return nil, nil
 }
 
-func (c *nodeInfoListerContract) HavePodsWithRequiredAntiAffinityList() ([]fwk.NodeInfo, error) {
+func (c *nodeInfoListerContract) HavePodsWithRequiredAntiAffinityList() ([]*framework.NodeInfo, error) {
 	return nil, nil
 }
 
-func (c *nodeInfoListerContract) Get(_ string) (fwk.NodeInfo, error) {
+func (c *nodeInfoListerContract) Get(_ string) (*framework.NodeInfo, error) {
 	return nil, nil
 }
 
@@ -66,131 +54,10 @@ func (c *storageInfoListerContract) IsPVCUsedByPods(_ string) bool {
 
 type shareListerContract struct{}
 
-func (c *shareListerContract) NodeInfos() fwk.NodeInfoLister {
+func (c *shareListerContract) NodeInfos() framework.NodeInfoLister {
 	return nil
 }
 
-func (c *shareListerContract) StorageInfos() fwk.StorageInfoLister {
-	return nil
-}
-
-func (c *shareListerContract) PodGroupStates() fwk.PodGroupStateLister {
-	return nil
-}
-
-type podGroupStateListerContract struct{}
-
-func (c *podGroupStateListerContract) Get(_ string, _ string) (fwk.PodGroupState, error) {
-	return nil, nil
-}
-
-type podGroupStateContract struct{}
-
-func (c *podGroupStateContract) AllPods() sets.Set[types.UID] {
-	return nil
-}
-
-func (c *podGroupStateContract) UnscheduledPods() map[string]*v1.Pod {
-	return nil
-}
-
-func (c *podGroupStateContract) AssumedPods() sets.Set[types.UID] {
-	return nil
-}
-
-func (c *podGroupStateContract) AssignedPods() sets.Set[types.UID] {
-	return nil
-}
-
-func (c *podGroupStateContract) AllPodsCount() int {
-	return 0
-}
-
-func (c *podGroupStateContract) ScheduledPodsCount() int {
-	return 0
-}
-
-func (c *podGroupStateContract) ScheduledPods() []*v1.Pod {
-	return nil
-}
-
-type resourceSliceListerContract struct{}
-
-func (c *resourceSliceListerContract) ListWithDeviceTaintRules() ([]*resourceapi.ResourceSlice, error) {
-	return nil, nil
-}
-
-type deviceClassListerContract struct{}
-
-func (c *deviceClassListerContract) List() ([]*resourceapi.DeviceClass, error) {
-	return nil, nil
-}
-
-func (c *deviceClassListerContract) Get(_ string) (*resourceapi.DeviceClass, error) {
-	return nil, nil
-}
-
-type resourceClaimTrackerContract struct{}
-
-func (r *resourceClaimTrackerContract) List() ([]*resourceapi.ResourceClaim, error) {
-	return nil, nil
-}
-
-func (r *resourceClaimTrackerContract) Get(_, _ string) (*resourceapi.ResourceClaim, error) {
-	return nil, nil
-}
-
-func (r *resourceClaimTrackerContract) ListAllAllocatedDevices() (sets.Set[schedulerapi.DeviceID], error) {
-	return nil, nil
-}
-
-func (r *resourceClaimTrackerContract) GatherAllocatedState() (*schedulerapi.AllocatedState, error) {
-	return nil, nil
-}
-
-func (r *resourceClaimTrackerContract) GetPendingAllocation(_ types.UID) *resourceapi.AllocationResult {
-	return nil
-}
-
-func (r *resourceClaimTrackerContract) SignalClaimPendingAllocation(_ types.UID, _ *resourceapi.ResourceClaim) error {
-	return nil
-}
-
-func (r *resourceClaimTrackerContract) MaybeRemoveClaimPendingAllocation(_ types.UID, _ bool) (deleted bool) {
-	return false
-}
-
-func (r *resourceClaimTrackerContract) AssumeClaimAfterAPICall(_ *resourceapi.ResourceClaim) error {
-	return nil
-}
-
-func (r *resourceClaimTrackerContract) AssumedClaimRestore(_, _ string) {
-}
-
-type sharedDRAManagerContract struct{}
-
-func (s *sharedDRAManagerContract) ResourceClaims() fwk.ResourceClaimTracker {
-	return nil
-}
-
-func (s *sharedDRAManagerContract) ResourceSlices() fwk.ResourceSliceLister {
-	return nil
-}
-
-func (s *sharedDRAManagerContract) DeviceClasses() fwk.DeviceClassLister {
-	return nil
-}
-
-func (s *sharedDRAManagerContract) DeviceClassResolver() fwk.DeviceClassResolver {
-	return nil
-}
-
-func (s *sharedDRAManagerContract) PodGroups() fwk.PodGroupLister {
-	return nil
-}
-
-type deviceClassResolverContract struct{}
-
-func (d *deviceClassResolverContract) GetDeviceClass(_ v1.ResourceName) *resourceapi.DeviceClass {
+func (c *shareListerContract) StorageInfos() framework.StorageInfoLister {
 	return nil
 }

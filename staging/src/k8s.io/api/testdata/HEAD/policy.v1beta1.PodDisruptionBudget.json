@@ -59,8 +59,7 @@
         }
       ]
     },
-    "maxUnavailable": "maxUnavailableValue",
-    "unhealthyPodEvictionPolicy": "unhealthyPodEvictionPolicyValue"
+    "maxUnavailable": "maxUnavailableValue"
   },
   "status": {
     "observedGeneration": 1,

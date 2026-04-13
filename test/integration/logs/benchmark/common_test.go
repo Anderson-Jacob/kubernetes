@@ -18,43 +18,52 @@ package benchmark
 
 import (
 	"flag"
-	"os"
-	"testing"
+	"io"
 
+	"github.com/go-logr/logr"
+	"go.uber.org/zap/zapcore"
+
+	logsapi "k8s.io/component-base/logs/api/v1"
+	logsjson "k8s.io/component-base/logs/json"
 	"k8s.io/klog/v2"
 )
 
 func init() {
-	// hack/make-rules/test-integration.sh expects that all unit tests
-	// support -v and -vmodule.
+	// Cause all klog output to be discarded with minimal overhead.
+	// We don't include time stamps and caller information.
+	// Individual tests can change that by calling flag.Set again,
+	// but should always restore this state here.
 	klog.InitFlags(nil)
-
-	// Write all output into a single file.
 	flag.Set("alsologtostderr", "false")
 	flag.Set("logtostderr", "false")
+	flag.Set("skip_headers", "true")
 	flag.Set("one_output", "true")
 	flag.Set("stderrthreshold", "FATAL")
+	klog.SetOutput(&output)
 }
 
-func newBytesWritten(tb testing.TB, filename string) *bytesWritten {
-	out, err := os.Create(filename)
-	if err != nil {
-		tb.Fatalf("open fake output: %v", err)
-	}
-	tb.Cleanup(func() { _ = out.Close() })
-	return &bytesWritten{
-		out: out,
-	}
-}
-
-type bytesWritten struct {
-	out          *os.File
-	bytesWritten int64
-}
+type bytesWritten int64
 
 func (b *bytesWritten) Write(data []byte) (int, error) {
-	b.bytesWritten += int64(len(data))
-	return b.out.Write(data)
+	l := len(data)
+	*b += bytesWritten(l)
+	return l, nil
+}
+
+func (b *bytesWritten) Sync() error {
+	return nil
+}
+
+var output bytesWritten
+var jsonLogger = newJSONLogger(&output)
+
+func newJSONLogger(out io.Writer) logr.Logger {
+	encoderConfig := &zapcore.EncoderConfig{
+		MessageKey: "msg",
+	}
+	c := logsapi.NewLoggingConfiguration()
+	logger, _ := logsjson.NewJSONLogger(c.Verbosity, zapcore.AddSync(out), nil, encoderConfig)
+	return logger
 }
 
 func printf(item logMessage) {
@@ -65,14 +74,17 @@ func printf(item logMessage) {
 	}
 }
 
-func prints(logger klog.Logger, item logMessage) {
-	if item.isError {
-		logger.Error(item.err, item.msg, item.kvs...) // nolint: logcheck
-	} else {
-		logger.Info(item.msg, item.kvs...) // nolint: logcheck
-	}
-}
+// These variables are a workaround for logcheck complaining about the dynamic
+// parameters.
+var (
+	errorS = klog.ErrorS
+	infoS  = klog.InfoS
+)
 
-func printLogger(item logMessage) {
-	prints(klog.Background(), item)
+func prints(item logMessage) {
+	if item.isError {
+		errorS(item.err, item.msg, item.kvs...)
+	} else {
+		infoS(item.msg, item.kvs...)
+	}
 }

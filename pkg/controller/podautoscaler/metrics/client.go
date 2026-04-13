@@ -75,15 +75,18 @@ func (c *resourceMetricsClient) GetResourceMetric(ctx context.Context, resource 
 	}
 	var res PodMetricsInfo
 	if container != "" {
-		res = getContainerMetrics(ctx, metrics.Items, resource, container)
+		res, err = getContainerMetrics(metrics.Items, resource, container)
+		if err != nil {
+			return nil, time.Time{}, fmt.Errorf("failed to get container metrics: %v", err)
+		}
 	} else {
-		res = getPodMetrics(ctx, metrics.Items, resource)
+		res = getPodMetrics(metrics.Items, resource)
 	}
 	timestamp := metrics.Items[0].Timestamp.Time
 	return res, timestamp, nil
 }
 
-func getContainerMetrics(ctx context.Context, rawMetrics []metricsapi.PodMetrics, resource v1.ResourceName, container string) PodMetricsInfo {
+func getContainerMetrics(rawMetrics []metricsapi.PodMetrics, resource v1.ResourceName, container string) (PodMetricsInfo, error) {
 	res := make(PodMetricsInfo, len(rawMetrics))
 	for _, m := range rawMetrics {
 		containerFound := false
@@ -101,13 +104,13 @@ func getContainerMetrics(ctx context.Context, rawMetrics []metricsapi.PodMetrics
 			}
 		}
 		if !containerFound {
-			klog.FromContext(ctx).V(2).Info("Missing container metric", "container", container, "pod", klog.KRef(m.Namespace, m.Name))
+			return nil, fmt.Errorf("container %s not present in metrics for pod %s/%s", container, m.Namespace, m.Name)
 		}
 	}
-	return res
+	return res, nil
 }
 
-func getPodMetrics(ctx context.Context, rawMetrics []metricsapi.PodMetrics, resource v1.ResourceName) PodMetricsInfo {
+func getPodMetrics(rawMetrics []metricsapi.PodMetrics, resource v1.ResourceName) PodMetricsInfo {
 	res := make(PodMetricsInfo, len(rawMetrics))
 	for _, m := range rawMetrics {
 		podSum := int64(0)
@@ -116,7 +119,7 @@ func getPodMetrics(ctx context.Context, rawMetrics []metricsapi.PodMetrics, reso
 			resValue, found := c.Usage[resource]
 			if !found {
 				missing = true
-				klog.FromContext(ctx).V(2).Info("Missing resource metric", "resourceMetric", resource, "pod", klog.KRef(m.Namespace, m.Name))
+				klog.V(2).Infof("missing resource metric %v for %s/%s", resource, m.Namespace, m.Name)
 				break
 			}
 			podSum += resValue.MilliValue()
@@ -159,8 +162,10 @@ func (c *customMetricsClient) GetRawMetric(metricName string, namespace string, 
 		res[m.DescribedObject.Name] = PodMetric{
 			Timestamp: m.Timestamp.Time,
 			Window:    window,
-			Value:     m.Value.MilliValue(),
+			Value:     int64(m.Value.MilliValue()),
 		}
+
+		m.Value.MilliValue()
 	}
 
 	timestamp := metrics.Items[0].Timestamp.Time

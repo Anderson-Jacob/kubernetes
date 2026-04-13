@@ -19,7 +19,9 @@ package diff
 import (
 	"bytes"
 	"fmt"
+	"io/ioutil"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,7 +30,7 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/cli-runtime/pkg/genericiooptions"
+	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"k8s.io/utils/exec"
 )
 
@@ -63,12 +65,14 @@ func (f *FakeObject) Live() runtime.Object {
 func TestDiffProgram(t *testing.T) {
 	externalDiffCommands := [3]string{"diff", "diff -ruN", "diff --report-identical-files"}
 
-	t.Setenv("LANG", "C")
-	t.Setenv("LANGUAGE", "en_US")
+	if oriLang := os.Getenv("LANG"); oriLang != "C" {
+		os.Setenv("LANG", "C")
+		defer os.Setenv("LANG", oriLang)
+	}
 
 	for i, c := range externalDiffCommands {
-		t.Setenv("KUBECTL_EXTERNAL_DIFF", c)
-		streams, _, stdout, _ := genericiooptions.NewTestIOStreams()
+		os.Setenv("KUBECTL_EXTERNAL_DIFF", c)
+		streams, _, stdout, _ := genericclioptions.NewTestIOStreams()
 		diff := DiffProgram{
 			IOStreams: streams,
 			Exec:      exec.New(),
@@ -130,7 +134,7 @@ func TestDiffVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fcontent, err := os.ReadFile(filepath.Join(diff.Dir.Name, obj.Name()))
+	fcontent, err := ioutil.ReadFile(path.Join(diff.Dir.Name, obj.Name()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +157,7 @@ func TestDirectory(t *testing.T) {
 	if !strings.HasPrefix(filepath.Base(dir.Name), "prefix") {
 		t.Fatalf(`Directory doesn't start with "prefix": %q`, dir.Name)
 	}
-	entries, err := os.ReadDir(dir.Name)
+	entries, err := ioutil.ReadDir(dir.Name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +172,7 @@ func TestDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err = os.ReadDir(dir.Name)
+	entries, err = ioutil.ReadDir(dir.Name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,11 +201,11 @@ func TestDiffer(t *testing.T) {
 		live:   map[string]interface{}{"live": true},
 		merged: map[string]interface{}{"merged": true},
 	}
-	err = diff.Diff(&obj, Printer{}, true, false)
+	err = diff.Diff(&obj, Printer{}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	fcontent, err := os.ReadFile(filepath.Join(diff.From.Dir.Name, obj.Name()))
+	fcontent, err := ioutil.ReadFile(path.Join(diff.From.Dir.Name, obj.Name()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +214,7 @@ func TestDiffer(t *testing.T) {
 		t.Fatalf("File has %q, expected %q", string(fcontent), econtent)
 	}
 
-	fcontent, err = os.ReadFile(filepath.Join(diff.To.Dir.Name, obj.Name()))
+	fcontent, err = ioutil.ReadFile(path.Join(diff.To.Dir.Name, obj.Name()))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -281,17 +285,17 @@ metadata:
 				},
 			}
 
-			err = diff.Diff(&obj, Printer{}, tc.showManagedFields, false)
+			err = diff.Diff(&obj, Printer{}, tc.showManagedFields)
 			if err != nil {
 				t.Fatal(err)
 			}
 
-			actualFromContent, _ := os.ReadFile(filepath.Join(diff.From.Dir.Name, obj.Name()))
+			actualFromContent, _ := ioutil.ReadFile(path.Join(diff.From.Dir.Name, obj.Name()))
 			if string(actualFromContent) != tc.expectedFromContent {
 				t.Fatalf("File has %q, expected %q", string(actualFromContent), tc.expectedFromContent)
 			}
 
-			actualToContent, _ := os.ReadFile(filepath.Join(diff.To.Dir.Name, obj.Name()))
+			actualToContent, _ := ioutil.ReadFile(path.Join(diff.To.Dir.Name, obj.Name()))
 			if string(actualToContent) != tc.expectedToContent {
 				t.Fatalf("File has %q, expected %q", string(actualToContent), tc.expectedToContent)
 			}
@@ -612,6 +616,7 @@ func TestMasker(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
+		tc := tc // capture range variable
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			m, err := NewMasker(tc.input.from, tc.input.to)
@@ -628,94 +633,6 @@ func TestMasker(t *testing.T) {
 				if diff := cmp.Diff(to, tc.want.to); diff != "" {
 					t.Errorf("to: (-want +got):\n%s", diff)
 				}
-			}
-		})
-	}
-}
-
-func TestShowSecrets(t *testing.T) {
-	diff, err := NewDiffer("LIVE", "MERGED")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer diff.TearDown()
-
-	testCases := []struct {
-		name                string
-		showSecrets         bool
-		expectedFromContent string
-		expectedToContent   string
-	}{
-		{
-			name:        "without show secrets",
-			showSecrets: false,
-			expectedFromContent: `apiVersion: v1
-data:
-  password: '***'
-kind: Secret
-metadata:
-  name: mysecret
-`,
-			expectedToContent: `apiVersion: v1
-data:
-  password: '***'
-kind: Secret
-metadata:
-  name: mysecret
-`,
-		},
-		{
-			name:        "with show secrets",
-			showSecrets: true,
-			expectedFromContent: `apiVersion: v1
-data:
-  password: mypassword
-kind: Secret
-metadata:
-  name: mysecret
-`,
-			expectedToContent: `apiVersion: v1
-data:
-  password: mypassword
-kind: Secret
-metadata:
-  name: mysecret
-`,
-		},
-	}
-
-	for i, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			secretArgs := map[string]interface{}{
-				"apiVersion": "v1",
-				"kind":       "Secret",
-				"metadata": map[string]interface{}{
-					"name": "mysecret",
-				},
-				"data": map[string]interface{}{
-					"password": "mypassword",
-				},
-			}
-
-			obj := FakeObject{
-				name:   fmt.Sprintf("TestCase%d", i),
-				live:   secretArgs,
-				merged: secretArgs,
-			}
-
-			err = diff.Diff(&obj, Printer{}, false, tc.showSecrets)
-			if err != nil {
-				t.Fatal(err)
-			}
-
-			actualFromContent, _ := os.ReadFile(filepath.Join(diff.From.Dir.Name, obj.Name()))
-			if string(actualFromContent) != tc.expectedFromContent {
-				t.Fatalf("File has %q, expected %q", string(actualFromContent), tc.expectedFromContent)
-			}
-
-			actualToContent, _ := os.ReadFile(filepath.Join(diff.To.Dir.Name, obj.Name()))
-			if string(actualToContent) != tc.expectedToContent {
-				t.Fatalf("File has %q, expected %q", string(actualToContent), tc.expectedToContent)
 			}
 		})
 	}

@@ -18,13 +18,10 @@ package kubelet
 
 import (
 	"context"
-	"crypto/x509"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"reflect"
-	"regexp"
 	goruntime "runtime"
 	"sort"
 	"strconv"
@@ -32,18 +29,9 @@ import (
 	"testing"
 	"time"
 
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
-	"go.opentelemetry.io/otel/sdk/trace/tracetest"
-	oteltrace "go.opentelemetry.io/otel/trace"
-	noopoteltrace "go.opentelemetry.io/otel/trace/noop"
-
-	"k8s.io/component-base/metrics/legacyregistry"
-
 	cadvisorapi "github.com/google/cadvisor/info/v1"
-	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
 	core "k8s.io/client-go/testing"
 	"k8s.io/mount-utils"
 
@@ -53,78 +41,51 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
-	utilversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/record"
-	"k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/flowcontrol"
-	"k8s.io/component-base/featuregate"
-	featuregatetesting "k8s.io/component-base/featuregate/testing"
-	"k8s.io/component-base/metrics/testutil"
-	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
-	ndftesting "k8s.io/component-helpers/nodedeclaredfeatures/testing"
-	internalapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-	remote "k8s.io/cri-client/pkg"
-	fakeremote "k8s.io/cri-client/pkg/fake"
-	"k8s.io/klog/v2"
-	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/pkg/kubelet/allocation"
-	"k8s.io/kubernetes/pkg/kubelet/allocation/state"
-	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
+	"k8s.io/klog/v2/ktesting"
 	cadvisortest "k8s.io/kubernetes/pkg/kubelet/cadvisor/testing"
-	"k8s.io/kubernetes/pkg/kubelet/clustertrustbundle"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
-	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/configmap"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	containertest "k8s.io/kubernetes/pkg/kubelet/container/testing"
 	"k8s.io/kubernetes/pkg/kubelet/eviction"
 	"k8s.io/kubernetes/pkg/kubelet/images"
-	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig"
-	"k8s.io/kubernetes/pkg/kubelet/kuberuntime"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/logs"
-	"k8s.io/kubernetes/pkg/kubelet/metrics"
 	"k8s.io/kubernetes/pkg/kubelet/network/dns"
 	"k8s.io/kubernetes/pkg/kubelet/nodeshutdown"
 	"k8s.io/kubernetes/pkg/kubelet/pleg"
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager"
 	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
 	podtest "k8s.io/kubernetes/pkg/kubelet/pod/testing"
-	"k8s.io/kubernetes/pkg/kubelet/podcertificate"
 	proberesults "k8s.io/kubernetes/pkg/kubelet/prober/results"
 	probetest "k8s.io/kubernetes/pkg/kubelet/prober/testing"
 	"k8s.io/kubernetes/pkg/kubelet/secret"
-	"k8s.io/kubernetes/pkg/kubelet/server"
 	serverstats "k8s.io/kubernetes/pkg/kubelet/server/stats"
 	"k8s.io/kubernetes/pkg/kubelet/stats"
 	"k8s.io/kubernetes/pkg/kubelet/status"
 	statustest "k8s.io/kubernetes/pkg/kubelet/status/testing"
-	"k8s.io/kubernetes/pkg/kubelet/sysctl"
 	"k8s.io/kubernetes/pkg/kubelet/token"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
-	"k8s.io/kubernetes/pkg/kubelet/userns"
-	kubeletutil "k8s.io/kubernetes/pkg/kubelet/util"
 	"k8s.io/kubernetes/pkg/kubelet/util/queue"
 	kubeletvolume "k8s.io/kubernetes/pkg/kubelet/volumemanager"
 	schedulerframework "k8s.io/kubernetes/pkg/scheduler/framework"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
-	"k8s.io/kubernetes/pkg/util/oom"
 	"k8s.io/kubernetes/pkg/volume"
+	"k8s.io/kubernetes/pkg/volume/awsebs"
+	"k8s.io/kubernetes/pkg/volume/azuredd"
+	"k8s.io/kubernetes/pkg/volume/gcepd"
 	_ "k8s.io/kubernetes/pkg/volume/hostpath"
-	volumesecret "k8s.io/kubernetes/pkg/volume/secret"
 	volumetest "k8s.io/kubernetes/pkg/volume/testing"
 	"k8s.io/kubernetes/pkg/volume/util"
 	"k8s.io/kubernetes/pkg/volume/util/hostutil"
 	"k8s.io/kubernetes/pkg/volume/util/subpath"
-	"k8s.io/kubernetes/test/utils/ktesting"
 	"k8s.io/utils/clock"
 	testingclock "k8s.io/utils/clock/testing"
-	"k8s.io/utils/ptr"
 )
 
 func init() {
@@ -133,7 +94,6 @@ func init() {
 const (
 	testKubeletHostname = "127.0.0.1"
 	testKubeletHostIP   = "127.0.0.1"
-	testKubeletHostIPv6 = "::1"
 
 	// TODO(harry) any global place for these two?
 	// Reasonable size range of all container images. 90%ile of images on dockerhub drops into this range.
@@ -149,8 +109,7 @@ type fakeImageGCManager struct {
 }
 
 func (f *fakeImageGCManager) GetImageList() ([]kubecontainer.Image, error) {
-	// ImageGCManager interface does not accept a context parameter.
-	return f.fakeImageService.ListImages(context.TODO())
+	return f.fakeImageService.ListImages()
 }
 
 type TestKubelet struct {
@@ -185,23 +144,7 @@ func newTestKubelet(t *testing.T, controllerAttachDetachEnabled bool) *TestKubel
 			Size:     456,
 		},
 	}
-	return newTestKubeletWithImageList(t, imageList, controllerAttachDetachEnabled, true /*initFakeVolumePlugin*/, true /*localStorageCapacityIsolation*/, false /*excludePodAdmitHandlers*/, false /*enableResizing*/)
-}
-
-func newTestKubeletExcludeAdmitHandlers(t *testing.T, controllerAttachDetachEnabled, sourcesReady bool) *TestKubelet {
-	imageList := []kubecontainer.Image{
-		{
-			ID:       "abc",
-			RepoTags: []string{"registry.k8s.io:v1", "registry.k8s.io:v2"},
-			Size:     123,
-		},
-		{
-			ID:       "efg",
-			RepoTags: []string{"registry.k8s.io:v3", "registry.k8s.io:v4"},
-			Size:     456,
-		},
-	}
-	return newTestKubeletWithImageList(t, imageList, controllerAttachDetachEnabled, true /*initFakeVolumePlugin*/, true /*localStorageCapacityIsolation*/, true /*excludePodAdmitHandlers*/, sourcesReady)
+	return newTestKubeletWithImageList(t, imageList, controllerAttachDetachEnabled, true /*initFakeVolumePlugin*/, true /*localStorageCapacityIsolation*/)
 }
 
 func newTestKubeletWithImageList(
@@ -210,10 +153,8 @@ func newTestKubeletWithImageList(
 	controllerAttachDetachEnabled bool,
 	initFakeVolumePlugin bool,
 	localStorageCapacityIsolation bool,
-	excludeAdmitHandlers bool,
-	enableResizing bool,
 ) *TestKubelet {
-	logger, tCtx := ktesting.NewTestContext(t)
+	logger, _ := ktesting.NewTestContext(t)
 
 	fakeRuntime := &containertest.FakeRuntime{
 		ImageList: imageList,
@@ -244,9 +185,16 @@ func newTestKubeletWithImageList(
 	kubelet.nodeName = types.NodeName(testKubeletHostname)
 	kubelet.runtimeState = newRuntimeState(maxWaitForContainerRuntime)
 	kubelet.runtimeState.setNetworkState(nil)
-	kubelet.rootDirectory = t.TempDir()
-	kubelet.podLogsDirectory = t.TempDir()
-	kubelet.sourcesReady = config.NewSourcesReady(func(_ sets.Set[string]) bool { return true })
+	if tempDir, err := os.MkdirTemp("", "kubelet_test."); err != nil {
+		t.Fatalf("can't make a temp rootdir: %v", err)
+	} else {
+		kubelet.rootDirectory = tempDir
+	}
+	if err := os.MkdirAll(kubelet.rootDirectory, 0750); err != nil {
+		t.Fatalf("can't mkdir(%q): %v", kubelet.rootDirectory, err)
+	}
+	kubelet.sourcesReady = config.NewSourcesReady(func(_ sets.String) bool { return true })
+	kubelet.masterServiceNamespace = metav1.NamespaceDefault
 	kubelet.serviceLister = testServiceLister{}
 	kubelet.serviceHasSynced = func() bool { return true }
 	kubelet.nodeHasSynced = func() bool { return true }
@@ -270,10 +218,6 @@ func newTestKubeletWithImageList(
 							Type:    v1.NodeInternalIP,
 							Address: testKubeletHostIP,
 						},
-						{
-							Type:    v1.NodeInternalIP,
-							Address: testKubeletHostIPv6,
-						},
 					},
 					VolumesAttached: []v1.AttachedVolume{
 						{
@@ -286,7 +230,7 @@ func newTestKubeletWithImageList(
 		},
 	}
 	kubelet.recorder = fakeRecorder
-	if err := kubelet.setupDataDirs(logger); err != nil {
+	if err := kubelet.setupDataDirs(); err != nil {
 		t.Fatalf("can't initialize kubelet data dirs: %v", err)
 	}
 	kubelet.daemonEndpoints = &v1.NodeDaemonEndpoints{}
@@ -294,27 +238,21 @@ func newTestKubeletWithImageList(
 	kubelet.cadvisor = &cadvisortest.Fake{}
 	machineInfo, _ := kubelet.cadvisor.MachineInfo()
 	kubelet.setCachedMachineInfo(machineInfo)
-	kubelet.tracer = noopoteltrace.NewTracerProvider().Tracer("")
 
 	fakeMirrorClient := podtest.NewFakeMirrorClient()
 	secretManager := secret.NewSimpleSecretManager(kubelet.kubeClient)
 	kubelet.secretManager = secretManager
 	configMapManager := configmap.NewSimpleConfigMapManager(kubelet.kubeClient)
 	kubelet.configMapManager = configMapManager
-	kubelet.mirrorPodClient = fakeMirrorClient
-	kubelet.podManager = kubepod.NewBasicPodManager()
-	kubelet.podStartupLatencyTracker = kubeletutil.NewPodStartupLatencyTracker()
-	kubelet.statusManager = status.NewManager(fakeKubeClient, kubelet.podManager, &statustest.FakePodDeletionSafetyProvider{}, kubelet.podStartupLatencyTracker)
-	kubelet.nodeStartupLatencyTracker = kubeletutil.NewNodeStartupLatencyTracker()
-	kubelet.podCertificateManager = &podcertificate.NoOpManager{}
+	kubelet.podManager = kubepod.NewBasicPodManager(fakeMirrorClient, kubelet.secretManager, kubelet.configMapManager)
+	kubelet.statusManager = status.NewManager(fakeKubeClient, kubelet.podManager, &statustest.FakePodDeletionSafetyProvider{})
 
 	kubelet.containerRuntime = fakeRuntime
 	kubelet.runtimeCache = containertest.NewFakeRuntimeCache(kubelet.containerRuntime)
 	kubelet.reasonCache = NewReasonCache()
-	podCache := containertest.NewFakeCache(kubelet.containerRuntime)
-	kubelet.podCache = podCache
+	kubelet.podCache = containertest.NewFakeCache(kubelet.containerRuntime)
 	kubelet.podWorkers = &fakePodWorkers{
-		syncPodFn: kubelet.SyncPod,
+		syncPodFn: kubelet.syncPod,
 		cache:     kubelet.podCache,
 		t:         t,
 	}
@@ -333,34 +271,25 @@ func newTestKubeletWithImageList(
 		Namespace: "",
 	}
 
-	kubelet.allocationManager = allocation.NewInMemoryManager(
-		kubelet.statusManager,
-		func(pod *v1.Pod) { kubelet.HandlePodSyncs(tCtx, []*v1.Pod{pod}) },
-		kubelet.GetActivePods,
-		kubelet.podManager.GetPodByUID,
-		config.NewSourcesReady(func(_ sets.Set[string]) bool { return enableResizing }),
-		kubelet.recorder,
-	)
-	kubelet.allocationManager.SetContainerRuntime(fakeRuntime)
 	volumeStatsAggPeriod := time.Second * 10
-	kubelet.resourceAnalyzer = serverstats.NewResourceAnalyzer(tCtx, kubelet, volumeStatsAggPeriod, kubelet.recorder)
+	kubelet.resourceAnalyzer = serverstats.NewResourceAnalyzer(kubelet, volumeStatsAggPeriod, kubelet.recorder)
 
-	fakeHostStatsProvider := stats.NewFakeHostStatsProvider(&containertest.FakeOS{})
+	fakeHostStatsProvider := stats.NewFakeHostStatsProvider()
 
 	kubelet.StatsProvider = stats.NewCadvisorStatsProvider(
 		kubelet.cadvisor,
 		kubelet.resourceAnalyzer,
 		kubelet.podManager,
+		kubelet.runtimeCache,
 		fakeRuntime,
 		kubelet.statusManager,
 		fakeHostStatsProvider,
-		kubelet.containerManager,
 	)
 	fakeImageGCPolicy := images.ImageGCPolicy{
 		HighThresholdPercent: 90,
 		LowThresholdPercent:  80,
 	}
-	imageGCManager, err := images.NewImageGCManager(fakeRuntime, kubelet.StatsProvider, nil, fakeRecorder, fakeNodeRef, fakeImageGCPolicy, noopoteltrace.NewTracerProvider())
+	imageGCManager, err := images.NewImageGCManager(fakeRuntime, kubelet.StatsProvider, fakeRecorder, fakeNodeRef, fakeImageGCPolicy, "")
 	assert.NoError(t, err)
 	kubelet.imageManager = &fakeImageGCManager{
 		fakeImageService: fakeRuntime,
@@ -377,12 +306,12 @@ func newTestKubeletWithImageList(
 	kubelet.containerGC = containerGC
 
 	fakeClock := testingclock.NewFakeClock(time.Now())
-	kubelet.crashLoopBackOff = flowcontrol.NewBackOff(time.Second, time.Minute)
-	kubelet.crashLoopBackOff.Clock = fakeClock
+	kubelet.backOff = flowcontrol.NewBackOff(time.Second, time.Minute)
+	kubelet.backOff.Clock = fakeClock
 	kubelet.resyncInterval = 10 * time.Second
 	kubelet.workQueue = queue.NewBasicWorkQueue(fakeClock)
 	// Relist period does not affect the tests.
-	kubelet.pleg = pleg.NewGenericPLEG(logger, fakeRuntime, make(chan *pleg.PodLifecycleEvent, 100), &pleg.RelistDuration{RelistPeriod: time.Hour, RelistThreshold: genericPlegRelistThreshold}, podCache, clock.RealClock{})
+	kubelet.pleg = pleg.NewGenericPLEG(fakeRuntime, 100, time.Hour, kubelet.podCache, clock.RealClock{})
 	kubelet.clock = fakeClock
 
 	nodeRef := &v1.ObjectReference{
@@ -393,49 +322,42 @@ func newTestKubeletWithImageList(
 	}
 	// setup eviction manager
 	evictionManager, evictionAdmitHandler := eviction.NewManager(kubelet.resourceAnalyzer, eviction.Config{},
-		killPodNow(tCtx, kubelet.podWorkers, fakeRecorder), kubelet.imageManager, kubelet.containerGC, fakeRecorder, nodeRef, kubelet.clock, kubelet.supportLocalStorageCapacityIsolation())
+		killPodNow(kubelet.podWorkers, fakeRecorder), kubelet.podManager.GetMirrorPodByPod, kubelet.imageManager, kubelet.containerGC, fakeRecorder, nodeRef, kubelet.clock, kubelet.supportLocalStorageCapacityIsolation())
 
 	kubelet.evictionManager = evictionManager
-	handlers := []lifecycle.PodAdmitHandler{}
-	handlers = append(handlers, evictionAdmitHandler)
-	handlers = append(handlers, allocation.NewPodResizesAdmitHandler(kubelet.containerManager, fakeRuntime, kubelet.allocationManager, logger))
+	kubelet.admitHandlers.AddPodAdmitHandler(evictionAdmitHandler)
 
 	// setup shutdown manager
-	shutdownManager := nodeshutdown.NewManager(&nodeshutdown.Config{
+	shutdownManager, shutdownAdmitHandler := nodeshutdown.NewManager(&nodeshutdown.Config{
 		Logger:                          logger,
+		ProbeManager:                    kubelet.probeManager,
 		Recorder:                        fakeRecorder,
 		NodeRef:                         nodeRef,
 		GetPodsFunc:                     kubelet.podManager.GetPods,
-		KillPodFunc:                     killPodNow(tCtx, kubelet.podWorkers, fakeRecorder),
-		SyncNodeStatusFunc:              func(context.Context) {},
+		KillPodFunc:                     killPodNow(kubelet.podWorkers, fakeRecorder),
+		SyncNodeStatusFunc:              func() {},
 		ShutdownGracePeriodRequested:    0,
 		ShutdownGracePeriodCriticalPods: 0,
 	})
 	kubelet.shutdownManager = shutdownManager
-	kubelet.usernsManager, err = userns.MakeUserNsManager(logger, kubelet, nil)
-	if err != nil {
-		t.Fatalf("Failed to create UserNsManager: %v", err)
-	}
-	handlers = append(handlers, shutdownManager)
+	kubelet.admitHandlers.AddPodAdmitHandler(shutdownAdmitHandler)
 
 	// Add this as cleanup predicate pod admitter
-	handlers = append(handlers, lifecycle.NewPredicateAdmitHandler(kubelet.GetCachedNode, lifecycle.NewAdmissionFailureHandlerStub(), kubelet.containerManager.UpdatePluginResources))
-
-	if !excludeAdmitHandlers {
-		kubelet.allocationManager.AddPodAdmitHandlers(handlers)
-	}
+	kubelet.admitHandlers.AddPodAdmitHandler(lifecycle.NewPredicateAdmitHandler(kubelet.getNodeAnyWay, lifecycle.NewAdmissionFailureHandlerStub(), kubelet.containerManager.UpdatePluginResources))
 
 	allPlugins := []volume.VolumePlugin{}
 	plug := &volumetest.FakeVolumePlugin{PluginName: "fake", Host: nil}
 	if initFakeVolumePlugin {
 		allPlugins = append(allPlugins, plug)
 	} else {
-		allPlugins = append(allPlugins, volumesecret.ProbeVolumePlugins()...)
+		allPlugins = append(allPlugins, awsebs.ProbeVolumePlugins()...)
+		allPlugins = append(allPlugins, gcepd.ProbeVolumePlugins()...)
+		allPlugins = append(allPlugins, azuredd.ProbeVolumePlugins()...)
 	}
 
 	var prober volume.DynamicPluginProber // TODO (#51147) inject mock
 	kubelet.volumePluginMgr, err =
-		NewInitializedVolumePluginMgr(kubelet, kubelet.secretManager, kubelet.configMapManager, token.NewManager(kubelet.kubeClient), &clustertrustbundle.NoopManager{}, allPlugins, prober)
+		NewInitializedVolumePluginMgr(kubelet, kubelet.secretManager, kubelet.configMapManager, token.NewManager(kubelet.kubeClient), allPlugins, prober)
 	require.NoError(t, err, "Failed to initialize VolumePluginMgr")
 
 	kubelet.volumeManager = kubeletvolume.NewVolumeManager(
@@ -445,10 +367,12 @@ func newTestKubeletWithImageList(
 		kubelet.podWorkers,
 		fakeKubeClient,
 		kubelet.volumePluginMgr,
+		fakeRuntime,
 		kubelet.mounter,
 		kubelet.hostutil,
 		kubelet.getPodsDir(),
 		kubelet.recorder,
+		false, /* keepTerminatedPodVolumes */
 		volumetest.NewBlockVolumePathHandler())
 
 	kubelet.pluginManager = pluginmanager.NewPluginManager(
@@ -484,7 +408,6 @@ func newTestPods(count int) []*v1.Pod {
 }
 
 func TestSyncLoopAbort(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -497,15 +420,14 @@ func TestSyncLoopAbort(t *testing.T) {
 	close(ch)
 
 	// sanity check (also prevent this test from hanging in the next step)
-	ok := kubelet.syncLoopIteration(tCtx, ch, kubelet, make(chan time.Time), make(chan time.Time), make(chan *pleg.PodLifecycleEvent, 1))
+	ok := kubelet.syncLoopIteration(ch, kubelet, make(chan time.Time), make(chan time.Time), make(chan *pleg.PodLifecycleEvent, 1))
 	require.False(t, ok, "Expected syncLoopIteration to return !ok since update chan was closed")
 
 	// this should terminate immediately; if it hangs then the syncLoopIteration isn't aborting properly
-	kubelet.syncLoop(tCtx, ch, kubelet)
+	kubelet.syncLoop(ch, kubelet)
 }
 
 func TestSyncPodsStartPod(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -518,12 +440,11 @@ func TestSyncPodsStartPod(t *testing.T) {
 		}),
 	}
 	kubelet.podManager.SetPods(pods)
-	kubelet.HandlePodSyncs(tCtx, pods)
+	kubelet.HandlePodSyncs(pods)
 	fakeRuntime.AssertStartedPods([]string{string(pods[0].UID)})
 }
 
 func TestHandlePodCleanupsPerQOS(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 
@@ -551,7 +472,7 @@ func TestHandlePodCleanupsPerQOS(t *testing.T) {
 	// within a goroutine so a two second delay should be enough time to
 	// mark the pod as killed (within this test case).
 
-	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
+	kubelet.HandlePodCleanups()
 
 	// assert that unwanted pods were killed
 	if actual, expected := kubelet.podWorkers.(*fakePodWorkers).triggeredDeletion, []types.UID{"12345678"}; !reflect.DeepEqual(actual, expected) {
@@ -562,9 +483,9 @@ func TestHandlePodCleanupsPerQOS(t *testing.T) {
 	// simulate Runtime.KillPod
 	fakeRuntime.PodList = nil
 
-	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
-	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
-	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
+	kubelet.HandlePodCleanups()
+	kubelet.HandlePodCleanups()
+	kubelet.HandlePodCleanups()
 
 	destroyCount := 0
 	err := wait.Poll(100*time.Millisecond, 10*time.Second, func() (bool, error) {
@@ -584,19 +505,18 @@ func TestHandlePodCleanupsPerQOS(t *testing.T) {
 	// done within a goroutine and can get called multiple times, so the
 	// Destroy() count in not deterministic on the actual number.
 	// https://github.com/kubernetes/kubernetes/blob/29fdbb065b5e0d195299eb2d260b975cbc554673/pkg/kubelet/kubelet_pods.go#L2006
-	assert.GreaterOrEqual(t, destroyCount, 1, "Expect 1 or more destroys")
+	assert.True(t, destroyCount >= 1, "Expect 1 or more destroys")
 }
 
 func TestDispatchWorkOfCompletedPod(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
 	var got bool
 	kubelet.podWorkers = &fakePodWorkers{
-		syncPodFn: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, func(), error) {
+		syncPodFn: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, error) {
 			got = true
-			return false, nil, nil
+			return false, nil
 		},
 		cache: kubelet.podCache,
 		t:     t,
@@ -659,11 +579,7 @@ func TestDispatchWorkOfCompletedPod(t *testing.T) {
 		},
 	}
 	for _, pod := range pods {
-		kubelet.podWorkers.UpdatePod(tCtx, UpdatePodOptions{
-			Pod:        pod,
-			UpdateType: kubetypes.SyncPodSync,
-			StartTime:  time.Now(),
-		})
+		kubelet.dispatchWork(pod, kubetypes.SyncPodSync, nil, time.Now())
 		if !got {
 			t.Errorf("Should not skip completed pod %q", pod.Name)
 		}
@@ -672,15 +588,14 @@ func TestDispatchWorkOfCompletedPod(t *testing.T) {
 }
 
 func TestDispatchWorkOfActivePod(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
 	var got bool
 	kubelet.podWorkers = &fakePodWorkers{
-		syncPodFn: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, func(), error) {
+		syncPodFn: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, error) {
 			got = true
-			return false, nil, nil
+			return false, nil
 		},
 		cache: kubelet.podCache,
 		t:     t,
@@ -718,11 +633,7 @@ func TestDispatchWorkOfActivePod(t *testing.T) {
 	}
 
 	for _, pod := range pods {
-		kubelet.podWorkers.UpdatePod(tCtx, UpdatePodOptions{
-			Pod:        pod,
-			UpdateType: kubetypes.SyncPodSync,
-			StartTime:  time.Now(),
-		})
+		kubelet.dispatchWork(pod, kubetypes.SyncPodSync, nil, time.Now())
 		if !got {
 			t.Errorf("Should not skip active pod %q", pod.Name)
 		}
@@ -731,7 +642,6 @@ func TestDispatchWorkOfActivePod(t *testing.T) {
 }
 
 func TestHandlePodCleanups(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 
@@ -750,7 +660,7 @@ func TestHandlePodCleanups(t *testing.T) {
 	}
 	kubelet := testKubelet.kubelet
 
-	require.NoError(t, kubelet.HandlePodCleanups(tCtx))
+	kubelet.HandlePodCleanups()
 
 	// assert that unwanted pods were queued to kill
 	if actual, expected := kubelet.podWorkers.(*fakePodWorkers).triggeredDeletion, []types.UID{"12345678"}; !reflect.DeepEqual(actual, expected) {
@@ -759,109 +669,10 @@ func TestHandlePodCleanups(t *testing.T) {
 	fakeRuntime.AssertKilledPods([]string(nil))
 }
 
-func TestVolumeAttachLimitExceededCleanup(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	const podCount = 500
-	tk := newTestKubelet(t, true /* controller-attach-detach enabled */)
-	defer tk.Cleanup()
-	kl := tk.kubelet
-
-	kl.nodeLister = testNodeLister{nodes: []*v1.Node{{
-		ObjectMeta: metav1.ObjectMeta{Name: string(kl.nodeName)},
-		Status: v1.NodeStatus{
-			Allocatable: v1.ResourceList{
-				v1.ResourcePods:   *resource.NewQuantity(1000, resource.DecimalSI),
-				v1.ResourceCPU:    resource.MustParse("10"),
-				v1.ResourceMemory: resource.MustParse("20Gi"),
-			},
-		},
-	}}}
-
-	kl.workQueue = queue.NewBasicWorkQueue(clock.RealClock{})
-	kl.podWorkers = newPodWorkers(
-		kl, kl.recorder, kl.workQueue,
-		kl.resyncInterval, backOffPeriod,
-		kl.podCache, kl.allocationManager,
-	)
-
-	kl.volumeManager = kubeletvolume.NewFakeVolumeManager(nil, 0, nil, true /* volumeAttachLimitExceededError  */)
-
-	pods, _ := newTestPodsWithResources(podCount)
-
-	kl.podManager.SetPods(pods)
-	kl.HandlePodSyncs(tCtx, pods)
-
-	// all pods must reach a terminal, Failed state due to VolumeAttachmentLimitExceeded.
-	if err := wait.PollUntilContextTimeout(
-		tCtx, 200*time.Millisecond, 30*time.Second, true,
-		func(ctx context.Context) (bool, error) {
-			for _, p := range pods {
-				st, ok := kl.statusManager.GetPodStatus(p.UID)
-				if !ok || st.Phase != v1.PodFailed && st.Reason != "VolumeAttachmentLimitExceeded" {
-					return false, nil
-				}
-			}
-			return true, nil
-		}); err != nil {
-		t.Fatalf("pods did not reach a terminal, Failed state: %v", err)
-	}
-
-	// validate that SyncTerminatedPod completed successfully for each pod.
-	if err := wait.PollUntilContextTimeout(
-		tCtx, 200*time.Millisecond, 30*time.Second, true,
-		func(ctx context.Context) (bool, error) {
-			for _, p := range pods {
-				if !kl.podWorkers.ShouldPodBeFinished(p.UID) {
-					return false, nil
-				}
-			}
-			return true, nil
-		}); err != nil {
-		t.Fatalf("pod workers did not finish cleanup: %v", err)
-	}
-
-	// validate container-level resource allocations are released.
-	for _, p := range pods {
-		cn := p.Spec.Containers[0].Name
-		if _, still := kl.allocationManager.GetContainerResourceAllocation(p.UID, cn); still {
-			t.Fatalf("allocation for pod %q container %q not released", p.Name, cn)
-		}
-	}
-}
-
-func newTestPodsWithResources(count int) (pods []*v1.Pod, containerNames []string) {
-	pods = make([]*v1.Pod, count)
-	containerNames = make([]string, count)
-	for i := 0; i < count; i++ {
-		containerName := fmt.Sprintf("container%d", i)
-		containerNames[i] = containerName
-		pods[i] = &v1.Pod{
-			Spec: v1.PodSpec{
-				HostNetwork: true,
-				Containers: []v1.Container{{
-					Name: containerName,
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{
-							v1.ResourceCPU:    resource.MustParse("1m"),
-							v1.ResourceMemory: resource.MustParse("1Mi"),
-						},
-					},
-				}},
-			},
-			ObjectMeta: metav1.ObjectMeta{
-				UID:  types.UID(strconv.Itoa(10000 + i)),
-				Name: fmt.Sprintf("pod%d", i),
-			},
-		}
-	}
-	return pods, containerNames
-}
-
 func TestHandlePodRemovesWhenSourcesAreReady(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping test in short mode.")
 	}
-	tCtx := ktesting.Init(t)
 
 	ready := false
 
@@ -886,9 +697,9 @@ func TestHandlePodRemovesWhenSourcesAreReady(t *testing.T) {
 		{Pod: fakePod},
 	}
 	kubelet := testKubelet.kubelet
-	kubelet.sourcesReady = config.NewSourcesReady(func(_ sets.Set[string]) bool { return ready })
+	kubelet.sourcesReady = config.NewSourcesReady(func(_ sets.String) bool { return ready })
 
-	kubelet.HandlePodRemoves(tCtx, pods)
+	kubelet.HandlePodRemoves(pods)
 	time.Sleep(2 * time.Second)
 
 	// Sources are not ready yet. Don't remove any pods.
@@ -897,7 +708,7 @@ func TestHandlePodRemovesWhenSourcesAreReady(t *testing.T) {
 	}
 
 	ready = true
-	kubelet.HandlePodRemoves(tCtx, pods)
+	kubelet.HandlePodRemoves(pods)
 	time.Sleep(2 * time.Second)
 
 	// Sources are ready. Remove unwanted pods.
@@ -932,7 +743,6 @@ func checkPodStatus(t *testing.T, kl *Kubelet, pod *v1.Pod, phase v1.PodPhase) {
 
 // Tests that we handle port conflicts correctly by setting the failed status in status map.
 func TestHandlePortConflicts(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -974,7 +784,7 @@ func TestHandlePortConflicts(t *testing.T) {
 		pods[1].UID: true,
 	}
 
-	kl.HandlePodAdditions(tCtx, pods)
+	kl.HandlePodAdditions(pods)
 
 	// Check pod status stored in the status map.
 	checkPodStatus(t, kl, notfittingPod, v1.PodFailed)
@@ -983,7 +793,6 @@ func TestHandlePortConflicts(t *testing.T) {
 
 // Tests that we handle host name conflicts correctly by setting the failed status in status map.
 func TestHandleHostNameConflicts(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -1018,7 +827,7 @@ func TestHandleHostNameConflicts(t *testing.T) {
 	notfittingPod := pods[0]
 	fittingPod := pods[1]
 
-	kl.HandlePodAdditions(tCtx, pods)
+	kl.HandlePodAdditions(pods)
 
 	// Check pod status stored in the status map.
 	checkPodStatus(t, kl, notfittingPod, v1.PodFailed)
@@ -1027,7 +836,6 @@ func TestHandleHostNameConflicts(t *testing.T) {
 
 // Tests that we handle not matching labels selector correctly by setting the failed status in status map.
 func TestHandleNodeSelector(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -1061,7 +869,7 @@ func TestHandleNodeSelector(t *testing.T) {
 	notfittingPod := pods[0]
 	fittingPod := pods[1]
 
-	kl.HandlePodAdditions(tCtx, pods)
+	kl.HandlePodAdditions(pods)
 
 	// Check pod status stored in the status map.
 	checkPodStatus(t, kl, notfittingPod, v1.PodFailed)
@@ -1098,7 +906,6 @@ func TestHandleNodeSelectorBasedOnOS(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
 			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 			defer testKubelet.Cleanup()
 			kl := testKubelet.kubelet
@@ -1126,7 +933,7 @@ func TestHandleNodeSelectorBasedOnOS(t *testing.T) {
 
 			pod := podWithUIDNameNsSpec("123456789", "podA", "foo", v1.PodSpec{NodeSelector: test.podSelector})
 
-			kl.HandlePodAdditions(tCtx, []*v1.Pod{pod})
+			kl.HandlePodAdditions([]*v1.Pod{pod})
 
 			// Check pod status stored in the status map.
 			checkPodStatus(t, kl, pod, test.podStatus)
@@ -1136,7 +943,6 @@ func TestHandleNodeSelectorBasedOnOS(t *testing.T) {
 
 // Tests that we handle exceeded resources correctly by setting the failed status in status map.
 func TestHandleMemExceeded(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -1182,7 +988,7 @@ func TestHandleMemExceeded(t *testing.T) {
 		pods[1].UID: true,
 	}
 
-	kl.HandlePodAdditions(tCtx, pods)
+	kl.HandlePodAdditions(pods)
 
 	// Check pod status stored in the status map.
 	checkPodStatus(t, kl, notfittingPod, v1.PodFailed)
@@ -1192,8 +998,7 @@ func TestHandleMemExceeded(t *testing.T) {
 // Tests that we handle result of interface UpdatePluginResources correctly
 // by setting corresponding status in status map.
 func TestHandlePluginResources(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	testKubelet := newTestKubeletExcludeAdmitHandlers(t, false /* controllerAttachDetachEnabled */, false /*enableResizing*/)
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
 
@@ -1246,7 +1051,8 @@ func TestHandlePluginResources(t *testing.T) {
 	}
 
 	// add updatePluginResourcesFunc to admission handler, to test it's behavior.
-	kl.allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{lifecycle.NewPredicateAdmitHandler(kl.GetCachedNode, lifecycle.NewAdmissionFailureHandlerStub(), updatePluginResourcesFunc)})
+	kl.admitHandlers = lifecycle.PodAdmitHandlers{}
+	kl.admitHandlers.AddPodAdmitHandler(lifecycle.NewPredicateAdmitHandler(kl.getNodeAnyWay, lifecycle.NewAdmissionFailureHandlerStub(), updatePluginResourcesFunc))
 
 	recorder := record.NewFakeRecorder(20)
 	nodeRef := &v1.ObjectReference{
@@ -1314,7 +1120,7 @@ func TestHandlePluginResources(t *testing.T) {
 	missingPod := podWithUIDNameNsSpec("3", "missingpod", "foo", missingPodSpec)
 	failedPod := podWithUIDNameNsSpec("4", "failedpod", "foo", failedPodSpec)
 
-	kl.HandlePodAdditions(tCtx, []*v1.Pod{fittingPod, emptyPod, missingPod, failedPod})
+	kl.HandlePodAdditions([]*v1.Pod{fittingPod, emptyPod, missingPod, failedPod})
 
 	// Check pod status stored in the status map.
 	checkPodStatus(t, kl, fittingPod, v1.PodPending)
@@ -1325,7 +1131,6 @@ func TestHandlePluginResources(t *testing.T) {
 
 // TODO(filipg): This test should be removed once StatusSyncer can do garbage collection without external signal.
 func TestPurgingObsoleteStatusMapEntries(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 
@@ -1336,13 +1141,13 @@ func TestPurgingObsoleteStatusMapEntries(t *testing.T) {
 	}
 	podToTest := pods[1]
 	// Run once to populate the status map.
-	kl.HandlePodAdditions(tCtx, pods)
+	kl.HandlePodAdditions(pods)
 	if _, found := kl.statusManager.GetPodStatus(podToTest.UID); !found {
 		t.Fatalf("expected to have status cached for pod2")
 	}
 	// Sync with empty pods so that the entry in status map will be removed.
 	kl.podManager.SetPods([]*v1.Pod{})
-	require.NoError(t, kl.HandlePodCleanups(tCtx))
+	kl.HandlePodCleanups()
 	if _, found := kl.statusManager.GetPodStatus(podToTest.UID); found {
 		t.Fatalf("expected to not have status cached for pod2")
 	}
@@ -1479,21 +1284,21 @@ func TestValidateContainerLogStatus(t *testing.T) {
 		podStatus := &v1.PodStatus{ContainerStatuses: tc.statuses}
 		_, err := kubelet.validateContainerLogStatus("podName", podStatus, containerName, previous)
 		if !tc.success {
-			assert.Errorf(t, err, "[case %d] error", i)
+			assert.Error(t, err, fmt.Sprintf("[case %d] error", i))
 		} else {
-			assert.NoErrorf(t, err, "[case %d] error", i)
+			assert.NoError(t, err, "[case %d] error", i)
 		}
 		// Access the log of the previous, terminated container
 		previous = true
 		_, err = kubelet.validateContainerLogStatus("podName", podStatus, containerName, previous)
 		if !tc.pSuccess {
-			assert.Errorf(t, err, "[case %d] error", i)
+			assert.Error(t, err, fmt.Sprintf("[case %d] error", i))
 		} else {
-			assert.NoErrorf(t, err, "[case %d] error", i)
+			assert.NoError(t, err, "[case %d] error", i)
 		}
 		// Access the log of a container that's not in the pod
 		_, err = kubelet.validateContainerLogStatus("podName", podStatus, "blah", false)
-		assert.Errorf(t, err, "[case %d] invalid container name should cause an error", i)
+		assert.Error(t, err, fmt.Sprintf("[case %d] invalid container name should cause an error", i))
 	}
 }
 
@@ -1512,8 +1317,8 @@ func TestCreateMirrorPod(t *testing.T) {
 		},
 	}
 	for _, tt := range tests {
+		tt := tt
 		t.Run(tt.name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
 			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 			defer testKubelet.Cleanup()
 
@@ -1523,7 +1328,7 @@ func TestCreateMirrorPod(t *testing.T) {
 			pod.Annotations[kubetypes.ConfigSourceAnnotationKey] = "file"
 			pods := []*v1.Pod{pod}
 			kl.podManager.SetPods(pods)
-			isTerminal, _, err := kl.SyncPod(tCtx, tt.updateType, pod, nil, &kubecontainer.PodStatus{})
+			isTerminal, err := kl.syncPod(context.Background(), tt.updateType, pod, nil, &kubecontainer.PodStatus{})
 			assert.NoError(t, err)
 			if isTerminal {
 				t.Fatalf("pod should not be terminal: %#v", pod)
@@ -1536,7 +1341,6 @@ func TestCreateMirrorPod(t *testing.T) {
 }
 
 func TestDeleteOutdatedMirrorPod(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 
@@ -1560,7 +1364,7 @@ func TestDeleteOutdatedMirrorPod(t *testing.T) {
 
 	pods := []*v1.Pod{pod, mirrorPod}
 	kl.podManager.SetPods(pods)
-	isTerminal, _, err := kl.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, mirrorPod, &kubecontainer.PodStatus{})
+	isTerminal, err := kl.syncPod(context.Background(), kubetypes.SyncPodUpdate, pod, mirrorPod, &kubecontainer.PodStatus{})
 	assert.NoError(t, err)
 	if isTerminal {
 		t.Fatalf("pod should not be terminal: %#v", pod)
@@ -1573,7 +1377,6 @@ func TestDeleteOutdatedMirrorPod(t *testing.T) {
 }
 
 func TestDeleteOrphanedMirrorPods(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 
@@ -1623,8 +1426,8 @@ func TestDeleteOrphanedMirrorPods(t *testing.T) {
 	}
 
 	// Sync with an empty pod list to delete all mirror pods.
-	require.NoError(t, kl.HandlePodCleanups(tCtx))
-	assert.Empty(t, manager.GetPods(), "Expected no mirror pods")
+	kl.HandlePodCleanups()
+	assert.Len(t, manager.GetPods(), 0, "Expected 0 mirror pods")
 	for i, pod := range orphanPods {
 		name := kubecontainer.GetPodFullName(pod)
 		creates, deletes := manager.GetCounts(name)
@@ -1641,8 +1444,71 @@ func TestDeleteOrphanedMirrorPods(t *testing.T) {
 	}
 }
 
+func TestGetContainerInfoForMirrorPods(t *testing.T) {
+	// pods contain one static and one mirror pod with the same name but
+	// different UIDs.
+	pods := []*v1.Pod{
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       "1234",
+				Name:      "qux",
+				Namespace: "ns",
+				Annotations: map[string]string{
+					kubetypes.ConfigSourceAnnotationKey: "file",
+				},
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{Name: "foo"},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{
+				UID:       "5678",
+				Name:      "qux",
+				Namespace: "ns",
+				Annotations: map[string]string{
+					kubetypes.ConfigSourceAnnotationKey: "api",
+					kubetypes.ConfigMirrorAnnotationKey: "mirror",
+				},
+			},
+			Spec: v1.PodSpec{
+				Containers: []v1.Container{
+					{Name: "foo"},
+				},
+			},
+		},
+	}
+
+	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
+	defer testKubelet.Cleanup()
+	fakeRuntime := testKubelet.fakeRuntime
+	cadvisorReq := &cadvisorapi.ContainerInfoRequest{}
+	kubelet := testKubelet.kubelet
+
+	fakeRuntime.PodList = []*containertest.FakePod{
+		{Pod: &kubecontainer.Pod{
+			ID:        "1234",
+			Name:      "qux",
+			Namespace: "ns",
+			Containers: []*kubecontainer.Container{
+				{
+					Name: "foo",
+					ID:   kubecontainer.ContainerID{Type: "test", ID: "ab2cdf"},
+				},
+			},
+		}},
+	}
+
+	kubelet.podManager.SetPods(pods)
+	// Use the mirror pod UID to retrieve the stats.
+	stats, err := kubelet.GetContainerInfo("qux_ns", "5678", "foo", cadvisorReq)
+	assert.NoError(t, err)
+	require.NotNil(t, stats)
+}
+
 func TestNetworkErrorsWithoutHostNetwork(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -1658,7 +1524,7 @@ func TestNetworkErrorsWithoutHostNetwork(t *testing.T) {
 	})
 
 	kubelet.podManager.SetPods([]*v1.Pod{pod})
-	isTerminal, _, err := kubelet.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, &kubecontainer.PodStatus{})
+	isTerminal, err := kubelet.syncPod(context.Background(), kubetypes.SyncPodUpdate, pod, nil, &kubecontainer.PodStatus{})
 	assert.Error(t, err, "expected pod with hostNetwork=false to fail when network in error")
 	if isTerminal {
 		t.Fatalf("pod should not be terminal: %#v", pod)
@@ -1666,7 +1532,7 @@ func TestNetworkErrorsWithoutHostNetwork(t *testing.T) {
 
 	pod.Annotations[kubetypes.ConfigSourceAnnotationKey] = kubetypes.FileSource
 	pod.Spec.HostNetwork = true
-	isTerminal, _, err = kubelet.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, &kubecontainer.PodStatus{})
+	isTerminal, err = kubelet.syncPod(context.Background(), kubetypes.SyncPodUpdate, pod, nil, &kubecontainer.PodStatus{})
 	assert.NoError(t, err, "expected pod with hostNetwork=true to succeed when network in error")
 	if isTerminal {
 		t.Fatalf("pod should not be terminal: %#v", pod)
@@ -1674,7 +1540,6 @@ func TestNetworkErrorsWithoutHostNetwork(t *testing.T) {
 }
 
 func TestFilterOutInactivePods(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -1702,7 +1567,7 @@ func TestFilterOutInactivePods(t *testing.T) {
 
 	// pod that is running but has been rejected by admission is excluded
 	pods[5].Status.Phase = v1.PodRunning
-	kubelet.statusManager.SetPodStatus(logger, pods[5], v1.PodStatus{Phase: v1.PodFailed})
+	kubelet.statusManager.SetPodStatus(pods[5], v1.PodStatus{Phase: v1.PodFailed})
 
 	// pod that is running according to the api but is known terminated is excluded
 	pods[6].Status.Phase = v1.PodRunning
@@ -1799,13 +1664,11 @@ func TestCheckpointContainer(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
 			options := &runtimeapi.CheckpointContainerRequest{}
 			if test.checkpointLocation != "" {
 				options.Location = test.checkpointLocation
 			}
 			status := kubelet.CheckpointContainer(
-				tCtx,
 				fakePod.Pod.ID,
 				fmt.Sprintf(
 					"%s_%s",
@@ -1815,7 +1678,7 @@ func TestCheckpointContainer(t *testing.T) {
 				test.containerName,
 				options,
 			)
-			require.Equal(t, test.expectedStatus, status)
+			require.Equal(t, status, test.expectedStatus)
 
 			if status != nil {
 				return
@@ -1839,7 +1702,6 @@ func TestCheckpointContainer(t *testing.T) {
 }
 
 func TestSyncPodsSetStatusToFailedForPodsThatRunTooLong(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	fakeRuntime := testKubelet.fakeRuntime
@@ -1880,7 +1742,7 @@ func TestSyncPodsSetStatusToFailedForPodsThatRunTooLong(t *testing.T) {
 	}
 
 	// Let the pod worker sets the status to fail after this sync.
-	kubelet.HandlePodUpdates(tCtx, pods)
+	kubelet.HandlePodUpdates(pods)
 	status, found := kubelet.statusManager.GetPodStatus(pods[0].UID)
 	assert.True(t, found, "expected to found status for pod %q", pods[0].UID)
 	assert.Equal(t, v1.PodFailed, status.Phase)
@@ -1889,7 +1751,6 @@ func TestSyncPodsSetStatusToFailedForPodsThatRunTooLong(t *testing.T) {
 }
 
 func TestSyncPodsDoesNotSetPodsThatDidNotRunTooLongToFailed(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	fakeRuntime := testKubelet.fakeRuntime
@@ -1931,7 +1792,7 @@ func TestSyncPodsDoesNotSetPodsThatDidNotRunTooLongToFailed(t *testing.T) {
 	}
 
 	kubelet.podManager.SetPods(pods)
-	kubelet.HandlePodUpdates(tCtx, pods)
+	kubelet.HandlePodUpdates(pods)
 	status, found := kubelet.statusManager.GetPodStatus(pods[0].UID)
 	assert.True(t, found, "expected to found status for pod %q", pods[0].UID)
 	assert.NotEqual(t, v1.PodFailed, status.Phase)
@@ -1955,7 +1816,6 @@ func podWithUIDNameNsSpec(uid types.UID, name, namespace string, spec v1.PodSpec
 }
 
 func TestDeletePodDirsForDeletedPods(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -1966,26 +1826,25 @@ func TestDeletePodDirsForDeletedPods(t *testing.T) {
 
 	kl.podManager.SetPods(pods)
 	// Sync to create pod directories.
-	kl.HandlePodSyncs(tCtx, kl.podManager.GetPods())
+	kl.HandlePodSyncs(kl.podManager.GetPods())
 	for i := range pods {
 		assert.True(t, dirExists(kl.getPodDir(pods[i].UID)), "Expected directory to exist for pod %d", i)
 	}
 
 	// Pod 1 has been deleted and no longer exists.
 	kl.podManager.SetPods([]*v1.Pod{pods[0]})
-	require.NoError(t, kl.HandlePodCleanups(tCtx))
+	kl.HandlePodCleanups()
 	assert.True(t, dirExists(kl.getPodDir(pods[0].UID)), "Expected directory to exist for pod 0")
 	assert.False(t, dirExists(kl.getPodDir(pods[1].UID)), "Expected directory to be deleted for pod 1")
 }
 
 func syncAndVerifyPodDir(t *testing.T, testKubelet *TestKubelet, pods []*v1.Pod, podsToCheck []*v1.Pod, shouldExist bool) {
-	tCtx := ktesting.Init(t)
 	t.Helper()
 	kl := testKubelet.kubelet
 
 	kl.podManager.SetPods(pods)
-	kl.HandlePodSyncs(tCtx, pods)
-	require.NoError(t, kl.HandlePodCleanups(tCtx))
+	kl.HandlePodSyncs(pods)
+	kl.HandlePodCleanups()
 	for i, pod := range podsToCheck {
 		exist := dirExists(kl.getPodDir(pod.UID))
 		assert.Equal(t, shouldExist, exist, "directory of pod %d", i)
@@ -1993,7 +1852,6 @@ func syncAndVerifyPodDir(t *testing.T, testKubelet *TestKubelet, pods []*v1.Pod,
 }
 
 func TestDoesNotDeletePodDirsForTerminatedPods(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -2005,8 +1863,8 @@ func TestDoesNotDeletePodDirsForTerminatedPods(t *testing.T) {
 	syncAndVerifyPodDir(t, testKubelet, pods, pods, true)
 	// Pod 1 failed, and pod 2 succeeded. None of the pod directories should be
 	// deleted.
-	kl.statusManager.SetPodStatus(logger, pods[1], v1.PodStatus{Phase: v1.PodFailed})
-	kl.statusManager.SetPodStatus(logger, pods[2], v1.PodStatus{Phase: v1.PodSucceeded})
+	kl.statusManager.SetPodStatus(pods[1], v1.PodStatus{Phase: v1.PodFailed})
+	kl.statusManager.SetPodStatus(pods[2], v1.PodStatus{Phase: v1.PodSucceeded})
 	syncAndVerifyPodDir(t, testKubelet, pods, pods, true)
 }
 
@@ -2072,7 +1930,6 @@ func TestGetPodsToSync(t *testing.T) {
 }
 
 func TestGenerateAPIPodStatusWithSortedContainers(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -2108,7 +1965,7 @@ func TestGenerateAPIPodStatusWithSortedContainers(t *testing.T) {
 		ContainerStatuses: cStatuses,
 	}
 	for i := 0; i < 5; i++ {
-		apiStatus := kubelet.generateAPIPodStatus(tCtx, pod, status, false)
+		apiStatus := kubelet.generateAPIPodStatus(pod, status)
 		for i, c := range apiStatus.ContainerStatuses {
 			if expectedOrder[i] != c.Name {
 				t.Fatalf("Container status not sorted, expected %v at index %d, but found %v", expectedOrder[i], i, c.Name)
@@ -2126,7 +1983,6 @@ func verifyContainerStatuses(t *testing.T, statuses []v1.ContainerStatus, expect
 
 // Test generateAPIPodStatus with different reason cache and old api pod status.
 func TestGenerateAPIPodStatusWithReasonCache(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	// The following waiting reason and message  are generated in convertStatusToAPIStatus()
 	testTimestamp := time.Unix(123456789, 987654321)
 	testErrorReason := fmt.Errorf("test-error")
@@ -2306,7 +2162,7 @@ func TestGenerateAPIPodStatusWithReasonCache(t *testing.T) {
 				"unknown": {Terminated: &v1.ContainerStateTerminated{
 					ExitCode: 137,
 					Message:  "The container could not be located when the pod was terminated",
-					Reason:   kubecontainer.ContainerReasonStatusUnknown,
+					Reason:   "ContainerStatusUnknown",
 				}},
 			},
 			expectedLastTerminationState: map[string]v1.ContainerState{
@@ -2323,7 +2179,7 @@ func TestGenerateAPIPodStatusWithReasonCache(t *testing.T) {
 		pod.Spec.Containers = test.containers
 		pod.Status.ContainerStatuses = test.oldStatuses
 		podStatus.ContainerStatuses = test.statuses
-		apiStatus := kubelet.generateAPIPodStatus(tCtx, pod, podStatus, false)
+		apiStatus := kubelet.generateAPIPodStatus(pod, podStatus)
 		verifyContainerStatuses(t, apiStatus.ContainerStatuses, test.expectedState, test.expectedLastTerminationState, fmt.Sprintf("case %d", i))
 	}
 
@@ -2336,7 +2192,7 @@ func TestGenerateAPIPodStatusWithReasonCache(t *testing.T) {
 		pod.Spec.InitContainers = test.containers
 		pod.Status.InitContainerStatuses = test.oldStatuses
 		podStatus.ContainerStatuses = test.statuses
-		apiStatus := kubelet.generateAPIPodStatus(tCtx, pod, podStatus, false)
+		apiStatus := kubelet.generateAPIPodStatus(pod, podStatus)
 		expectedState := test.expectedState
 		if test.expectedInitState != nil {
 			expectedState = test.expectedInitState
@@ -2347,7 +2203,6 @@ func TestGenerateAPIPodStatusWithReasonCache(t *testing.T) {
 
 // Test generateAPIPodStatus with different restart policies.
 func TestGenerateAPIPodStatusWithDifferentRestartPolicies(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testErrorReason := fmt.Errorf("test-error")
 	emptyContainerID := (&kubecontainer.ContainerID{}).String()
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
@@ -2476,14 +2331,14 @@ func TestGenerateAPIPodStatusWithDifferentRestartPolicies(t *testing.T) {
 		pod.Spec.RestartPolicy = test.restartPolicy
 		// Test normal containers
 		pod.Spec.Containers = containers
-		apiStatus := kubelet.generateAPIPodStatus(tCtx, pod, podStatus, false)
+		apiStatus := kubelet.generateAPIPodStatus(pod, podStatus)
 		expectedState, expectedLastTerminationState := test.expectedState, test.expectedLastTerminationState
 		verifyContainerStatuses(t, apiStatus.ContainerStatuses, expectedState, expectedLastTerminationState, fmt.Sprintf("case %d", c))
 		pod.Spec.Containers = nil
 
 		// Test init containers
 		pod.Spec.InitContainers = containers
-		apiStatus = kubelet.generateAPIPodStatus(tCtx, pod, podStatus, false)
+		apiStatus = kubelet.generateAPIPodStatus(pod, podStatus)
 		if test.expectedInitState != nil {
 			expectedState = test.expectedInitState
 		}
@@ -2492,211 +2347,6 @@ func TestGenerateAPIPodStatusWithDifferentRestartPolicies(t *testing.T) {
 		}
 		verifyContainerStatuses(t, apiStatus.InitContainerStatuses, expectedState, expectedLastTerminationState, fmt.Sprintf("case %d", c))
 		pod.Spec.InitContainers = nil
-	}
-}
-
-// Test generateAPIPodStatus with different container-level restart policies.
-func TestGenerateAPIPodStatusWithContainerRestartPolicies(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	var (
-		containerRestartPolicyAlways    = v1.ContainerRestartPolicyAlways
-		containerRestartPolicyOnFailure = v1.ContainerRestartPolicyOnFailure
-		containerRestartPolicyNever     = v1.ContainerRestartPolicyNever
-	)
-	testErrorReason := fmt.Errorf("test-error")
-	emptyContainerID := (&kubecontainer.ContainerID{}).String()
-	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-	pod := podWithUIDNameNs("12345678", "foo", "new")
-	podStatus := &kubecontainer.PodStatus{
-		ID:        pod.UID,
-		Name:      pod.Name,
-		Namespace: pod.Namespace,
-		ContainerStatuses: []*kubecontainer.Status{
-			{
-				Name:     "succeed",
-				State:    kubecontainer.ContainerStateExited,
-				ExitCode: 0,
-			},
-			{
-				Name:     "failed",
-				State:    kubecontainer.ContainerStateExited,
-				ExitCode: 1,
-			},
-			{
-				Name:     "succeed",
-				State:    kubecontainer.ContainerStateExited,
-				ExitCode: 2,
-			},
-			{
-				Name:     "failed",
-				State:    kubecontainer.ContainerStateExited,
-				ExitCode: 3,
-			},
-		},
-	}
-	kubelet.reasonCache.add(pod.UID, "succeed", testErrorReason, "")
-	kubelet.reasonCache.add(pod.UID, "failed", testErrorReason, "")
-
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ContainerRestartRules, true)
-	for _, test := range []struct {
-		desc                         string
-		containers                   []v1.Container
-		expectedState                map[string]v1.ContainerState
-		expectedLastTerminationState map[string]v1.ContainerState
-	}{
-		{
-			desc: "container restart policy rules match",
-			containers: []v1.Container{
-				{
-					Name:          "failed",
-					RestartPolicy: &containerRestartPolicyNever,
-					RestartPolicyRules: []v1.ContainerRestartRule{{
-						Action: v1.ContainerRestartRuleActionRestart,
-						ExitCodes: &v1.ContainerRestartRuleOnExitCodes{
-							Operator: v1.ContainerRestartRuleOnExitCodesOpIn,
-							Values:   []int32{1},
-						},
-					}},
-				},
-			},
-			expectedState: map[string]v1.ContainerState{
-				"failed": {Waiting: &v1.ContainerStateWaiting{Reason: testErrorReason.Error()}},
-			},
-			expectedLastTerminationState: map[string]v1.ContainerState{
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    1,
-					ContainerID: emptyContainerID,
-				}},
-			},
-		},
-		{
-			desc: "container restart policy rules not match",
-			containers: []v1.Container{
-				{
-					Name:          "failed",
-					RestartPolicy: &containerRestartPolicyNever,
-					RestartPolicyRules: []v1.ContainerRestartRule{{
-						Action: v1.ContainerRestartRuleActionRestart,
-						ExitCodes: &v1.ContainerRestartRuleOnExitCodes{
-							Operator: v1.ContainerRestartRuleOnExitCodesOpIn,
-							Values:   []int32{2},
-						},
-					}},
-				},
-			},
-			expectedState: map[string]v1.ContainerState{
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    1,
-					ContainerID: emptyContainerID,
-				}},
-			},
-			expectedLastTerminationState: map[string]v1.ContainerState{
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    3,
-					ContainerID: emptyContainerID,
-				}},
-			},
-		},
-		{
-			desc: "container restart policy never",
-			containers: []v1.Container{
-				{
-					Name:          "succeed",
-					RestartPolicy: &containerRestartPolicyNever,
-				},
-				{
-					Name:          "failed",
-					RestartPolicy: &containerRestartPolicyNever,
-				},
-			},
-			expectedState: map[string]v1.ContainerState{
-				"succeed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    0,
-					ContainerID: emptyContainerID,
-				}},
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    1,
-					ContainerID: emptyContainerID,
-				}},
-			},
-			expectedLastTerminationState: map[string]v1.ContainerState{
-				"succeed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    2,
-					ContainerID: emptyContainerID,
-				}},
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    3,
-					ContainerID: emptyContainerID,
-				}},
-			},
-		},
-		{
-			desc: "container restart policy OnFailure",
-			containers: []v1.Container{
-				{
-					Name:          "succeed",
-					RestartPolicy: &containerRestartPolicyOnFailure,
-				},
-				{
-					Name:          "failed",
-					RestartPolicy: &containerRestartPolicyOnFailure,
-				},
-			},
-			expectedState: map[string]v1.ContainerState{
-				"succeed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    0,
-					ContainerID: emptyContainerID,
-				}},
-				"failed": {Waiting: &v1.ContainerStateWaiting{Reason: testErrorReason.Error()}},
-			},
-			expectedLastTerminationState: map[string]v1.ContainerState{
-				"succeed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    2,
-					ContainerID: emptyContainerID,
-				}},
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    1,
-					ContainerID: emptyContainerID,
-				}},
-			},
-		},
-		{
-			desc: "container restart policy Always",
-			containers: []v1.Container{
-				{
-					Name:          "succeed",
-					RestartPolicy: &containerRestartPolicyAlways,
-				},
-				{
-					Name:          "failed",
-					RestartPolicy: &containerRestartPolicyAlways,
-				},
-			},
-			expectedState: map[string]v1.ContainerState{
-				"succeed": {Waiting: &v1.ContainerStateWaiting{Reason: testErrorReason.Error()}},
-				"failed":  {Waiting: &v1.ContainerStateWaiting{Reason: testErrorReason.Error()}},
-			},
-			expectedLastTerminationState: map[string]v1.ContainerState{
-				"succeed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    0,
-					ContainerID: emptyContainerID,
-				}},
-				"failed": {Terminated: &v1.ContainerStateTerminated{
-					ExitCode:    1,
-					ContainerID: emptyContainerID,
-				}},
-			},
-		},
-	} {
-		pod.Spec.RestartPolicy = v1.RestartPolicyAlways
-		// Test normal containers
-		pod.Spec.Containers = test.containers
-		apiStatus := kubelet.generateAPIPodStatus(tCtx, pod, podStatus, false)
-		expectedState, expectedLastTerminationState := test.expectedState, test.expectedLastTerminationState
-		verifyContainerStatuses(t, apiStatus.ContainerStatuses, expectedState, expectedLastTerminationState, test.desc)
-		pod.Spec.Containers = nil
 	}
 }
 
@@ -2718,7 +2368,6 @@ func (a *testPodAdmitHandler) Admit(attrs *lifecycle.PodAdmitAttributes) lifecyc
 
 // Test verifies that the kubelet invokes an admission handler during HandlePodAdditions.
 func TestHandlePodAdditionsInvokesPodAdmitHandlers(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -2753,228 +2402,13 @@ func TestHandlePodAdditionsInvokesPodAdmitHandlers(t *testing.T) {
 	podToAdmit := pods[1]
 	podsToReject := []*v1.Pod{podToReject}
 
-	kl.allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{&testPodAdmitHandler{podsToReject: podsToReject}})
+	kl.admitHandlers.AddPodAdmitHandler(&testPodAdmitHandler{podsToReject: podsToReject})
 
-	kl.HandlePodAdditions(tCtx, pods)
+	kl.HandlePodAdditions(pods)
 
 	// Check pod status stored in the status map.
 	checkPodStatus(t, kl, podToReject, v1.PodFailed)
 	checkPodStatus(t, kl, podToAdmit, v1.PodPending)
-}
-
-func TestPodResourceAllocationReset(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
-	testKubelet := newTestKubelet(t, false)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-
-	// fakePodWorkers triggers syncPodFn synchronously on update. We overwrite it here to
-	// avoid calling kubelet.SyncPod, which performs resize resource allocation.
-	kubelet.podWorkers.(*fakePodWorkers).syncPodFn =
-		func(_ context.Context, _ kubetypes.SyncPodType, _, _ *v1.Pod, _ *kubecontainer.PodStatus) (bool, func(), error) {
-			return false, nil, nil
-		}
-
-	nodes := []*v1.Node{
-		{
-			ObjectMeta: metav1.ObjectMeta{Name: testKubeletHostname},
-			Status: v1.NodeStatus{
-				Capacity: v1.ResourceList{
-					v1.ResourceCPU:    resource.MustParse("8"),
-					v1.ResourceMemory: resource.MustParse("8Gi"),
-				},
-				Allocatable: v1.ResourceList{
-					v1.ResourceCPU:    resource.MustParse("4"),
-					v1.ResourceMemory: resource.MustParse("4Gi"),
-					v1.ResourcePods:   *resource.NewQuantity(40, resource.DecimalSI),
-				},
-			},
-		},
-	}
-	kubelet.nodeLister = testNodeLister{nodes: nodes}
-
-	cpu500m := resource.MustParse("500m")
-	cpu800m := resource.MustParse("800m")
-	mem500M := resource.MustParse("500Mi")
-	mem800M := resource.MustParse("800Mi")
-	cpu500mMem500MPodSpec := &v1.PodSpec{
-		Containers: []v1.Container{
-			{
-				Name: "c1",
-				Resources: v1.ResourceRequirements{
-					Requests: v1.ResourceList{v1.ResourceCPU: cpu500m, v1.ResourceMemory: mem500M},
-				},
-			},
-		},
-	}
-	cpu800mMem800MPodSpec := cpu500mMem500MPodSpec.DeepCopy()
-	cpu800mMem800MPodSpec.Containers[0].Resources.Requests = v1.ResourceList{v1.ResourceCPU: cpu800m, v1.ResourceMemory: mem800M}
-	cpu800mPodSpec := cpu500mMem500MPodSpec.DeepCopy()
-	cpu800mPodSpec.Containers[0].Resources.Requests = v1.ResourceList{v1.ResourceCPU: cpu800m}
-	mem800MPodSpec := cpu500mMem500MPodSpec.DeepCopy()
-	mem800MPodSpec.Containers[0].Resources.Requests = v1.ResourceList{v1.ResourceMemory: mem800M}
-
-	cpu500mPodSpec := cpu500mMem500MPodSpec.DeepCopy()
-	cpu500mPodSpec.Containers[0].Resources.Requests = v1.ResourceList{v1.ResourceCPU: cpu500m}
-	mem500MPodSpec := cpu500mMem500MPodSpec.DeepCopy()
-	mem500MPodSpec.Containers[0].Resources.Requests = v1.ResourceList{v1.ResourceMemory: mem500M}
-	emptyPodSpec := cpu500mMem500MPodSpec.DeepCopy()
-	emptyPodSpec.Containers[0].Resources.Requests = v1.ResourceList{}
-
-	tests := []struct {
-		name                       string
-		pod                        *v1.Pod
-		existingPodAllocation      *v1.Pod
-		expectedPodResourceInfoMap state.PodResourceInfoMap
-	}{
-		{
-			name: "Having both memory and cpu, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("1", "pod1", "foo", *cpu500mMem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"1": {
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mMem500MPodSpec.Containers[0].Name: cpu500mMem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "Having both memory and cpu, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("2", "pod2", "foo", *cpu500mMem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("2", "pod2", "foo", *cpu500mMem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"2": {
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mMem500MPodSpec.Containers[0].Name: cpu500mMem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "Having both memory and cpu, resource allocation exists (with different value)",
-			pod:                   podWithUIDNameNsSpec("3", "pod3", "foo", *cpu500mMem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("3", "pod3", "foo", *cpu800mMem800MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"3": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu800mMem800MPodSpec.Containers[0].Name: cpu800mMem800MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name: "Only has cpu, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("4", "pod5", "foo", *cpu500mPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"4": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mPodSpec.Containers[0].Name: cpu500mPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "Only has cpu, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("5", "pod5", "foo", *cpu500mPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("5", "pod5", "foo", *cpu500mPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"5": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu500mPodSpec.Containers[0].Name: cpu500mPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "Only has cpu, resource allocation exists (with different value)",
-			pod:                   podWithUIDNameNsSpec("6", "pod6", "foo", *cpu500mPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("6", "pod6", "foo", *cpu800mPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"6": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						cpu800mPodSpec.Containers[0].Name: cpu800mPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name: "Only has memory, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("7", "pod7", "foo", *mem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"7": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						mem500MPodSpec.Containers[0].Name: mem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "Only has memory, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("8", "pod8", "foo", *mem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("8", "pod8", "foo", *mem500MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"8": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						mem500MPodSpec.Containers[0].Name: mem500MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "Only has memory, resource allocation exists (with different value)",
-			pod:                   podWithUIDNameNsSpec("9", "pod9", "foo", *mem500MPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("9", "pod9", "foo", *mem800MPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"9": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						mem800MPodSpec.Containers[0].Name: mem800MPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name: "No CPU and memory, resource allocation not exists",
-			pod:  podWithUIDNameNsSpec("10", "pod10", "foo", *emptyPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"10": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						emptyPodSpec.Containers[0].Name: emptyPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-		{
-			name:                  "No CPU and memory, resource allocation exists",
-			pod:                   podWithUIDNameNsSpec("11", "pod11", "foo", *emptyPodSpec),
-			existingPodAllocation: podWithUIDNameNsSpec("11", "pod11", "foo", *emptyPodSpec),
-			expectedPodResourceInfoMap: state.PodResourceInfoMap{
-				"11": state.PodResourceInfo{
-					ContainerResources: map[string]v1.ResourceRequirements{
-						emptyPodSpec.Containers[0].Name: emptyPodSpec.Containers[0].Resources,
-					},
-				},
-			},
-		},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
-			if tc.existingPodAllocation != nil {
-				// when kubelet restarts, AllocatedResources has already existed before adding pod
-				err := kubelet.allocationManager.SetAllocatedResources(tc.existingPodAllocation)
-				if err != nil {
-					t.Fatalf("failed to set pod allocation: %v", err)
-				}
-			}
-			kubelet.HandlePodAdditions(tCtx, []*v1.Pod{tc.pod})
-
-			allocatedResources, found := kubelet.allocationManager.GetContainerResourceAllocation(tc.pod.UID, tc.pod.Spec.Containers[0].Name)
-			if !found {
-				t.Fatalf("resource allocation should exist: (pod: %#v, container: %s)", tc.pod, tc.pod.Spec.Containers[0].Name)
-			}
-			assert.Equal(t, tc.expectedPodResourceInfoMap[tc.pod.UID].ContainerResources[tc.pod.Spec.Containers[0].Name], allocatedResources, tc.name)
-		})
-	}
 }
 
 // testPodSyncLoopHandler is a lifecycle.PodSyncLoopHandler that is used for testing.
@@ -3031,7 +2465,6 @@ func (a *testPodSyncHandler) ShouldEvict(pod *v1.Pod) lifecycle.ShouldEvictRespo
 
 // TestGenerateAPIPodStatusInvokesPodSyncHandlers invokes the handlers and reports the proper status
 func TestGenerateAPIPodStatusInvokesPodSyncHandlers(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kubelet := testKubelet.kubelet
@@ -3043,14 +2476,13 @@ func TestGenerateAPIPodStatusInvokesPodSyncHandlers(t *testing.T) {
 		Name:      pod.Name,
 		Namespace: pod.Namespace,
 	}
-	apiStatus := kubelet.generateAPIPodStatus(tCtx, pod, status, false)
+	apiStatus := kubelet.generateAPIPodStatus(pod, status)
 	require.Equal(t, v1.PodFailed, apiStatus.Phase)
 	require.Equal(t, "Evicted", apiStatus.Reason)
 	require.Equal(t, "because", apiStatus.Message)
 }
 
 func TestSyncTerminatingPodKillPod(t *testing.T) {
-	tCtx := ktesting.Init(t)
 	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
 	defer testKubelet.Cleanup()
 	kl := testKubelet.kubelet
@@ -3065,7 +2497,7 @@ func TestSyncTerminatingPodKillPod(t *testing.T) {
 	kl.podManager.SetPods(pods)
 	podStatus := &kubecontainer.PodStatus{ID: pod.UID}
 	gracePeriodOverride := int64(0)
-	err := kl.SyncTerminatingPod(tCtx, pod, podStatus, &gracePeriodOverride, func(podStatus *v1.PodStatus) {
+	err := kl.syncTerminatingPod(context.Background(), pod, podStatus, nil, &gracePeriodOverride, func(podStatus *v1.PodStatus) {
 		podStatus.Phase = v1.PodFailed
 		podStatus.Reason = "reason"
 		podStatus.Message = "message"
@@ -3106,7 +2538,6 @@ func TestSyncLabels(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			tCtx := ktesting.Init(t)
 			testKubelet := newTestKubelet(t, false)
 			defer testKubelet.Cleanup()
 			kl := testKubelet.kubelet
@@ -3115,7 +2546,7 @@ func TestSyncLabels(t *testing.T) {
 			test.existingNode.Name = string(kl.nodeName)
 
 			kl.nodeLister = testNodeLister{nodes: []*v1.Node{test.existingNode}}
-			go func() { kl.syncNodeStatus(tCtx) }()
+			go func() { kl.syncNodeStatus() }()
 
 			err := retryWithExponentialBackOff(
 				100*time.Millisecond,
@@ -3179,19 +2610,25 @@ func TestSyncLabels(t *testing.T) {
 func waitForVolumeUnmount(
 	volumeManager kubeletvolume.VolumeManager,
 	pod *v1.Pod) error {
+	var podVolumes kubecontainer.VolumeMap
 	err := retryWithExponentialBackOff(
 		time.Duration(50*time.Millisecond),
 		func() (bool, error) {
 			// Verify volumes detached
-			hasVolumes := volumeManager.HasPossiblyMountedVolumesForPod(
+			podVolumes = volumeManager.GetMountedVolumesForPod(
 				util.GetUniquePodName(pod))
-			return !hasVolumes, nil
+
+			if len(podVolumes) != 0 {
+				return false, nil
+			}
+
+			return true, nil
 		},
 	)
 
 	if err != nil {
 		return fmt.Errorf(
-			"Expected volumes to be unmounted. But some volumes are still mounted")
+			"Expected volumes to be unmounted. But some volumes are still mounted: %#v", podVolumes)
 	}
 
 	return nil
@@ -3245,6 +2682,12 @@ func simulateVolumeInUseUpdate(
 	}
 }
 
+func runVolumeManager(kubelet *Kubelet) chan struct{} {
+	stopCh := make(chan struct{})
+	go kubelet.volumeManager.Run(kubelet.sourcesReady, stopCh)
+	return stopCh
+}
+
 // dirExists returns true if the path exists and represents a directory.
 func dirExists(path string) bool {
 	s, err := os.Stat(path)
@@ -3260,1925 +2703,3 @@ type podsByUID []*v1.Pod
 func (p podsByUID) Len() int           { return len(p) }
 func (p podsByUID) Swap(i, j int)      { p[i], p[j] = p[j], p[i] }
 func (p podsByUID) Less(i, j int) bool { return p[i].UID < p[j].UID }
-
-// createAndStartFakeRemoteRuntime creates and starts fakeremote.RemoteRuntime.
-// It returns the RemoteRuntime, endpoint on success.
-// Users should call fakeRuntime.Stop() to cleanup the server.
-func createAndStartFakeRemoteRuntime(t *testing.T) (*fakeremote.RemoteRuntime, string) {
-	endpoint, err := fakeremote.GenerateEndpoint()
-	require.NoError(t, err)
-
-	fakeRuntime := fakeremote.NewFakeRemoteRuntime()
-	fakeRuntime.Start(endpoint)
-
-	return fakeRuntime, endpoint
-}
-
-func createRemoteRuntimeService(ctx context.Context, endpoint string, t *testing.T, tp oteltrace.TracerProvider) internalapi.RuntimeService {
-	runtimeService, err := remote.NewRemoteRuntimeService(ctx, endpoint, 15*time.Second, tp, false)
-	require.NoError(t, err)
-	return runtimeService
-}
-
-func TestNewMainKubeletStandAlone(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	tempDir, err := os.MkdirTemp("", "logs")
-	ContainerLogsDir = tempDir
-	require.NoError(t, err)
-	defer func() {
-		err := os.RemoveAll(ContainerLogsDir)
-		require.NoError(t, err)
-	}()
-
-	ca, cert, key, err := generateCAAndCertKeyWithOptions(
-		"localhost",
-		[]net.IP{{127, 0, 0, 1}},
-		[]string{"localhost"},
-	)
-	require.NoError(t, err)
-
-	caPath := filepath.Join(tempDir, "kubelet-client-ca.cert")
-	certPath := filepath.Join(tempDir, "kubelet.cert")
-	keyPath := filepath.Join(tempDir, "kubelet.key")
-
-	err = os.WriteFile(caPath, ca, os.FileMode(0644))
-	require.NoError(t, err)
-
-	err = os.WriteFile(certPath, cert, os.FileMode(0644))
-	require.NoError(t, err)
-
-	err = os.WriteFile(keyPath, key, os.FileMode(0600))
-	require.NoError(t, err)
-
-	kubeCfg := &kubeletconfiginternal.KubeletConfiguration{
-		SyncFrequency: metav1.Duration{Duration: time.Minute},
-		ConfigMapAndSecretChangeDetectionStrategy: kubeletconfiginternal.WatchChangeDetectionStrategy,
-		ContainerLogMaxSize:                       "10Mi",
-		ContainerLogMaxFiles:                      5,
-		ImagePullCredentialsVerificationPolicy:    "NeverVerifyPreloadedImages",
-		MemoryThrottlingFactor:                    ptr.To[float64](0),
-		CrashLoopBackOff: kubeletconfiginternal.CrashLoopBackOffConfig{
-			MaxContainerRestartPeriod: &metav1.Duration{Duration: 5 * time.Minute},
-		},
-	}
-	var prober volume.DynamicPluginProber
-	tp := noopoteltrace.NewTracerProvider()
-	cadvisor := cadvisortest.NewMockInterface(t)
-	cadvisor.EXPECT().MachineInfo().Return(&cadvisorapi.MachineInfo{}, nil).Maybe()
-	cadvisor.EXPECT().ImagesFsInfo(tCtx).Return(cadvisorapiv2.FsInfo{
-		Usage:     400,
-		Capacity:  1000,
-		Available: 600,
-	}, nil).Maybe()
-	tlsOptions := &server.TLSOptions{
-		MinVersion:   0,
-		CertFile:     certPath,
-		KeyFile:      keyPath,
-		ClientCAFile: caPath,
-	}
-	fakeRuntime, endpoint := createAndStartFakeRemoteRuntime(t)
-	defer func() {
-		fakeRuntime.Stop()
-	}()
-	fakeRecorder := &record.FakeRecorder{}
-	rtSvc := createRemoteRuntimeService(tCtx, endpoint, t, noopoteltrace.NewTracerProvider())
-	kubeDep := &Dependencies{
-		Auth:                 nil,
-		CAdvisorInterface:    cadvisor,
-		ContainerManager:     cm.NewStubContainerManager(),
-		KubeClient:           nil, // standalone mode
-		HeartbeatClient:      nil,
-		EventClient:          nil,
-		TracerProvider:       tp,
-		HostUtil:             hostutil.NewFakeHostUtil(nil),
-		Mounter:              mount.NewFakeMounter(nil),
-		Recorder:             fakeRecorder,
-		RemoteRuntimeService: rtSvc,
-		RemoteImageService:   fakeRuntime.ImageService,
-		Subpather:            &subpath.FakeSubpath{},
-		OOMAdjuster:          oom.NewOOMAdjuster(),
-		OSInterface:          kubecontainer.RealOS{},
-		DynamicPluginProber:  prober,
-		TLSOptions:           tlsOptions,
-	}
-	crOptions := &kubeletconfig.ContainerRuntimeOptions{}
-
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReloadKubeletServerCertificateFile, false)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RotateKubeletServerCertificate, false)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReloadKubeletClientCAFile, false)
-
-	testMainKubelet, err := NewMainKubelet(
-		tCtx,
-		kubeCfg,
-		kubeDep,
-		crOptions,
-		"hostname",
-		"hostname",
-		[]net.IP{},
-		"",
-		"external",
-		"/tmp/cert",
-		"/tmp/rootdir",
-		tempDir,
-		"",
-		"",
-		false,
-		[]v1.Taint{},
-		[]string{},
-		"",
-		false,
-		false,
-		metav1.Duration{Duration: time.Minute},
-		1024,
-		110,
-		map[string]string{},
-		1024,
-		false,
-	)
-	require.NoError(t, err, "NewMainKubelet should succeed")
-	require.NotNil(t, testMainKubelet, "testMainKubelet should not be nil")
-
-	testMainKubelet.BirthCry()
-	tCtx = ktesting.Init(t)
-	testMainKubelet.StartGarbageCollection(tCtx)
-	// Nil pointer panic can be reproduced if configmap manager is not nil.
-	// See https://github.com/kubernetes/kubernetes/issues/113492
-	// pod := &v1.Pod{
-	// 	ObjectMeta: metav1.ObjectMeta{
-	// 		UID:       "12345678",
-	// 		Name:      "bar",
-	// 		Namespace: "foo",
-	// 	},
-	// 	Spec: v1.PodSpec{
-	// 		Containers: []v1.Container{{
-	// 			EnvFrom: []v1.EnvFromSource{{
-	// 				ConfigMapRef: &v1.ConfigMapEnvSource{
-	// 					LocalObjectReference: v1.LocalObjectReference{Name: "config-map"}}},
-	// 			}}},
-	// 		Volumes: []v1.Volume{{
-	// 			VolumeSource: v1.VolumeSource{
-	// 				ConfigMap: &v1.ConfigMapVolumeSource{
-	// 					LocalObjectReference: v1.LocalObjectReference{
-	// 						Name: "config-map"}}}}},
-	// 	},
-	// }
-	// testMainKubelet.configMapManager.RegisterPod(pod)
-	// testMainKubelet.secretManager.RegisterPod(pod)
-	require.Nil(t, testMainKubelet.configMapManager, "configmap manager should be nil if kubelet is in standalone mode")
-	require.Nil(t, testMainKubelet.secretManager, "secret manager should be nil if kubelet is in standalone mode")
-	require.Nil(t, testMainKubelet.serverCertificateManager, "serverCertificateManager should be nil")
-	require.NotNil(t, kubeDep.TLSConfig.GetCertificate, "GetCertificate should not be nil")
-	require.Nil(t, kubeDep.TLSConfig.GetConfigForClient, "GetConfigForClient should be nil")
-	require.NotNil(t, kubeDep.TLSConfig.ClientCAs, "ClientCAs should not be nil")
-}
-
-func TestNewMainKubeletWithCertAndCAReloadingEnabled(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	tempDir, err := os.MkdirTemp("", "logs")
-	ContainerLogsDir = tempDir
-	require.NoError(t, err)
-	defer func() {
-		err := os.RemoveAll(ContainerLogsDir)
-		require.NoError(t, err)
-	}()
-
-	ca, cert, key, err := generateCAAndCertKeyWithOptions(
-		"localhost",
-		[]net.IP{{127, 0, 0, 1}},
-		[]string{"localhost"},
-	)
-	require.NoError(t, err)
-
-	caPath := filepath.Join(tempDir, "kubelet-client-ca.cert")
-	certPath := filepath.Join(tempDir, "kubelet.cert")
-	keyPath := filepath.Join(tempDir, "kubelet.key")
-
-	err = os.WriteFile(caPath, ca, os.FileMode(0644))
-	require.NoError(t, err)
-
-	err = os.WriteFile(certPath, cert, os.FileMode(0644))
-	require.NoError(t, err)
-
-	err = os.WriteFile(keyPath, key, os.FileMode(0600))
-	require.NoError(t, err)
-
-	kubeCfg := &kubeletconfiginternal.KubeletConfiguration{
-		SyncFrequency: metav1.Duration{Duration: time.Minute},
-		ConfigMapAndSecretChangeDetectionStrategy: kubeletconfiginternal.WatchChangeDetectionStrategy,
-		ContainerLogMaxSize:                       "10Mi",
-		ContainerLogMaxFiles:                      5,
-		ImagePullCredentialsVerificationPolicy:    "NeverVerifyPreloadedImages",
-		MemoryThrottlingFactor:                    ptr.To[float64](0),
-		CrashLoopBackOff: kubeletconfiginternal.CrashLoopBackOffConfig{
-			MaxContainerRestartPeriod: &metav1.Duration{Duration: 5 * time.Minute},
-		},
-	}
-	var prober volume.DynamicPluginProber
-	tp := noopoteltrace.NewTracerProvider()
-	cadvisor := cadvisortest.NewMockInterface(t)
-	cadvisor.EXPECT().MachineInfo().Return(&cadvisorapi.MachineInfo{}, nil).Maybe()
-	cadvisor.EXPECT().ImagesFsInfo(tCtx).Return(cadvisorapiv2.FsInfo{
-		Usage:     400,
-		Capacity:  1000,
-		Available: 600,
-	}, nil).Maybe()
-	tlsOptions := &server.TLSOptions{
-		MinVersion:   0,
-		CertFile:     certPath,
-		KeyFile:      keyPath,
-		ClientCAFile: caPath,
-	}
-	fakeRuntime, endpoint := createAndStartFakeRemoteRuntime(t)
-	defer func() {
-		fakeRuntime.Stop()
-	}()
-	fakeRecorder := &record.FakeRecorder{}
-	rtSvc := createRemoteRuntimeService(tCtx, endpoint, t, noopoteltrace.NewTracerProvider())
-	kubeDep := &Dependencies{
-		Auth:                 nil,
-		CAdvisorInterface:    cadvisor,
-		ContainerManager:     cm.NewStubContainerManager(),
-		KubeClient:           nil, // standalone mode
-		HeartbeatClient:      nil,
-		EventClient:          nil,
-		TracerProvider:       tp,
-		HostUtil:             hostutil.NewFakeHostUtil(nil),
-		Mounter:              mount.NewFakeMounter(nil),
-		Recorder:             fakeRecorder,
-		RemoteRuntimeService: rtSvc,
-		RemoteImageService:   fakeRuntime.ImageService,
-		Subpather:            &subpath.FakeSubpath{},
-		OOMAdjuster:          oom.NewOOMAdjuster(),
-		OSInterface:          kubecontainer.RealOS{},
-		DynamicPluginProber:  prober,
-		TLSOptions:           tlsOptions,
-	}
-	crOptions := &kubeletconfig.ContainerRuntimeOptions{}
-
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReloadKubeletServerCertificateFile, true)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RotateKubeletServerCertificate, false)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.ReloadKubeletClientCAFile, true)
-
-	testMainKubelet, err := NewMainKubelet(
-		tCtx,
-		kubeCfg,
-		kubeDep,
-		crOptions,
-		"hostname",
-		"hostname",
-		[]net.IP{},
-		"",
-		"external",
-		"/tmp/cert",
-		"/tmp/rootdir",
-		tempDir,
-		"",
-		"",
-		false,
-		[]v1.Taint{},
-		[]string{},
-		"",
-		false,
-		false,
-		metav1.Duration{Duration: time.Minute},
-		1024,
-		110,
-		map[string]string{},
-		1024,
-		false,
-	)
-	require.NoError(t, err, "NewMainKubelet should succeed")
-	require.NotNil(t, testMainKubelet, "testMainKubelet should not be nil")
-
-	testMainKubelet.BirthCry()
-	ctx := ktesting.Init(t)
-	testMainKubelet.StartGarbageCollection(ctx)
-	require.Nil(t, testMainKubelet.configMapManager, "configmap manager should be nil if kubelet is in standalone mode")
-	require.Nil(t, testMainKubelet.secretManager, "secret manager should be nil if kubelet is in standalone mode")
-	require.NotNil(t, testMainKubelet.serverCertificateManager, "serverCertificateManager should not be nil")
-	require.NotNil(t, kubeDep.TLSConfig.GetCertificate, "GetCertificate should not be nil")
-	require.NotNil(t, kubeDep.TLSConfig.GetConfigForClient, "GetConfigForClient should be nil")
-	require.Nil(t, kubeDep.TLSConfig.ClientCAs, "ClientCAs should be nil")
-}
-
-func TestSyncPodSpans(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	testKubelet := newTestKubelet(t, false)
-	kubelet := testKubelet.kubelet
-
-	recorder := record.NewFakeRecorder(20)
-	nodeRef := &v1.ObjectReference{
-		Kind:      "Node",
-		Name:      "testNode",
-		UID:       types.UID("testNode"),
-		Namespace: "",
-	}
-	kubelet.dnsConfigurer = dns.NewConfigurer(recorder, nodeRef, nil, nil, "TEST", "")
-
-	kubeCfg := &kubeletconfiginternal.KubeletConfiguration{
-		SyncFrequency: metav1.Duration{Duration: time.Minute},
-		ConfigMapAndSecretChangeDetectionStrategy: kubeletconfiginternal.WatchChangeDetectionStrategy,
-		ContainerLogMaxSize:                       "10Mi",
-		ContainerLogMaxFiles:                      5,
-		MemoryThrottlingFactor:                    ptr.To[float64](0),
-		MaxPods:                                   110,
-		MaxParallelImagePulls:                     ptr.To[int32](5),
-	}
-
-	exp := tracetest.NewInMemoryExporter()
-	tp := sdktrace.NewTracerProvider(
-		sdktrace.WithSyncer(exp),
-	)
-	kubelet.tracer = tp.Tracer(instrumentationScope)
-
-	fakeRuntime, endpoint := createAndStartFakeRemoteRuntime(t)
-	defer func() {
-		fakeRuntime.Stop()
-	}()
-	runtimeSvc := createRemoteRuntimeService(tCtx, endpoint, t, tp)
-	kubelet.runtimeService = runtimeSvc
-
-	fakeRuntime.ImageService.SetFakeImageSize(100)
-	fakeRuntime.ImageService.SetFakeImages([]string{"test:latest"})
-	imageSvc, err := remote.NewRemoteImageService(tCtx, endpoint, 15*time.Second, tp, false)
-	assert.NoError(t, err)
-
-	kubelet.containerRuntime, _, err = kuberuntime.NewKubeGenericRuntimeManager(
-		tCtx,
-		kubelet.recorder,
-		kubelet.livenessManager,
-		kubelet.readinessManager,
-		kubelet.startupManager,
-		kubelet.rootDirectory,
-		kubelet.podLogsDirectory,
-		kubelet.machineInfo,
-		kubelet.podWorkers,
-		kubeCfg.MaxPods,
-		kubelet.os,
-		kubelet,
-		nil,
-		kubelet.crashLoopBackOff,
-		kubeCfg.SerializeImagePulls,
-		kubeCfg.MaxParallelImagePulls,
-		float32(kubeCfg.RegistryPullQPS),
-		int(kubeCfg.RegistryBurst),
-		string(kubeletconfiginternal.NeverVerify),
-		nil,
-		"",
-		"",
-		nil,
-		kubeCfg.CPUCFSQuota,
-		kubeCfg.CPUCFSQuotaPeriod,
-		runtimeSvc,
-		imageSvc,
-		kubelet.containerManager,
-		kubelet.containerLogManager,
-		kubelet.runtimeClassManager,
-		false,
-		kubeCfg.MemorySwap.SwapBehavior,
-		kubelet.containerManager.GetNodeAllocatableAbsolute,
-		*kubeCfg.MemoryThrottlingFactor,
-		kubeCfg.MemoryReservationPolicy,
-		kubelet.podStartupLatencyTracker,
-		tp,
-		token.NewManager(kubelet.kubeClient),
-		func(string, string) (*v1.ServiceAccount, error) { return nil, nil },
-		kubelet.podStartupLatencyTracker,
-	)
-	assert.NoError(t, err)
-	kubelet.allocationManager.SetContainerRuntime(kubelet.containerRuntime)
-
-	pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
-		Containers: []v1.Container{
-			{
-				Name:            "bar",
-				Image:           "test:latest",
-				ImagePullPolicy: v1.PullAlways,
-			},
-		},
-		EnableServiceLinks: ptr.To(false),
-	})
-
-	_, _, err = kubelet.SyncPod(tCtx, kubetypes.SyncPodCreate, pod, nil, &kubecontainer.PodStatus{})
-	require.NoError(t, err)
-
-	assert.NotEmpty(t, exp.GetSpans())
-
-	// find root span for syncPod
-	var rootSpan *tracetest.SpanStub
-	spans := exp.GetSpans()
-	for i, span := range spans {
-		if span.Name == "syncPod" {
-			rootSpan = &spans[i]
-			break
-		}
-	}
-	assert.NotNil(t, rootSpan)
-
-	imageServiceSpans := make([]tracetest.SpanStub, 0)
-	runtimeServiceSpans := make([]tracetest.SpanStub, 0)
-	for _, span := range exp.GetSpans() {
-		if span.SpanContext.TraceID() == rootSpan.SpanContext.TraceID() {
-			switch {
-			case strings.HasPrefix(span.Name, "runtime.v1.ImageService"):
-				imageServiceSpans = append(imageServiceSpans, span)
-			case strings.HasPrefix(span.Name, "runtime.v1.RuntimeService"):
-				runtimeServiceSpans = append(runtimeServiceSpans, span)
-			}
-		}
-	}
-	assert.NotEmpty(t, imageServiceSpans, "syncPod trace should have image service spans")
-	assert.NotEmpty(t, runtimeServiceSpans, "syncPod trace should have runtime service spans")
-
-	for _, span := range imageServiceSpans {
-		assert.Equalf(t, span.Parent.SpanID(), rootSpan.SpanContext.SpanID(), "image service span %s %s should be child of root span", span.Name, span.Parent.SpanID())
-	}
-
-	for _, span := range runtimeServiceSpans {
-		assert.Equalf(t, span.Parent.SpanID(), rootSpan.SpanContext.SpanID(), "runtime service span %s %s should be child of root span", span.Name, span.Parent.SpanID())
-	}
-}
-
-func TestRecordAdmissionRejection(t *testing.T) {
-	metrics.Register()
-
-	testCases := []struct {
-		name   string
-		reason string
-		wants  string
-	}{
-		{
-			name:   "AppArmor",
-			reason: lifecycle.AppArmorNotAdmittedReason,
-			wants: `
-				# HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-				# TYPE kubelet_admission_rejections_total counter
-				kubelet_admission_rejections_total{reason="AppArmor"} 1
-			`,
-		},
-		{
-			name:   "VolumeAttachmentLimitExceeded",
-			reason: kubeletvolume.VolumeAttachmentLimitExceededReason,
-			wants: `
-				# HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-				# TYPE kubelet_admission_rejections_total counter
-				kubelet_admission_rejections_total{reason="VolumeAttachmentLimitExceeded"} 1
-			`,
-		},
-		{
-			name:   "PodOSSelectorNodeLabelDoesNotMatch",
-			reason: lifecycle.PodOSSelectorNodeLabelDoesNotMatch,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="PodOSSelectorNodeLabelDoesNotMatch"} 1
-            `,
-		},
-		{
-			name:   "PodOSNotSupported",
-			reason: lifecycle.PodOSNotSupported,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="PodOSNotSupported"} 1
-            `,
-		},
-		{
-			name:   "InvalidNodeInfo",
-			reason: lifecycle.InvalidNodeInfo,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="InvalidNodeInfo"} 1
-            `,
-		},
-		{
-			name:   "InitContainerRestartPolicyForbidden",
-			reason: lifecycle.InitContainerRestartPolicyForbidden,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="InitContainerRestartPolicyForbidden"} 1
-            `,
-		},
-		{
-			name:   "SupplementalGroupsPolicyNotSupported",
-			reason: lifecycle.SupplementalGroupsPolicyNotSupported,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="SupplementalGroupsPolicyNotSupported"} 1
-            `,
-		},
-		{
-			name:   "UnexpectedAdmissionError",
-			reason: lifecycle.UnexpectedAdmissionError,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="UnexpectedAdmissionError"} 1
-            `,
-		},
-		{
-			name:   "UnknownReason",
-			reason: lifecycle.UnknownReason,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="UnknownReason"} 1
-            `,
-		},
-		{
-			name:   "UnexpectedPredicateFailureType",
-			reason: lifecycle.UnexpectedPredicateFailureType,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="UnexpectedPredicateFailureType"} 1
-            `,
-		},
-		{
-			name:   "node(s) had taints that the pod didn't tolerate",
-			reason: tainttoleration.ErrReasonNotMatch,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="node(s) had taints that the pod didn't tolerate"} 1
-            `,
-		},
-		{
-			name:   "Evicted",
-			reason: eviction.Reason,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="Evicted"} 1
-            `,
-		},
-		{
-			name:   "SysctlForbidden",
-			reason: sysctl.ForbiddenReason,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="SysctlForbidden"} 1
-            `,
-		},
-		{
-			name:   "TopologyAffinityError",
-			reason: topologymanager.ErrorTopologyAffinity,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="TopologyAffinityError"} 1
-            `,
-		},
-		{
-			name:   "NodeShutdown",
-			reason: nodeshutdown.NodeShutdownNotAdmittedReason,
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="NodeShutdown"} 1
-            `,
-		},
-		{
-			name:   "OutOfcpu",
-			reason: "OutOfcpu",
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="OutOfcpu"} 1
-            `,
-		},
-		{
-			name:   "OutOfmemory",
-			reason: "OutOfmemory",
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="OutOfmemory"} 1
-            `,
-		},
-		{
-			name:   "OutOfephemeral-storage",
-			reason: "OutOfephemeral-storage",
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="OutOfephemeral-storage"} 1
-            `,
-		},
-		{
-			name:   "OutOfpods",
-			reason: "OutOfpods",
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="OutOfpods"} 1
-            `,
-		},
-		{
-			name:   "OutOfgpu",
-			reason: "OutOfgpu",
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="OutOfExtendedResources"} 1
-            `,
-		},
-		{
-			name:   "PodLevelResources",
-			reason: lifecycle.PodLevelResourcesNotAdmittedReason,
-			wants: `
-				# HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-				# TYPE kubelet_admission_rejections_total counter
-				kubelet_admission_rejections_total{reason="PodLevelResourcesNotSupported"} 1
-			`,
-		},
-		{
-			name:   "OtherReason",
-			reason: "OtherReason",
-			wants: `
-                # HELP kubelet_admission_rejections_total [ALPHA] Cumulative number pod admission rejections by the Kubelet.
-                # TYPE kubelet_admission_rejections_total counter
-                kubelet_admission_rejections_total{reason="Other"} 1
-            `,
-		},
-	}
-
-	// Run tests.
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// Clear the metrics after the test.
-			metrics.AdmissionRejectionsTotal.Reset()
-
-			// Call the function.
-			recordAdmissionRejection(tc.reason)
-
-			if err := testutil.GatherAndCompare(metrics.GetGather(), strings.NewReader(tc.wants), "kubelet_admission_rejections_total"); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-}
-
-func TestCrashLoopBackOffConfiguration(t *testing.T) {
-	testCases := []struct {
-		name            string
-		featureGates    []featuregate.Feature
-		configuredMax   metav1.Duration
-		expectedInitial time.Duration
-		expectedMax     time.Duration
-	}{
-		{
-			name:            "Faster per node config; only node config configured",
-			configuredMax:   metav1.Duration{Duration: 2 * time.Second},
-			expectedMax:     time.Duration(2 * time.Second),
-			expectedInitial: time.Duration(2 * time.Second),
-		},
-		{
-			name:            "Faster per node config; new default and node config configured",
-			featureGates:    []featuregate.Feature{features.ReduceDefaultCrashLoopBackOffDecay},
-			configuredMax:   metav1.Duration{Duration: 2 * time.Second},
-			expectedMax:     time.Duration(2 * time.Second),
-			expectedInitial: time.Duration(1 * time.Second),
-		},
-		{
-			name:            "Slower per node config; new default and node config configured, set A",
-			featureGates:    []featuregate.Feature{features.ReduceDefaultCrashLoopBackOffDecay},
-			configuredMax:   metav1.Duration{Duration: 10 * time.Second},
-			expectedMax:     time.Duration(10 * time.Second),
-			expectedInitial: time.Duration(1 * time.Second),
-		},
-		{
-			name:            "Slower per node config; new default and node config configured, set B",
-			featureGates:    []featuregate.Feature{features.ReduceDefaultCrashLoopBackOffDecay},
-			configuredMax:   metav1.Duration{Duration: 300 * time.Second},
-			expectedMax:     time.Duration(300 * time.Second),
-			expectedInitial: time.Duration(1 * time.Second),
-		},
-		{
-			name:            "Slower per node config; only node config configured, set A",
-			configuredMax:   metav1.Duration{Duration: 11 * time.Second},
-			expectedMax:     time.Duration(11 * time.Second),
-			expectedInitial: time.Duration(10 * time.Second),
-		},
-		{
-			name:            "Slower per node config; only node config configured, set B",
-			configuredMax:   metav1.Duration{Duration: 300 * time.Second},
-			expectedMax:     time.Duration(300 * time.Second),
-			expectedInitial: time.Duration(10 * time.Second),
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			kubeCfg := &kubeletconfiginternal.KubeletConfiguration{}
-
-			for _, f := range tc.featureGates {
-				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, f, true)
-			}
-			if tc.configuredMax.Duration > 0 {
-				kubeCfg.CrashLoopBackOff.MaxContainerRestartPeriod = &tc.configuredMax
-			}
-
-			resultMax, resultInitial := newCrashLoopBackOff(kubeCfg)
-
-			assert.Equalf(t, tc.expectedMax, resultMax, "wrong max calculated, want: %v, got %v", tc.expectedMax, resultMax)
-			assert.Equalf(t, tc.expectedInitial, resultInitial, "wrong base calculated, want: %v, got %v", tc.expectedInitial, resultInitial)
-		})
-	}
-}
-
-func TestSyncPodWithErrorsDuringInPlacePodResize(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-	kubelet.recorder = record.NewFakeRecorder(20)
-
-	pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
-		Containers: []v1.Container{
-			{Name: "bar"},
-		},
-	})
-	pod.Generation = 2
-	kubelet.podManager.SetPods([]*v1.Pod{pod})
-	kubelet.statusManager.SetPodResizeInProgressCondition(pod.UID, "", "", 1)
-
-	testCases := []struct {
-		name                     string
-		syncResults              *kubecontainer.PodSyncResult
-		podResizeInProgress      bool
-		expectedErr              string
-		expectedResizeConditions []*v1.PodCondition
-		expectedEvent            string
-	}{
-		{
-			name: "pod resize error returned from the runtime",
-			syncResults: &kubecontainer.PodSyncResult{
-				SyncResults: []*kubecontainer.SyncResult{{
-					Action:  kubecontainer.ResizePodInPlace,
-					Target:  pod.UID,
-					Error:   kubecontainer.ErrResizePodInPlace,
-					Message: "could not resize pod",
-				}},
-			},
-			podResizeInProgress: true,
-			expectedErr:         "failed to \"ResizePodInPlace\" for \"12345678\" with ResizePodInPlaceError: \"could not resize pod\"",
-			expectedResizeConditions: []*v1.PodCondition{{
-				Type:               v1.PodResizeInProgress,
-				Status:             v1.ConditionTrue,
-				Reason:             v1.PodReasonError,
-				Message:            "could not resize pod",
-				ObservedGeneration: 1,
-			}},
-			expectedEvent: "Warning ResizeError Pod resize error: {\"containers\":[{\"name\":\"bar\",\"resources\":{}}],\"generation\":1,\"error\":\"could not resize pod\"}",
-		},
-		{
-			name: "pod resize error cleared upon successful run",
-			syncResults: &kubecontainer.PodSyncResult{
-				SyncResults: []*kubecontainer.SyncResult{{
-					Action: kubecontainer.ResizePodInPlace,
-					Target: pod.UID,
-				}},
-			},
-			expectedResizeConditions: nil,
-			expectedEvent:            "Normal ResizeCompleted Pod resize completed: {\"containers\":[{\"name\":\"bar\",\"resources\":{}}],\"generation\":1}",
-		},
-		{
-			name: "sync results have a non-resize error",
-			syncResults: &kubecontainer.PodSyncResult{
-				SyncResults: []*kubecontainer.SyncResult{{
-					Action:  kubecontainer.CreatePodSandbox,
-					Target:  pod.UID,
-					Error:   kubecontainer.ErrCreatePodSandbox,
-					Message: "could not create pod sandbox",
-				}},
-			},
-			expectedErr:              "failed to \"CreatePodSandbox\" for \"12345678\" with CreatePodSandboxError: \"could not create pod sandbox\"",
-			expectedResizeConditions: nil,
-		},
-		{
-			name: "sync results have a non-resize error and a successful pod resize action",
-			syncResults: &kubecontainer.PodSyncResult{
-				SyncResults: []*kubecontainer.SyncResult{
-					{
-						Action:  kubecontainer.CreatePodSandbox,
-						Target:  pod.UID,
-						Error:   kubecontainer.ErrCreatePodSandbox,
-						Message: "could not create pod sandbox",
-					},
-					{
-						Action: kubecontainer.ResizePodInPlace,
-						Target: pod.UID,
-					},
-				},
-			},
-			expectedErr:              "failed to \"CreatePodSandbox\" for \"12345678\" with CreatePodSandboxError: \"could not create pod sandbox\"",
-			expectedResizeConditions: nil,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			testKubelet.fakeRuntime.SyncResults = tc.syncResults
-			testKubelet.fakeRuntime.PodResizeInProgress = tc.podResizeInProgress
-			isTerminal, _, err := kubelet.SyncPod(tCtx, kubetypes.SyncPodUpdate, pod, nil, &kubecontainer.PodStatus{})
-			require.False(t, isTerminal)
-			if tc.expectedErr == "" {
-				require.NoError(t, err)
-			} else {
-				require.Error(t, err)
-				require.Equal(t, tc.expectedErr, err.Error())
-			}
-			gotResizeConditions := kubelet.statusManager.GetPodResizeConditions(pod.UID)
-			for _, c := range gotResizeConditions {
-				// ignore last probe and transition times for comparison
-				c.LastProbeTime = metav1.Time{}
-				c.LastTransitionTime = metav1.Time{}
-			}
-			require.Equal(t, tc.expectedResizeConditions, gotResizeConditions)
-
-			fakeRecorder := kubelet.recorder.(*record.FakeRecorder)
-			found := false
-			for len(fakeRecorder.Events) > 0 {
-				event := <-fakeRecorder.Events
-				if event == tc.expectedEvent {
-					found = true
-				} else if strings.Contains(event, "Resize") {
-					t.Errorf("Received unexpected resize event: %q", event)
-				}
-			}
-			if tc.expectedEvent != "" {
-				require.True(t, found, "Expected event %q not found", tc.expectedEvent)
-			}
-		})
-	}
-}
-
-func TestHandlePodUpdates_RecordContainerRequestedResizes(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	metrics.Register()
-	metrics.ContainerRequestedResizes.Reset()
-
-	type expectedMetricsStruct struct {
-		memoryLimitsCounter   map[string]int
-		memoryRequestsCounter map[string]int
-		cpuLimitsCounter      map[string]int
-		cpuRequestsCounter    map[string]int
-	}
-	expectedMetrics := expectedMetricsStruct{
-		memoryLimitsCounter:   make(map[string]int),
-		memoryRequestsCounter: make(map[string]int),
-		cpuLimitsCounter:      make(map[string]int),
-		cpuRequestsCounter:    make(map[string]int),
-	}
-
-	for _, tc := range []struct {
-		name               string
-		initialAllocation  *v1.Pod
-		updatedPod         *v1.Pod
-		updateExpectedFunc func(*expectedMetricsStruct)
-	}{
-		// Memory requests
-		{
-			name: "add memory requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryRequestsCounter["add"]++
-			},
-		},
-		{
-			name: "remove memory requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryRequestsCounter["remove"]++
-			},
-		},
-		{
-			name: "increase memory requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						}},
-					},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryRequestsCounter["increase"]++
-			},
-		},
-		{
-			name: "decrease memory requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryRequestsCounter["decrease"]++
-			},
-		},
-
-		// Memory limits
-		{
-			name: "add memory limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryLimitsCounter["add"]++
-			},
-		},
-		{
-			name: "remove memory limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryLimitsCounter["remove"]++
-			},
-		},
-		{
-			name: "increase memory limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryLimitsCounter["increase"]++
-			},
-		},
-		{
-			name: "decrease memory limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryLimitsCounter["decrease"]++
-			},
-		},
-
-		// CPU requests
-		{
-			name: "add cpu requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuRequestsCounter["add"]++
-			},
-		},
-		{
-			name: "remove cpu requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuRequestsCounter["remove"]++
-			},
-		},
-		{
-			name: "increase cpu requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuRequestsCounter["increase"]++
-			},
-		},
-		{
-			name: "decrease cpu requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuRequestsCounter["decrease"]++
-			},
-		},
-
-		// CPU limits
-		{
-			name: "add cpu limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuLimitsCounter["add"]++
-			},
-		},
-		{
-			name: "remove cpu limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuLimitsCounter["remove"]++
-			},
-		},
-		{
-			name: "increase cpu limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuLimitsCounter["increase"]++
-			},
-		},
-		{
-			name: "decrease cpu limits",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuLimitsCounter["decrease"]++
-			},
-		},
-
-		// Some combinations of things
-		{
-			name: "add cpu limits + increase memory requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("110"),
-							},
-							Requests: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuLimitsCounter["add"]++
-				e.memoryRequestsCounter["increase"]++
-			},
-		},
-		{
-			name: "remove memory limits + decrease cpu requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Limits: v1.ResourceList{
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.memoryLimitsCounter["remove"]++
-				e.cpuRequestsCounter["decrease"]++
-			},
-		},
-		{
-			name: "increase cpu requests + memory requests",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("90"),
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("110"),
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuRequestsCounter["increase"]++
-				e.memoryRequestsCounter["increase"]++
-			},
-		},
-		{
-			name: "decrease all possible values",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("110"),
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-							Limits: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("110"),
-								v1.ResourceMemory: resource.MustParse("110"),
-							},
-						},
-					}},
-				},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{
-					Containers: []v1.Container{{
-						Resources: v1.ResourceRequirements{
-							Requests: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("90"),
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-							Limits: v1.ResourceList{
-								v1.ResourceCPU:    resource.MustParse("90"),
-								v1.ResourceMemory: resource.MustParse("90"),
-							},
-						},
-					}},
-				},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {
-				e.cpuLimitsCounter["decrease"]++
-				e.cpuRequestsCounter["decrease"]++
-				e.memoryLimitsCounter["decrease"]++
-				e.memoryRequestsCounter["decrease"]++
-			},
-		},
-		{
-			name: "no resize request",
-			initialAllocation: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updatedPod: &v1.Pod{
-				Spec: v1.PodSpec{Containers: []v1.Container{{}}},
-			},
-			updateExpectedFunc: func(e *expectedMetricsStruct) {},
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			testPod := &v1.Pod{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "test-pod",
-					UID:  "12345",
-				},
-			}
-			initialPod := testPod.DeepCopy()
-			updatedPod := testPod.DeepCopy()
-
-			initialPod.Spec = tc.initialAllocation.Spec
-			updatedPod.Spec = tc.updatedPod.Spec
-
-			testKubelet := newTestKubelet(t, false /* controllerAttachDetachEnabled */)
-			t.Cleanup(func() { testKubelet.Cleanup() })
-			kubelet := testKubelet.kubelet
-
-			kubelet.podManager.AddPod(initialPod)
-			require.NoError(t, kubelet.allocationManager.SetAllocatedResources(initialPod))
-			kubelet.HandlePodUpdates(tCtx, []*v1.Pod{updatedPod})
-
-			tc.updateExpectedFunc(&expectedMetrics)
-
-			expectedFormat := `
-				# HELP kubelet_container_requested_resizes_total [ALPHA] Number of requested resizes, counted at the container level. Different resources on the same container are counted separately. The 'requirement' label refers to 'memory' or 'limits'; the 'operation' label can be one of 'add', 'remove', 'increase' or 'decrease'.
-				# TYPE kubelet_container_requested_resizes_total counter
-				kubelet_container_requested_resizes_total{operation="add",requirement="requests",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="add",requirement="requests",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="add",requirement="limits",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="add",requirement="limits",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="decrease",requirement="requests",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="decrease",requirement="requests",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="decrease",requirement="limits",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="decrease",requirement="limits",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="increase",requirement="requests",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="increase",requirement="requests",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="increase",requirement="limits",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="increase",requirement="limits",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="remove",requirement="requests",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="remove",requirement="requests",resource="cpu"} %d
-				kubelet_container_requested_resizes_total{operation="remove",requirement="limits",resource="memory"} %d
-				kubelet_container_requested_resizes_total{operation="remove",requirement="limits",resource="cpu"} %d
-			`
-
-			expected := fmt.Sprintf(expectedFormat,
-				expectedMetrics.memoryRequestsCounter["add"],
-				expectedMetrics.cpuRequestsCounter["add"],
-				expectedMetrics.memoryLimitsCounter["add"],
-				expectedMetrics.cpuLimitsCounter["add"],
-
-				expectedMetrics.memoryRequestsCounter["decrease"],
-				expectedMetrics.cpuRequestsCounter["decrease"],
-				expectedMetrics.memoryLimitsCounter["decrease"],
-				expectedMetrics.cpuLimitsCounter["decrease"],
-
-				expectedMetrics.memoryRequestsCounter["increase"],
-				expectedMetrics.cpuRequestsCounter["increase"],
-				expectedMetrics.memoryLimitsCounter["increase"],
-				expectedMetrics.cpuLimitsCounter["increase"],
-
-				expectedMetrics.memoryRequestsCounter["remove"],
-				expectedMetrics.cpuRequestsCounter["remove"],
-				expectedMetrics.memoryLimitsCounter["remove"],
-				expectedMetrics.cpuLimitsCounter["remove"],
-			)
-
-			// Omit lines from the expected metrics string where the count is "0"
-			re := regexp.MustCompile("(?m)[\r\n]+^.*} 0.*$")
-			expected = re.ReplaceAllString(expected, "")
-
-			require.NoError(t, testutil.GatherAndCompare(
-				legacyregistry.DefaultGatherer, strings.NewReader(expected), "kubelet_container_requested_resizes_total",
-			))
-		})
-	}
-}
-
-func TestHandlePodReconcile_RetryPendingResizes(t *testing.T) {
-	if goruntime.GOOS == "windows" {
-		t.Skip("InPlacePodVerticalScaling is not currently supported for Windows")
-	}
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.InPlacePodVerticalScaling, true)
-	tCtx := ktesting.Init(t)
-
-	testKubelet := newTestKubeletExcludeAdmitHandlers(t, false /* controllerAttachDetachEnabled */, true /*enableResizing*/)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-
-	lowCPU := resource.MustParse("500m")
-	highCPU := resource.MustParse("1")
-	lowMem := resource.MustParse("500Mi")
-	highMem := resource.MustParse("1Gi")
-
-	// Set desired resources to some huge value to verify that they are being ignored in the aggregate check.
-	enormousCPU := resource.MustParse("2000m")
-	enormousMem := resource.MustParse("2000Mi")
-
-	makePodWithResources := func(name string, requests v1.ResourceList, status v1.ResourceList) *v1.Pod {
-		return &v1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name: name,
-				UID:  types.UID(name),
-			},
-			Spec: v1.PodSpec{
-				Containers: []v1.Container{
-					{
-						Name:  "c1",
-						Image: "i1",
-						Resources: v1.ResourceRequirements{
-							Requests: requests,
-						},
-					},
-				},
-			},
-			Status: v1.PodStatus{
-				ContainerStatuses: []v1.ContainerStatus{
-					{
-						Name: "c1",
-						Resources: &v1.ResourceRequirements{
-							Requests: status,
-						},
-					},
-				},
-			},
-		}
-	}
-
-	terminalPod := makePodWithResources("terminal-pod", v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}, v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem})
-	terminalPod.Status.Phase = v1.PodFailed
-
-	pendingResizeAllocated := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod-pending-resize",
-			UID:  types.UID("pod-pending-resize"),
-		},
-		Spec: v1.PodSpec{
-			Containers: []v1.Container{
-				{
-					Name:  "c1",
-					Image: "i1",
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: highCPU, v1.ResourceMemory: highMem},
-					},
-				},
-			},
-		},
-	}
-
-	pendingResizeDesired := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "pod-pending-resize",
-			UID:  types.UID("pod-pending-resize"),
-		},
-		Spec: v1.PodSpec{
-			Containers: []v1.Container{
-				{
-					Name:  "c1",
-					Image: "i1",
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem},
-					},
-				},
-			},
-		},
-	}
-
-	testCases := []struct {
-		name                     string
-		oldPod                   *v1.Pod
-		newPod                   *v1.Pod
-		shouldRetryPendingResize bool
-	}{
-		{
-			name:                     "requests are increasing",
-			oldPod:                   makePodWithResources("updated-pod", v1.ResourceList{v1.ResourceCPU: highCPU, v1.ResourceMemory: highMem}, v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}),
-			newPod:                   makePodWithResources("updated-pod", v1.ResourceList{v1.ResourceCPU: enormousCPU, v1.ResourceMemory: enormousMem}, v1.ResourceList{v1.ResourceCPU: highCPU, v1.ResourceMemory: highMem}),
-			shouldRetryPendingResize: false,
-		},
-		{
-			name:                     "requests are unchanged",
-			oldPod:                   makePodWithResources("updated-pod", v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}, v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}),
-			newPod:                   makePodWithResources("updated-pod", v1.ResourceList{v1.ResourceCPU: enormousCPU, v1.ResourceMemory: enormousMem}, v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}),
-			shouldRetryPendingResize: false,
-		},
-		{
-			name:                     "requests are decreasing",
-			oldPod:                   makePodWithResources("updated-pod", v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}, v1.ResourceList{v1.ResourceCPU: highCPU, v1.ResourceMemory: highMem}),
-			newPod:                   makePodWithResources("updated-pod", v1.ResourceList{v1.ResourceCPU: enormousCPU, v1.ResourceMemory: enormousMem}, v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}),
-			shouldRetryPendingResize: true,
-		},
-		{
-			name:                     "pod is marked as terminal",
-			oldPod:                   makePodWithResources("terminal-pod", v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}, v1.ResourceList{v1.ResourceCPU: lowCPU, v1.ResourceMemory: lowMem}),
-			newPod:                   terminalPod,
-			shouldRetryPendingResize: true,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			// For the sake of this test, just reject all resize requests.
-			handler := &testPodAdmitHandler{podsToReject: []*v1.Pod{pendingResizeAllocated}}
-			kubelet.allocationManager.AddPodAdmitHandlers(lifecycle.PodAdmitHandlers{handler})
-
-			require.NoError(t, kubelet.allocationManager.SetAllocatedResources(pendingResizeAllocated))
-			require.NoError(t, kubelet.allocationManager.SetAllocatedResources(tc.oldPod))
-
-			// We only expect status resources to change in HandlePodReconcile.
-			tc.oldPod.Spec = tc.newPod.Spec
-
-			kubelet.podManager.AddPod(pendingResizeDesired)
-			kubelet.podManager.AddPod(tc.oldPod)
-			kubelet.allocationManager.PushPendingResize(pendingResizeDesired.UID)
-
-			kubelet.statusManager.ClearPodResizePendingCondition(pendingResizeDesired.UID)
-			kubelet.HandlePodReconcile(tCtx, []*v1.Pod{tc.newPod})
-			require.Equal(t, tc.shouldRetryPendingResize, kubelet.statusManager.IsPodResizeDeferred(pendingResizeDesired.UID))
-
-			kubelet.allocationManager.RemovePod(pendingResizeDesired.UID)
-			kubelet.podManager.RemovePod((pendingResizeDesired))
-			kubelet.podManager.RemovePod(tc.oldPod)
-		})
-	}
-}
-
-func TestSyncPodNodeDeclaredFeaturesUpdate(t *testing.T) {
-	tCtx := ktesting.Init(t)
-	cpu1000m := resource.MustParse("1")
-	mem1000M := resource.MustParse("1Gi")
-	cpu2000m := resource.MustParse("2")
-	oldPod := &v1.Pod{
-		ObjectMeta: metav1.ObjectMeta{
-			UID:       "1111",
-			Name:      "pod1",
-			Namespace: "ns1",
-		},
-		Spec: v1.PodSpec{
-			Containers: []v1.Container{
-				{
-					Name:  "c1",
-					Image: "i1",
-					Resources: v1.ResourceRequirements{
-						Requests: v1.ResourceList{v1.ResourceCPU: cpu1000m, v1.ResourceMemory: mem1000M},
-					},
-				},
-			},
-		},
-		Status: v1.PodStatus{
-			Phase: v1.PodRunning,
-			ContainerStatuses: []v1.ContainerStatus{
-				{
-					Name:               "c1",
-					AllocatedResources: v1.ResourceList{v1.ResourceCPU: cpu1000m, v1.ResourceMemory: mem1000M},
-					Resources:          &v1.ResourceRequirements{},
-				},
-			},
-		},
-	}
-	newPod := oldPod.DeepCopy()
-	newPod.Spec.Containers[0].Resources.Requests[v1.ResourceCPU] = cpu2000m
-	createMockFeature := func(t *testing.T, name string, inferForUpdate bool, maxVersionStr string) *ndftesting.MockFeature {
-		m := ndftesting.NewMockFeature(t)
-		m.SetName(name)
-		m.SetInferForUpdate(func(_, _ *ndf.PodInfo) bool { return inferForUpdate })
-		if maxVersionStr != "" {
-			m.SetMaxVersion(utilversion.MustParseSemantic(maxVersionStr))
-		} else {
-			m.SetMaxVersion(nil)
-		}
-		return m
-	}
-
-	testCases := []struct {
-		name               string
-		featureGateEnabled bool
-		nodeFeatures       []string
-		oldPod             *v1.Pod
-		newPod             *v1.Pod
-		registeredFeatures []ndf.Feature
-		expectEvent        bool
-		expectedEventMsg   string
-		componentVersion   string
-	}{
-		{
-			name:               "Feature gate disabled",
-			featureGateEnabled: false,
-			componentVersion:   "1.35.0",
-			oldPod:             oldPod,
-			newPod:             newPod,
-			registeredFeatures: []ndf.Feature{},
-			expectEvent:        false,
-		},
-		{
-			name:               "Feature gate enabled, no requirements from update",
-			featureGateEnabled: true,
-			componentVersion:   "1.35.0",
-			oldPod:             oldPod,
-			newPod:             newPod,
-			nodeFeatures:       []string{"FeatureA"},
-			registeredFeatures: []ndf.Feature{createMockFeature(t, "FeatureA", false, "")},
-			expectEvent:        false,
-		},
-		{
-			name:               "Feature gate enabled, requirements met",
-			featureGateEnabled: true,
-			componentVersion:   "1.35.0",
-			oldPod:             oldPod,
-			newPod:             newPod,
-			nodeFeatures:       []string{"FeatureA"},
-			registeredFeatures: []ndf.Feature{createMockFeature(t, "FeatureA", true, "")},
-			expectEvent:        false,
-		},
-		{
-			name:               "Feature gate enabled, requirements not met",
-			featureGateEnabled: true,
-			componentVersion:   "1.35.0",
-			oldPod:             oldPod,
-			newPod:             newPod,
-			nodeFeatures:       []string{"FeatureB"},
-			registeredFeatures: []ndf.Feature{createMockFeature(t, "FeatureA", true, ""), createMockFeature(t, "FeatureB", false, "")},
-			expectEvent:        true,
-			expectedEventMsg:   "Pod requires node features that are not available: FeatureA",
-		},
-		{
-			name:               "feature generally available - not declared",
-			featureGateEnabled: true,
-			componentVersion:   "1.35.0",
-			oldPod:             oldPod,
-			newPod:             newPod,
-			nodeFeatures:       []string{},
-			registeredFeatures: []ndf.Feature{createMockFeature(t, "FeatureA", true, "1.34.0")},
-			expectEvent:        false,
-		},
-		{
-			name:               "Feature gate enabled, old pod state missing, node declared feature check skipped",
-			featureGateEnabled: true,
-			componentVersion:   "1.35.0",
-			oldPod:             nil,
-			newPod:             newPod,
-			nodeFeatures:       []string{"FeatureB"},
-			registeredFeatures: []ndf.Feature{createMockFeature(t, "FeatureA", true, ""), createMockFeature(t, "FeatureB", false, "")},
-			expectEvent:        false,
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			logger := klog.FromContext(tCtx)
-			featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, tc.featureGateEnabled)
-
-			testKubelet := newTestKubelet(t, false)
-			defer testKubelet.Cleanup()
-			kubelet := testKubelet.kubelet
-
-			// Setup mocks
-			recorder := record.NewFakeRecorder(10)
-			kubelet.recorder = recorder
-
-			framework := ndf.New(tc.registeredFeatures)
-			kubelet.nodeDeclaredFeaturesFramework = framework
-			kubelet.nodeDeclaredFeatures = tc.nodeFeatures
-			kubelet.nodeDeclaredFeaturesSet = framework.MustMapSorted(kubelet.nodeDeclaredFeatures)
-			kubelet.version = utilversion.MustParse("1.35.0")
-
-			if tc.oldPod != nil {
-				kubelet.podManager.SetPods([]*v1.Pod{tc.oldPod})
-			}
-
-			kubelet.statusManager.SetPodStatus(logger, tc.newPod, v1.PodStatus{Phase: v1.PodRunning})
-			kubelet.HandlePodUpdates(tCtx, []*v1.Pod{tc.newPod})
-			if tc.expectEvent {
-				select {
-				case event := <-recorder.Events:
-					assert.Contains(t, event, tc.expectedEventMsg)
-				default:
-					t.Errorf("Expected an event but did not receive one.")
-				}
-			} else {
-				select {
-				case event := <-recorder.Events:
-					t.Errorf("Expected no event, but received: %s", event)
-				default:
-					// No event received, which is correct.
-				}
-			}
-		})
-	}
-}
-
-func generateCAAndCertKeyWithOptions(host string, alternateIPs []net.IP, alternateDNS []string) (ca, certificate, certKey []byte, err error) {
-	certs, key, err := cert.GenerateSelfSignedCertKeyWithOptions(cert.SelfSignedCertKeyOptions{
-		Host:         host,
-		AlternateIPs: alternateIPs,
-		AlternateDNS: alternateDNS,
-	})
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	parsedCerts, err := cert.ParseCertsPEM(certs)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	var leafCert *x509.Certificate
-	var caCert *x509.Certificate
-
-	for _, parsedCert := range parsedCerts {
-		if parsedCert.IsCA {
-			caCert = parsedCert
-		} else {
-			leafCert = parsedCert
-		}
-	}
-
-	caCertBytes, err := cert.EncodeCertificates(caCert)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	leafCertBytes, err := cert.EncodeCertificates(leafCert)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-
-	return caCertBytes, leafCertBytes, key, err
-}
-
-func TestSyncPodRestartAllContainersRequeue(t *testing.T) {
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.NodeDeclaredFeatures, true)
-	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.RestartAllContainersOnContainerExits, true)
-
-	testKubelet := newTestKubelet(t, false)
-	defer testKubelet.Cleanup()
-	kubelet := testKubelet.kubelet
-
-	pod := podWithUIDNameNsSpec("12345678", "foo", "new", v1.PodSpec{
-		Containers: []v1.Container{
-			{
-				Name: "bar",
-				RestartPolicyRules: []v1.ContainerRestartRule{
-					{
-						Action: v1.ContainerRestartRuleActionRestartAllContainers,
-					},
-				},
-			},
-		},
-	})
-	kubelet.podManager.SetPods([]*v1.Pod{pod})
-
-	logger := klog.FromContext(context.Background())
-	kubelet.statusManager.SetPodStatus(logger, pod, v1.PodStatus{
-		Phase: v1.PodRunning,
-		Conditions: []v1.PodCondition{
-			{
-				Type:   v1.AllContainersRestarting,
-				Status: v1.ConditionTrue,
-			},
-		},
-	})
-
-	testKubelet.fakeRuntime.SyncResults = &kubecontainer.PodSyncResult{
-		SyncResults: []*kubecontainer.SyncResult{{
-			Action: kubecontainer.RemoveContainer,
-			Target: pod.UID,
-			Error:  nil,
-		}},
-	}
-
-	callCount := 0
-	kubelet.podWorkers = &fakePodWorkers{
-		syncPodFn: func(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (bool, func(), error) {
-			callCount++
-			if callCount > 1 {
-				// In the second call the SyncResult will not include the RemoveContainer.
-				// This ensures no infinite loop.
-				testKubelet.fakeRuntime.SyncResults = &kubecontainer.PodSyncResult{}
-			}
-			return kubelet.SyncPod(ctx, updateType, pod, mirrorPod, podStatus)
-		},
-		cache: kubelet.podCache,
-		t:     t,
-	}
-
-	podStatus := &kubecontainer.PodStatus{
-		ContainerStatuses: []*kubecontainer.Status{
-			{
-				Name: "bar",
-			},
-		},
-	}
-
-	isTerminal, _, err := kubelet.SyncPod(context.Background(), kubetypes.SyncPodUpdate, pod, nil, podStatus)
-	require.False(t, isTerminal)
-	require.NoError(t, err)
-
-	// We expect SyncPod to be called once by us, and once recursively via UpdatePod -> fakePodWorkers.syncPodFn
-	// because the SyncResults contained a successful RemoveContainer action.
-	require.Equal(t, 1, callCount)
-}

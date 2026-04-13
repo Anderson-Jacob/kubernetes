@@ -19,12 +19,12 @@ package kubelet
 import (
 	"context"
 	"crypto/tls"
-	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	sysruntime "runtime"
 	"sort"
@@ -33,77 +33,53 @@ import (
 	"sync/atomic"
 	"time"
 
-	cadvisorapi "github.com/google/cadvisor/info/v1"
-	inuserns "github.com/moby/sys/userns"
 	"github.com/opencontainers/selinux/go-selinux"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/codes"
-	semconv "go.opentelemetry.io/otel/semconv/v1.12.0"
-	"go.opentelemetry.io/otel/trace"
-
 	"k8s.io/client-go/informers"
-	ndf "k8s.io/component-helpers/nodedeclaredfeatures"
-	"k8s.io/mount-utils"
 
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	v1qos "k8s.io/kubernetes/pkg/apis/core/v1/helper/qos"
-	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/tainttoleration"
-	utilfs "k8s.io/kubernetes/pkg/util/filesystem"
-	utilpod "k8s.io/kubernetes/pkg/util/pod"
+	cadvisorapi "github.com/google/cadvisor/info/v1"
+	libcontaineruserns "github.com/opencontainers/runc/libcontainer/userns"
+	"go.opentelemetry.io/otel/trace"
+	"k8s.io/mount-utils"
+	"k8s.io/utils/integer"
 	netutils "k8s.io/utils/net"
-	"k8s.io/utils/ptr"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
-	versionutil "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/apiserver/pkg/server/dynamiccertificates"
-	"k8s.io/apiserver/pkg/server/flagz"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	coreinformersv1 "k8s.io/client-go/informers/core/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	v1core "k8s.io/client-go/kubernetes/typed/core/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/record"
-	certutil "k8s.io/client-go/util/cert"
 	"k8s.io/client-go/util/certificate"
 	"k8s.io/client-go/util/flowcontrol"
 	cloudprovider "k8s.io/cloud-provider"
-	"k8s.io/component-base/version"
 	"k8s.io/component-helpers/apimachinery/lease"
-	resourcehelper "k8s.io/component-helpers/resource"
 	internalapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
-	remote "k8s.io/cri-client/pkg"
 	"k8s.io/klog/v2"
 	pluginwatcherapi "k8s.io/kubelet/pkg/apis/pluginregistration/v1"
 	statsapi "k8s.io/kubelet/pkg/apis/stats/v1alpha1"
-	podutil "k8s.io/kubernetes/pkg/api/v1/pod"
 	"k8s.io/kubernetes/pkg/features"
-	"k8s.io/kubernetes/pkg/kubelet/allocation"
 	kubeletconfiginternal "k8s.io/kubernetes/pkg/kubelet/apis/config"
-	"k8s.io/kubernetes/pkg/kubelet/apis/config/v1beta1"
 	"k8s.io/kubernetes/pkg/kubelet/apis/podresources"
-	"k8s.io/kubernetes/pkg/kubelet/apis/pods"
 	"k8s.io/kubernetes/pkg/kubelet/cadvisor"
 	kubeletcertificate "k8s.io/kubernetes/pkg/kubelet/certificate"
-	"k8s.io/kubernetes/pkg/kubelet/clustertrustbundle"
+	"k8s.io/kubernetes/pkg/kubelet/cloudresource"
 	"k8s.io/kubernetes/pkg/kubelet/cm"
-	"k8s.io/kubernetes/pkg/kubelet/cm/topologymanager"
 	"k8s.io/kubernetes/pkg/kubelet/config"
 	"k8s.io/kubernetes/pkg/kubelet/configmap"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
+	"k8s.io/kubernetes/pkg/kubelet/cri/remote"
 	"k8s.io/kubernetes/pkg/kubelet/events"
 	"k8s.io/kubernetes/pkg/kubelet/eviction"
 	"k8s.io/kubernetes/pkg/kubelet/images"
-	"k8s.io/kubernetes/pkg/kubelet/kubeletconfig"
 	"k8s.io/kubernetes/pkg/kubelet/kuberuntime"
 	"k8s.io/kubernetes/pkg/kubelet/lifecycle"
 	"k8s.io/kubernetes/pkg/kubelet/logs"
@@ -116,7 +92,6 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/pluginmanager"
 	plugincache "k8s.io/kubernetes/pkg/kubelet/pluginmanager/cache"
 	kubepod "k8s.io/kubernetes/pkg/kubelet/pod"
-	"k8s.io/kubernetes/pkg/kubelet/podcertificate"
 	"k8s.io/kubernetes/pkg/kubelet/preemption"
 	"k8s.io/kubernetes/pkg/kubelet/prober"
 	proberesults "k8s.io/kubernetes/pkg/kubelet/prober/results"
@@ -130,13 +105,11 @@ import (
 	"k8s.io/kubernetes/pkg/kubelet/sysctl"
 	"k8s.io/kubernetes/pkg/kubelet/token"
 	kubetypes "k8s.io/kubernetes/pkg/kubelet/types"
-	"k8s.io/kubernetes/pkg/kubelet/userns"
 	"k8s.io/kubernetes/pkg/kubelet/util"
 	"k8s.io/kubernetes/pkg/kubelet/util/manager"
 	"k8s.io/kubernetes/pkg/kubelet/util/queue"
 	"k8s.io/kubernetes/pkg/kubelet/util/sliceutils"
 	"k8s.io/kubernetes/pkg/kubelet/volumemanager"
-	"k8s.io/kubernetes/pkg/kubelet/watchdog"
 	httpprobe "k8s.io/kubernetes/pkg/probe/http"
 	"k8s.io/kubernetes/pkg/security/apparmor"
 	"k8s.io/kubernetes/pkg/util/oom"
@@ -155,29 +128,11 @@ const (
 	// nodeStatusUpdateRetry specifies how many times kubelet retries when posting node status failed.
 	nodeStatusUpdateRetry = 5
 
-	// nodeReadyGracePeriod is the period to allow for before fast status update is
-	// terminated and container runtime not being ready is logged without verbosity guard.
-	nodeReadyGracePeriod = 120 * time.Second
+	// ContainerLogsDir is the location of container logs.
+	ContainerLogsDir = "/var/log/containers"
 
-	// DefaultContainerLogsDir is the location of container logs.
-	DefaultContainerLogsDir = "/var/log/containers"
-
-	// MaxCrashLoopBackOff is the max backoff period for container restarts, exported for the e2e test
-	MaxCrashLoopBackOff = v1beta1.MaxContainerBackOff
-
-	// reducedMaxCrashLoopBackOff is the default max backoff period for container restarts when the alpha feature
-	// gate ReduceDefaultCrashLoopBackOffDecay is enabled
-	reducedMaxCrashLoopBackOff = 60 * time.Second
-
-	// Initial period for the exponential backoff for container restarts.
-	initialCrashLoopBackOff = time.Second * 10
-
-	// reducedInitialCrashLoopBackOff is the default initial backoff period for container restarts when the alpha feature
-	// gate ReduceDefaultCrashLoopBackOffDecay is enabled
-	reducedInitialCrashLoopBackOff = 1 * time.Second
-
-	// MaxImageBackOff is the max backoff period for image pulls, exported for the e2e test
-	MaxImageBackOff = 300 * time.Second
+	// MaxContainerBackOff is the max backoff period, exported for the e2e test
+	MaxContainerBackOff = 300 * time.Second
 
 	// Period for performing global cleanup tasks.
 	housekeepingPeriod = time.Second * 2
@@ -185,12 +140,7 @@ const (
 	// Duration at which housekeeping failed to satisfy the invariant that
 	// housekeeping should be fast to avoid blocking pod config (while
 	// housekeeping is running no new pods are started or deleted).
-	housekeepingWarningDuration = time.Second * 1
-
-	// Period after which the runtime cache expires - set to slightly longer than
-	// the expected length between housekeeping periods, which explicitly refreshes
-	// the cache.
-	runtimeCacheRefreshPeriod = housekeepingPeriod + housekeepingWarningDuration
+	housekeepingWarningDuration = time.Second * 15
 
 	// Period for performing eviction monitoring.
 	// ensure this is kept in sync with internal cadvisor housekeeping.
@@ -212,20 +162,12 @@ const (
 	// Note that even though we set the period to 1s, the relisting itself can
 	// take more than 1s to finish if the container runtime responds slowly
 	// and/or when there are many container changes in one cycle.
-	genericPlegRelistPeriod    = time.Second * 1
-	genericPlegRelistThreshold = time.Minute * 3
-
-	// Generic PLEG relist period and threshold when used with Evented PLEG.
-	eventedPlegRelistPeriod     = time.Second * 300
-	eventedPlegRelistThreshold  = time.Minute * 10
-	eventedPlegMaxStreamRetries = 5
+	plegRelistPeriod = time.Second * 1
 
 	// backOffPeriod is the period to back off when pod syncing results in an
-	// error.
+	// error. It is also used as the base period for the exponential backoff
+	// container restarts and image pulls.
 	backOffPeriod = time.Second * 10
-
-	// Initial period for the exponential backoff for image pulls.
-	imageBackOffPeriod = time.Second * 10
 
 	// ContainerGCPeriod is the period for performing container garbage collection.
 	ContainerGCPeriod = time.Minute
@@ -237,46 +179,12 @@ const (
 
 	// nodeLeaseRenewIntervalFraction is the fraction of lease duration to renew the lease
 	nodeLeaseRenewIntervalFraction = 0.25
-
-	// instrumentationScope is the name of OpenTelemetry instrumentation scope
-	instrumentationScope = "k8s.io/kubernetes/pkg/kubelet"
 )
 
-var (
-	// ContainerLogsDir can be overwritten for testing usage
-	ContainerLogsDir = DefaultContainerLogsDir
-	etcHostsPath     = getContainerEtcHostsPath()
-
-	admissionRejectionReasons = sets.New[string](
-		lifecycle.AppArmorNotAdmittedReason,
-		lifecycle.PodOSSelectorNodeLabelDoesNotMatch,
-		lifecycle.PodOSNotSupported,
-		lifecycle.InvalidNodeInfo,
-		lifecycle.InitContainerRestartPolicyForbidden,
-		lifecycle.SupplementalGroupsPolicyNotSupported,
-		lifecycle.UnexpectedAdmissionError,
-		lifecycle.UnknownReason,
-		lifecycle.UnexpectedPredicateFailureType,
-		lifecycle.OutOfCPU,
-		lifecycle.OutOfMemory,
-		lifecycle.OutOfEphemeralStorage,
-		lifecycle.OutOfPods,
-		lifecycle.PodLevelResourcesNotAdmittedReason,
-		lifecycle.PodFeatureUnsupported,
-		tainttoleration.ErrReasonNotMatch,
-		eviction.Reason,
-		sysctl.ForbiddenReason,
-		topologymanager.ErrorTopologyAffinity,
-		nodeshutdown.NodeShutdownNotAdmittedReason,
-		volumemanager.VolumeAttachmentLimitExceededReason,
-	)
-
-	// This is exposed for unit tests.
-	goos = sysruntime.GOOS
-)
+var etcHostsPath = getContainerEtcHostsPath()
 
 func getContainerEtcHostsPath() string {
-	if goos == "windows" {
+	if sysruntime.GOOS == "windows" {
 		return windowsEtcHostsPath
 	}
 	return linuxEtcHostsPath
@@ -284,12 +192,12 @@ func getContainerEtcHostsPath() string {
 
 // SyncHandler is an interface implemented by Kubelet, for testability
 type SyncHandler interface {
-	HandlePodAdditions(ctx context.Context, pods []*v1.Pod)
-	HandlePodUpdates(ctx context.Context, pods []*v1.Pod)
-	HandlePodRemoves(ctx context.Context, pods []*v1.Pod)
-	HandlePodReconcile(ctx context.Context, pods []*v1.Pod)
-	HandlePodSyncs(ctx context.Context, pods []*v1.Pod)
-	HandlePodCleanups(ctx context.Context) error
+	HandlePodAdditions(pods []*v1.Pod)
+	HandlePodUpdates(pods []*v1.Pod)
+	HandlePodRemoves(pods []*v1.Pod)
+	HandlePodReconcile(pods []*v1.Pod)
+	HandlePodSyncs(pods []*v1.Pod)
+	HandlePodCleanups() error
 }
 
 // Option is a functional option type for Kubelet
@@ -299,12 +207,12 @@ type Option func(*Kubelet)
 type Bootstrap interface {
 	GetConfiguration() kubeletconfiginternal.KubeletConfiguration
 	BirthCry()
-	StartGarbageCollection(ctx context.Context)
-	ListenAndServe(ctx context.Context, kubeCfg *kubeletconfiginternal.KubeletConfiguration, tlsConfig *tls.Config, auth server.AuthInterface, tp trace.TracerProvider)
-	ListenAndServeReadOnly(ctx context.Context, address net.IP, port uint, tp trace.TracerProvider)
-	ListenAndServePodResources(ctx context.Context)
-	ListenAndServePods(ctx context.Context)
-	Run(ctx context.Context, updates <-chan kubetypes.PodUpdate)
+	StartGarbageCollection()
+	ListenAndServe(kubeCfg *kubeletconfiginternal.KubeletConfiguration, tlsOptions *server.TLSOptions, auth server.AuthInterface, tp trace.TracerProvider)
+	ListenAndServeReadOnly(address net.IP, port uint)
+	ListenAndServePodResources()
+	Run(<-chan kubetypes.PodUpdate)
+	RunOnce(<-chan kubetypes.PodUpdate) ([]RunPodResult, error)
 }
 
 // Dependencies is a bin for things we might consider "injected dependencies" -- objects constructed
@@ -314,61 +222,35 @@ type Dependencies struct {
 	Options []Option
 
 	// Injected Dependencies
-	Flagz                     flagz.Reader
-	Auth                      server.AuthInterface
-	CAdvisorInterface         cadvisor.Interface
-	ContainerManager          cm.ContainerManager
-	EventClient               v1core.EventsGetter
-	HeartbeatClient           clientset.Interface
-	OnHeartbeatFailure        func()
-	KubeClient                clientset.Interface
-	Mounter                   mount.Interface
-	HostUtil                  hostutil.HostUtils
-	OOMAdjuster               *oom.OOMAdjuster
-	OSInterface               kubecontainer.OSInterface
-	PodConfig                 *config.PodConfig
-	ProbeManager              prober.Manager
-	Recorder                  record.EventRecorderLogger
-	Subpather                 subpath.Interface
-	TracerProvider            trace.TracerProvider
-	VolumePlugins             []volume.VolumePlugin
-	DynamicPluginProber       volume.DynamicPluginProber
-	TLSOptions                *server.TLSOptions
-	TLSConfig                 *tls.Config
-	RemoteRuntimeService      internalapi.RuntimeService
-	RemoteImageService        internalapi.ImageManagerService
-	PodStartupLatencyTracker  util.PodStartupLatencyTracker
-	NodeStartupLatencyTracker util.NodeStartupLatencyTracker
-	HealthChecker             watchdog.HealthChecker
+	Auth                 server.AuthInterface
+	CAdvisorInterface    cadvisor.Interface
+	Cloud                cloudprovider.Interface
+	ContainerManager     cm.ContainerManager
+	EventClient          v1core.EventsGetter
+	HeartbeatClient      clientset.Interface
+	OnHeartbeatFailure   func()
+	KubeClient           clientset.Interface
+	Mounter              mount.Interface
+	HostUtil             hostutil.HostUtils
+	OOMAdjuster          *oom.OOMAdjuster
+	OSInterface          kubecontainer.OSInterface
+	PodConfig            *config.PodConfig
+	ProbeManager         prober.Manager
+	Recorder             record.EventRecorder
+	Subpather            subpath.Interface
+	TracerProvider       trace.TracerProvider
+	VolumePlugins        []volume.VolumePlugin
+	DynamicPluginProber  volume.DynamicPluginProber
+	TLSOptions           *server.TLSOptions
+	RemoteRuntimeService internalapi.RuntimeService
+	RemoteImageService   internalapi.ImageManagerService
 	// remove it after cadvisor.UsingLegacyCadvisorStats dropped.
 	useLegacyCadvisorStats bool
 }
 
-// newCrashLoopBackOff configures the backoff maximum to be used
-// by kubelet for container restarts depending on the alpha gates
-// and kubelet configuration set
-func newCrashLoopBackOff(kubeCfg *kubeletconfiginternal.KubeletConfiguration) (time.Duration, time.Duration) {
-	boMax := MaxCrashLoopBackOff
-	boInitial := initialCrashLoopBackOff
-	if utilfeature.DefaultFeatureGate.Enabled(features.ReduceDefaultCrashLoopBackOffDecay) {
-		boMax = reducedMaxCrashLoopBackOff
-		boInitial = reducedInitialCrashLoopBackOff
-	}
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletCrashLoopBackOffMax) {
-		// operator-invoked configuration always has precedence if valid
-		boMax = kubeCfg.CrashLoopBackOff.MaxContainerRestartPeriod.Duration
-		if boMax < boInitial {
-			boInitial = boMax
-		}
-	}
-	return boMax, boInitial
-}
-
 // makePodSourceConfig creates a config.PodConfig from the given
 // KubeletConfiguration or returns an error.
-func makePodSourceConfig(ctx context.Context, kubeCfg *kubeletconfiginternal.KubeletConfiguration, kubeDeps *Dependencies, nodeName types.NodeName, nodeHasSynced func() bool) (*config.PodConfig, error) {
-	logger := klog.FromContext(ctx)
+func makePodSourceConfig(kubeCfg *kubeletconfiginternal.KubeletConfiguration, kubeDeps *Dependencies, nodeName types.NodeName, nodeHasSynced func() bool) (*config.PodConfig, error) {
 	manifestURLHeader := make(http.Header)
 	if len(kubeCfg.StaticPodURLHeader) > 0 {
 		for k, v := range kubeCfg.StaticPodURLHeader {
@@ -379,62 +261,67 @@ func makePodSourceConfig(ctx context.Context, kubeCfg *kubeletconfiginternal.Kub
 	}
 
 	// source of all configuration
-	cfg := config.NewPodConfig(kubeDeps.Recorder, kubeDeps.PodStartupLatencyTracker)
+	cfg := config.NewPodConfig(config.PodConfigNotificationIncremental, kubeDeps.Recorder)
+
+	// TODO:  it needs to be replaced by a proper context in the future
+	ctx := context.TODO()
 
 	// define file config source
 	if kubeCfg.StaticPodPath != "" {
-		logger.Info("Adding static pod path", "path", kubeCfg.StaticPodPath)
-		config.NewSourceFile(logger, kubeCfg.StaticPodPath, nodeName, kubeCfg.FileCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.FileSource))
+		klog.InfoS("Adding static pod path", "path", kubeCfg.StaticPodPath)
+		config.NewSourceFile(kubeCfg.StaticPodPath, nodeName, kubeCfg.FileCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.FileSource))
 	}
 
 	// define url config source
 	if kubeCfg.StaticPodURL != "" {
-		logger.Info("Adding pod URL with HTTP header", "URL", kubeCfg.StaticPodURL, "header", manifestURLHeader)
-		config.NewSourceURL(logger, kubeCfg.StaticPodURL, manifestURLHeader, nodeName, kubeCfg.HTTPCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.HTTPSource))
+		klog.InfoS("Adding pod URL with HTTP header", "URL", kubeCfg.StaticPodURL, "header", manifestURLHeader)
+		config.NewSourceURL(kubeCfg.StaticPodURL, manifestURLHeader, nodeName, kubeCfg.HTTPCheckFrequency.Duration, cfg.Channel(ctx, kubetypes.HTTPSource))
 	}
 
 	if kubeDeps.KubeClient != nil {
-		logger.Info("Adding apiserver pod source")
-		config.NewSourceApiserver(logger, kubeDeps.KubeClient, nodeName, nodeHasSynced, cfg.Channel(ctx, kubetypes.ApiserverSource))
+		klog.InfoS("Adding apiserver pod source")
+		config.NewSourceApiserver(kubeDeps.KubeClient, nodeName, nodeHasSynced, cfg.Channel(ctx, kubetypes.ApiserverSource))
 	}
 	return cfg, nil
 }
 
 // PreInitRuntimeService will init runtime service before RunKubelet.
-func PreInitRuntimeService(ctx context.Context, kubeCfg *kubeletconfiginternal.KubeletConfiguration, kubeDeps *Dependencies) error {
-	remoteImageEndpoint := kubeCfg.ImageServiceEndpoint
-	if remoteImageEndpoint == "" && kubeCfg.ContainerRuntimeEndpoint != "" {
-		remoteImageEndpoint = kubeCfg.ContainerRuntimeEndpoint
+func PreInitRuntimeService(kubeCfg *kubeletconfiginternal.KubeletConfiguration,
+	kubeDeps *Dependencies,
+	remoteRuntimeEndpoint string,
+	remoteImageEndpoint string) error {
+	// remoteImageEndpoint is same as remoteRuntimeEndpoint if not explicitly specified
+	if remoteRuntimeEndpoint != "" && remoteImageEndpoint == "" {
+		remoteImageEndpoint = remoteRuntimeEndpoint
 	}
+
 	var err error
-	useStreaming := utilfeature.DefaultFeatureGate.Enabled(features.CRIListStreaming)
-	if kubeDeps.RemoteRuntimeService, err = remote.NewRemoteRuntimeService(ctx, kubeCfg.ContainerRuntimeEndpoint, kubeCfg.RuntimeRequestTimeout.Duration, kubeDeps.TracerProvider, useStreaming); err != nil {
+	if kubeDeps.RemoteRuntimeService, err = remote.NewRemoteRuntimeService(remoteRuntimeEndpoint, kubeCfg.RuntimeRequestTimeout.Duration, kubeDeps.TracerProvider); err != nil {
 		return err
 	}
-	if kubeDeps.RemoteImageService, err = remote.NewRemoteImageService(ctx, remoteImageEndpoint, kubeCfg.RuntimeRequestTimeout.Duration, kubeDeps.TracerProvider, useStreaming); err != nil {
+	if kubeDeps.RemoteImageService, err = remote.NewRemoteImageService(remoteImageEndpoint, kubeCfg.RuntimeRequestTimeout.Duration, kubeDeps.TracerProvider); err != nil {
 		return err
 	}
 
-	kubeDeps.useLegacyCadvisorStats = cadvisor.UsingLegacyCadvisorStats(kubeCfg.ContainerRuntimeEndpoint)
+	kubeDeps.useLegacyCadvisorStats = cadvisor.UsingLegacyCadvisorStats(remoteRuntimeEndpoint)
 
 	return nil
 }
 
 // NewMainKubelet instantiates a new Kubelet object along with all the required internal modules.
 // No initialization of Kubelet and its modules should happen here.
-func NewMainKubelet(ctx context.Context,
-	kubeCfg *kubeletconfiginternal.KubeletConfiguration,
+func NewMainKubelet(kubeCfg *kubeletconfiginternal.KubeletConfiguration,
 	kubeDeps *Dependencies,
-	crOptions *kubeletconfig.ContainerRuntimeOptions,
+	crOptions *config.ContainerRuntimeOptions,
 	hostname string,
+	hostnameOverridden bool,
 	nodeName types.NodeName,
 	nodeIPs []net.IP,
 	providerID string,
 	cloudProvider string,
 	certDirectory string,
 	rootDirectory string,
-	podLogsDirectory string,
-	imageCredentialProviderConfigPath string,
+	imageCredentialProviderConfigFile string,
 	imageCredentialProviderBinDir string,
 	registerNode bool,
 	registerWithTaints []v1.Taint,
@@ -445,29 +332,40 @@ func NewMainKubelet(ctx context.Context,
 	minimumGCAge metav1.Duration,
 	maxPerPodContainerCount int32,
 	maxContainerCount int32,
+	masterServiceNamespace string,
+	registerSchedulable bool,
+	keepTerminatedPodVolumes bool,
 	nodeLabels map[string]string,
 	nodeStatusMaxImages int32,
 	seccompDefault bool,
 ) (*Kubelet, error) {
-	logger := klog.FromContext(ctx)
+	logger := klog.TODO()
 
 	if rootDirectory == "" {
 		return nil, fmt.Errorf("invalid root directory %q", rootDirectory)
-	}
-	if podLogsDirectory == "" {
-		return nil, errors.New("pod logs root directory is empty")
 	}
 	if kubeCfg.SyncFrequency.Duration <= 0 {
 		return nil, fmt.Errorf("invalid sync frequency %d", kubeCfg.SyncFrequency.Duration)
 	}
 
-	if !cloudprovider.IsExternal(cloudProvider) && len(cloudProvider) != 0 {
+	if kubeCfg.MakeIPTablesUtilChains {
+		if kubeCfg.IPTablesMasqueradeBit > 31 || kubeCfg.IPTablesMasqueradeBit < 0 {
+			return nil, fmt.Errorf("iptables-masquerade-bit is not valid. Must be within [0, 31]")
+		}
+		if kubeCfg.IPTablesDropBit > 31 || kubeCfg.IPTablesDropBit < 0 {
+			return nil, fmt.Errorf("iptables-drop-bit is not valid. Must be within [0, 31]")
+		}
+		if kubeCfg.IPTablesDropBit == kubeCfg.IPTablesMasqueradeBit {
+			return nil, fmt.Errorf("iptables-masquerade-bit and iptables-drop-bit must be different")
+		}
+	}
+
+	if utilfeature.DefaultFeatureGate.Enabled(features.DisableCloudProviders) && cloudprovider.IsDeprecatedInternal(cloudProvider) {
 		cloudprovider.DisableWarningForProvider(cloudProvider)
-		return nil, cloudprovider.ErrorForDisabledProvider(cloudProvider)
+		return nil, fmt.Errorf("cloud provider %q was specified, but built-in cloud providers are disabled. Please set --cloud-provider=external and migrate to an external cloud provider", cloudProvider)
 	}
 
 	var nodeHasSynced cache.InformerSynced
-	var nodeInformer coreinformersv1.NodeInformer
 	var nodeLister corelisters.NodeLister
 
 	// If kubeClient == nil, we are running in standalone mode (i.e. no API servers)
@@ -476,24 +374,23 @@ func NewMainKubelet(ctx context.Context,
 		kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeDeps.KubeClient, 0, informers.WithTweakListOptions(func(options *metav1.ListOptions) {
 			options.FieldSelector = fields.Set{metav1.ObjectNameField: string(nodeName)}.String()
 		}))
-		nodeInformer = kubeInformers.Core().V1().Nodes()
-		nodeLister = nodeInformer.Lister()
+		nodeLister = kubeInformers.Core().V1().Nodes().Lister()
 		nodeHasSynced = func() bool {
 			return kubeInformers.Core().V1().Nodes().Informer().HasSynced()
 		}
 		kubeInformers.Start(wait.NeverStop)
-		logger.Info("Attempting to sync node with API server")
+		klog.InfoS("Attempting to sync node with API server")
 	} else {
 		// we don't have a client to sync!
 		nodeIndexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 		nodeLister = corelisters.NewNodeLister(nodeIndexer)
 		nodeHasSynced = func() bool { return true }
-		logger.Info("Kubelet is running in standalone mode, will skip API server sync")
+		klog.InfoS("Kubelet is running in standalone mode, will skip API server sync")
 	}
 
 	if kubeDeps.PodConfig == nil {
 		var err error
-		kubeDeps.PodConfig, err = makePodSourceConfig(ctx, kubeCfg, kubeDeps, nodeName, nodeHasSynced)
+		kubeDeps.PodConfig, err = makePodSourceConfig(kubeCfg, kubeDeps, nodeName, nodeHasSynced)
 		if err != nil {
 			return nil, err
 		}
@@ -515,8 +412,6 @@ func NewMainKubelet(ctx context.Context,
 		LowThresholdPercent:  int(kubeCfg.ImageGCLowThresholdPercent),
 	}
 
-	imageGCPolicy.MaxAge = kubeCfg.ImageMaximumGCAge.Duration
-
 	enforceNodeAllocatable := kubeCfg.EnforceNodeAllocatable
 	if experimentalNodeAllocatableIgnoreEvictionThreshold {
 		// Do not provide kubeCfg.EnforceNodeAllocatable to eviction threshold parsing if we are not enforcing Evictions
@@ -537,11 +432,7 @@ func NewMainKubelet(ctx context.Context,
 	var serviceLister corelisters.ServiceLister
 	var serviceHasSynced cache.InformerSynced
 	if kubeDeps.KubeClient != nil {
-		// don't watch headless services, they are not needed since this informer is only used to create the environment variables for pods.
-		// See https://issues.k8s.io/122394
-		kubeInformers := informers.NewSharedInformerFactoryWithOptions(kubeDeps.KubeClient, 0, informers.WithTweakListOptions(func(options *metav1.ListOptions) {
-			options.FieldSelector = fields.OneTermNotEqualSelector("spec.clusterIP", v1.ClusterIPNone).String()
-		}))
+		kubeInformers := informers.NewSharedInformerFactory(kubeDeps.KubeClient, 0)
 		serviceLister = kubeInformers.Core().V1().Services().Lister()
 		serviceHasSynced = kubeInformers.Core().V1().Services().Informer().HasSynced
 		kubeInformers.Start(wait.NeverStop)
@@ -553,22 +444,22 @@ func NewMainKubelet(ctx context.Context,
 
 	// construct a node reference used for events
 	nodeRef := &v1.ObjectReference{
-		APIVersion: "v1",
-		Kind:       "Node",
-		Name:       string(nodeName),
-		Namespace:  "",
+		Kind:      "Node",
+		Name:      string(nodeName),
+		UID:       types.UID(nodeName),
+		Namespace: "",
 	}
 
 	oomWatcher, err := oomwatcher.NewWatcher(kubeDeps.Recorder)
 	if err != nil {
-		if inuserns.RunningInUserNS() {
+		if libcontaineruserns.RunningInUserNS() {
 			if utilfeature.DefaultFeatureGate.Enabled(features.KubeletInUserNamespace) {
 				// oomwatcher.NewWatcher returns "open /dev/kmsg: operation not permitted" error,
 				// when running in a user namespace with sysctl value `kernel.dmesg_restrict=1`.
-				logger.V(2).Info("Failed to create an oomWatcher (running in UserNS, ignoring)", "err", err)
+				klog.V(2).InfoS("Failed to create an oomWatcher (running in UserNS, ignoring)", "err", err)
 				oomWatcher = nil
 			} else {
-				logger.Error(err, "Failed to create an oomWatcher (running in UserNS, Hint: enable KubeletInUserNamespace feature flag to ignore the error)")
+				klog.ErrorS(err, "Failed to create an oomWatcher (running in UserNS, Hint: enable KubeletInUserNamespace feature flag to ignore the error)")
 				return nil, err
 			}
 		} else {
@@ -580,7 +471,7 @@ func NewMainKubelet(ctx context.Context,
 	for _, ipEntry := range kubeCfg.ClusterDNS {
 		ip := netutils.ParseIPSloppy(ipEntry)
 		if ip == nil {
-			logger.Info("Invalid clusterDNS IP", "IP", ipEntry)
+			klog.InfoS("Invalid clusterDNS IP", "IP", ipEntry)
 		} else {
 			clusterDNS = append(clusterDNS, ip)
 		}
@@ -591,86 +482,95 @@ func NewMainKubelet(ctx context.Context,
 	//
 	// This client must not be modified to include credentials, because it is
 	// critical that credentials not leak from the client to arbitrary hosts.
-	insecureContainerLifecycleHTTPClient := &http.Client{
-		Transport: &http.Transport{
+	insecureContainerLifecycleHTTPClient := &http.Client{}
+	if utilfeature.DefaultFeatureGate.Enabled(features.ConsistentHTTPGetHandlers) {
+		insecureTLSTransport := &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		CheckRedirect: httpprobe.RedirectChecker(false),
+		}
+		insecureContainerLifecycleHTTPClient.Transport = insecureTLSTransport
+		insecureContainerLifecycleHTTPClient.CheckRedirect = httpprobe.RedirectChecker(false)
 	}
 
-	tracer := kubeDeps.TracerProvider.Tracer(instrumentationScope)
-
 	klet := &Kubelet{
-		hostname:                     hostname,
-		nodeName:                     nodeName,
-		kubeClient:                   kubeDeps.KubeClient,
-		heartbeatClient:              kubeDeps.HeartbeatClient,
-		onRepeatedHeartbeatFailure:   kubeDeps.OnHeartbeatFailure,
-		rootDirectory:                filepath.Clean(rootDirectory),
-		podLogsDirectory:             podLogsDirectory,
-		resyncInterval:               kubeCfg.SyncFrequency.Duration,
-		sourcesReady:                 config.NewSourcesReady(kubeDeps.PodConfig.SeenAllSources),
-		registerNode:                 registerNode,
-		registerWithTaints:           registerWithTaints,
-		dnsConfigurer:                dns.NewConfigurer(kubeDeps.Recorder, nodeRef, nodeIPs, clusterDNS, kubeCfg.ClusterDomain, kubeCfg.ResolverConfig),
-		serviceLister:                serviceLister,
-		serviceHasSynced:             serviceHasSynced,
-		nodeLister:                   nodeLister,
-		nodeHasSynced:                nodeHasSynced,
-		recorder:                     kubeDeps.Recorder,
-		cadvisor:                     kubeDeps.CAdvisorInterface,
-		externalCloudProvider:        cloudprovider.IsExternal(cloudProvider),
-		providerID:                   providerID,
-		nodeRef:                      nodeRef,
-		nodeLabels:                   nodeLabels,
-		nodeStatusUpdateFrequency:    kubeCfg.NodeStatusUpdateFrequency.Duration,
-		nodeStatusReportFrequency:    kubeCfg.NodeStatusReportFrequency.Duration,
-		os:                           kubeDeps.OSInterface,
-		oomWatcher:                   oomWatcher,
-		cgroupsPerQOS:                kubeCfg.CgroupsPerQOS,
-		cgroupRoot:                   kubeCfg.CgroupRoot,
-		mounter:                      kubeDeps.Mounter,
-		hostutil:                     kubeDeps.HostUtil,
-		subpather:                    kubeDeps.Subpather,
-		maxPods:                      int(kubeCfg.MaxPods),
-		podsPerCore:                  int(kubeCfg.PodsPerCore),
-		syncLoopMonitor:              atomic.Value{},
-		daemonEndpoints:              daemonEndpoints,
-		containerManager:             kubeDeps.ContainerManager,
-		nodeIPs:                      nodeIPs,
-		nodeIPValidator:              validateNodeIP,
-		clock:                        clock.RealClock{},
-		enableControllerAttachDetach: kubeCfg.EnableControllerAttachDetach,
-		makeIPTablesUtilChains:       kubeCfg.MakeIPTablesUtilChains,
-		nodeStatusMaxImages:          nodeStatusMaxImages,
-		tracer:                       tracer,
-		nodeStartupLatencyTracker:    kubeDeps.NodeStartupLatencyTracker,
-		podStartupLatencyTracker:     kubeDeps.PodStartupLatencyTracker,
-		healthChecker:                kubeDeps.HealthChecker,
-		flagz:                        kubeDeps.Flagz,
+		hostname:                                hostname,
+		hostnameOverridden:                      hostnameOverridden,
+		nodeName:                                nodeName,
+		kubeClient:                              kubeDeps.KubeClient,
+		heartbeatClient:                         kubeDeps.HeartbeatClient,
+		onRepeatedHeartbeatFailure:              kubeDeps.OnHeartbeatFailure,
+		rootDirectory:                           rootDirectory,
+		resyncInterval:                          kubeCfg.SyncFrequency.Duration,
+		sourcesReady:                            config.NewSourcesReady(kubeDeps.PodConfig.SeenAllSources),
+		registerNode:                            registerNode,
+		registerWithTaints:                      registerWithTaints,
+		registerSchedulable:                     registerSchedulable,
+		dnsConfigurer:                           dns.NewConfigurer(kubeDeps.Recorder, nodeRef, nodeIPs, clusterDNS, kubeCfg.ClusterDomain, kubeCfg.ResolverConfig),
+		serviceLister:                           serviceLister,
+		serviceHasSynced:                        serviceHasSynced,
+		nodeLister:                              nodeLister,
+		nodeHasSynced:                           nodeHasSynced,
+		masterServiceNamespace:                  masterServiceNamespace,
+		streamingConnectionIdleTimeout:          kubeCfg.StreamingConnectionIdleTimeout.Duration,
+		recorder:                                kubeDeps.Recorder,
+		cadvisor:                                kubeDeps.CAdvisorInterface,
+		cloud:                                   kubeDeps.Cloud,
+		externalCloudProvider:                   cloudprovider.IsExternal(cloudProvider),
+		providerID:                              providerID,
+		nodeRef:                                 nodeRef,
+		nodeLabels:                              nodeLabels,
+		nodeStatusUpdateFrequency:               kubeCfg.NodeStatusUpdateFrequency.Duration,
+		nodeStatusReportFrequency:               kubeCfg.NodeStatusReportFrequency.Duration,
+		os:                                      kubeDeps.OSInterface,
+		oomWatcher:                              oomWatcher,
+		cgroupsPerQOS:                           kubeCfg.CgroupsPerQOS,
+		cgroupRoot:                              kubeCfg.CgroupRoot,
+		mounter:                                 kubeDeps.Mounter,
+		hostutil:                                kubeDeps.HostUtil,
+		subpather:                               kubeDeps.Subpather,
+		maxPods:                                 int(kubeCfg.MaxPods),
+		podsPerCore:                             int(kubeCfg.PodsPerCore),
+		syncLoopMonitor:                         atomic.Value{},
+		daemonEndpoints:                         daemonEndpoints,
+		containerManager:                        kubeDeps.ContainerManager,
+		nodeIPs:                                 nodeIPs,
+		nodeIPValidator:                         validateNodeIP,
+		clock:                                   clock.RealClock{},
+		enableControllerAttachDetach:            kubeCfg.EnableControllerAttachDetach,
+		makeIPTablesUtilChains:                  kubeCfg.MakeIPTablesUtilChains,
+		iptablesMasqueradeBit:                   int(kubeCfg.IPTablesMasqueradeBit),
+		iptablesDropBit:                         int(kubeCfg.IPTablesDropBit),
+		experimentalHostUserNamespaceDefaulting: utilfeature.DefaultFeatureGate.Enabled(features.ExperimentalHostUserNamespaceDefaultingGate),
+		keepTerminatedPodVolumes:                keepTerminatedPodVolumes,
+		nodeStatusMaxImages:                     nodeStatusMaxImages,
+	}
+
+	if klet.cloud != nil {
+		klet.cloudResourceSyncManager = cloudresource.NewSyncManager(klet.cloud, nodeName, klet.nodeStatusUpdateFrequency)
 	}
 
 	var secretManager secret.Manager
 	var configMapManager configmap.Manager
-	if klet.kubeClient != nil {
-		switch kubeCfg.ConfigMapAndSecretChangeDetectionStrategy {
-		case kubeletconfiginternal.WatchChangeDetectionStrategy:
-			secretManager = secret.NewWatchingSecretManager(klet.kubeClient, klet.resyncInterval)
-			configMapManager = configmap.NewWatchingConfigMapManager(klet.kubeClient, klet.resyncInterval)
-		case kubeletconfiginternal.TTLCacheChangeDetectionStrategy:
-			secretManager = secret.NewCachingSecretManager(
-				klet.kubeClient, manager.GetObjectTTLFromNodeFunc(klet.GetNode))
-			configMapManager = configmap.NewCachingConfigMapManager(
-				klet.kubeClient, manager.GetObjectTTLFromNodeFunc(klet.GetNode))
-		case kubeletconfiginternal.GetChangeDetectionStrategy:
-			secretManager = secret.NewSimpleSecretManager(klet.kubeClient)
-			configMapManager = configmap.NewSimpleConfigMapManager(klet.kubeClient)
-		default:
-			return nil, fmt.Errorf("unknown configmap and secret manager mode: %v", kubeCfg.ConfigMapAndSecretChangeDetectionStrategy)
-		}
+	switch kubeCfg.ConfigMapAndSecretChangeDetectionStrategy {
+	case kubeletconfiginternal.WatchChangeDetectionStrategy:
+		secretManager = secret.NewWatchingSecretManager(kubeDeps.KubeClient, klet.resyncInterval)
+		configMapManager = configmap.NewWatchingConfigMapManager(kubeDeps.KubeClient, klet.resyncInterval)
+	case kubeletconfiginternal.TTLCacheChangeDetectionStrategy:
+		secretManager = secret.NewCachingSecretManager(
+			kubeDeps.KubeClient, manager.GetObjectTTLFromNodeFunc(klet.GetNode))
+		configMapManager = configmap.NewCachingConfigMapManager(
+			kubeDeps.KubeClient, manager.GetObjectTTLFromNodeFunc(klet.GetNode))
+	case kubeletconfiginternal.GetChangeDetectionStrategy:
+		secretManager = secret.NewSimpleSecretManager(kubeDeps.KubeClient)
+		configMapManager = configmap.NewSimpleConfigMapManager(kubeDeps.KubeClient)
+	default:
+		return nil, fmt.Errorf("unknown configmap and secret manager mode: %v", kubeCfg.ConfigMapAndSecretChangeDetectionStrategy)
+	}
 
-		klet.secretManager = secretManager
-		klet.configMapManager = configMapManager
+	klet.secretManager = secretManager
+	klet.configMapManager = configMapManager
+
+	if klet.experimentalHostUserNamespaceDefaulting {
+		klog.InfoS("Experimental host user namespace defaulting is enabled")
 	}
 
 	machineInfo, err := klet.cadvisor.MachineInfo()
@@ -682,35 +582,21 @@ func NewMainKubelet(ctx context.Context,
 	machineInfo.Timestamp = time.Time{}
 	klet.setCachedMachineInfo(machineInfo)
 
-	imageBackOff := flowcontrol.NewBackOff(imageBackOffPeriod, MaxImageBackOff)
+	imageBackOff := flowcontrol.NewBackOff(backOffPeriod, MaxContainerBackOff)
 
 	klet.livenessManager = proberesults.NewManager()
 	klet.readinessManager = proberesults.NewManager()
 	klet.startupManager = proberesults.NewManager()
-	podCache := kubecontainer.NewCache()
-	klet.podCache = podCache
+	klet.podCache = kubecontainer.NewCache()
 
-	klet.mirrorPodClient = kubepod.NewBasicMirrorClient(klet.kubeClient, string(nodeName), nodeLister)
-	klet.podManager = kubepod.NewBasicPodManager()
+	// podManager is also responsible for keeping secretManager and configMapManager contents up-to-date.
+	mirrorPodClient := kubepod.NewBasicMirrorClient(klet.kubeClient, string(nodeName), nodeLister)
+	klet.podManager = kubepod.NewBasicPodManager(mirrorPodClient, secretManager, configMapManager)
 
-	klet.statusManager = status.NewManager(klet.kubeClient, klet.podManager, klet, kubeDeps.PodStartupLatencyTracker)
+	klet.statusManager = status.NewManager(klet.kubeClient, klet.podManager, klet)
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodsAPI) {
-		broadcaster := pods.NewBroadcaster()
-		klet.podsServer = pods.NewPodsServer(broadcaster, klet.podManager, klet.statusManager)
-		klet.statusManager.AddPodUpdateNotifier(klet.podsServer)
-	}
-	klet.allocationManager = allocation.NewManager(
-		klet.getRootDir(),
-		klet.statusManager,
-		klet.syncPodNow,
-		klet.GetActivePods,
-		klet.podManager.GetPodByUID,
-		klet.sourcesReady,
-		kubeDeps.Recorder,
-	)
+	klet.resourceAnalyzer = serverstats.NewResourceAnalyzer(klet, kubeCfg.VolumeStatsAggPeriod.Duration, kubeDeps.Recorder)
 
-	klet.resourceAnalyzer = serverstats.NewResourceAnalyzer(ctx, klet, kubeCfg.VolumeStatsAggPeriod.Duration, kubeDeps.Recorder)
 	klet.runtimeService = kubeDeps.RemoteRuntimeService
 
 	if kubeDeps.KubeClient != nil {
@@ -723,8 +609,6 @@ func NewMainKubelet(ctx context.Context,
 		kubeDeps.OSInterface,
 		kubeCfg.ContainerLogMaxSize,
 		int(kubeCfg.ContainerLogMaxFiles),
-		int(kubeCfg.ContainerLogMaxWorkers),
-		kubeCfg.ContainerLogMonitorInterval,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize container log manager: %v", err)
@@ -734,83 +618,45 @@ func NewMainKubelet(ctx context.Context,
 	klet.reasonCache = NewReasonCache()
 	klet.workQueue = queue.NewBasicWorkQueue(klet.clock)
 	klet.podWorkers = newPodWorkers(
-		klet,
+		klet.syncPod,
+		klet.syncTerminatingPod,
+		klet.syncTerminatedPod,
+
 		kubeDeps.Recorder,
 		klet.workQueue,
 		klet.resyncInterval,
 		backOffPeriod,
 		klet.podCache,
-		klet.allocationManager,
 	)
 
-	var singleProcessOOMKill *bool
-	if sysruntime.GOOS == "linux" {
-		if !util.IsCgroup2UnifiedMode() {
-			// This is a default behavior for cgroups v1.
-			singleProcessOOMKill = ptr.To(true)
-		} else {
-			if kubeCfg.SingleProcessOOMKill == nil {
-				singleProcessOOMKill = ptr.To(false)
-			} else {
-				singleProcessOOMKill = kubeCfg.SingleProcessOOMKill
-			}
-		}
-	}
-
-	tokenManager := token.NewManager(kubeDeps.KubeClient)
-	getServiceAccount := func(namespace, name string) (*v1.ServiceAccount, error) {
-		return nil, fmt.Errorf("get service account is not implemented")
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletServiceAccountTokenForCredentialProviders) {
-		getServiceAccount = func(namespace, name string) (*v1.ServiceAccount, error) {
-			if klet.kubeClient == nil {
-				return nil, errors.New("cannot get ServiceAccounts when kubelet is in standalone mode")
-			}
-			return klet.kubeClient.CoreV1().ServiceAccounts(namespace).Get(ctx, name, metav1.GetOptions{})
-		}
-	}
-
-	runtime, postImageGCHooks, err := kuberuntime.NewKubeGenericRuntimeManager(
-		ctx,
+	runtime, err := kuberuntime.NewKubeGenericRuntimeManager(
 		kubecontainer.FilterEventRecorder(kubeDeps.Recorder),
 		klet.livenessManager,
 		klet.readinessManager,
 		klet.startupManager,
 		rootDirectory,
-		podLogsDirectory,
 		machineInfo,
 		klet.podWorkers,
-		kubeCfg.MaxPods,
 		kubeDeps.OSInterface,
 		klet,
 		insecureContainerLifecycleHTTPClient,
 		imageBackOff,
 		kubeCfg.SerializeImagePulls,
-		kubeCfg.MaxParallelImagePulls,
 		float32(kubeCfg.RegistryPullQPS),
 		int(kubeCfg.RegistryBurst),
-		kubeCfg.ImagePullCredentialsVerificationPolicy,
-		kubeCfg.PreloadedImagesVerificationAllowlist,
-		imageCredentialProviderConfigPath,
+		imageCredentialProviderConfigFile,
 		imageCredentialProviderBinDir,
-		singleProcessOOMKill,
 		kubeCfg.CPUCFSQuota,
 		kubeCfg.CPUCFSQuotaPeriod,
 		kubeDeps.RemoteRuntimeService,
 		kubeDeps.RemoteImageService,
-		kubeDeps.ContainerManager,
+		kubeDeps.ContainerManager.InternalContainerLifecycle(),
 		klet.containerLogManager,
 		klet.runtimeClassManager,
 		seccompDefault,
 		kubeCfg.MemorySwap.SwapBehavior,
 		kubeDeps.ContainerManager.GetNodeAllocatableAbsolute,
 		*kubeCfg.MemoryThrottlingFactor,
-		kubeCfg.MemoryReservationPolicy,
-		klet.podStartupLatencyTracker,
-		kubeDeps.TracerProvider,
-		tokenManager,
-		getServiceAccount,
-		klet.podStartupLatencyTracker,
 	)
 	if err != nil {
 		return nil, err
@@ -818,10 +664,8 @@ func NewMainKubelet(ctx context.Context,
 	klet.containerRuntime = runtime
 	klet.streamingRuntime = runtime
 	klet.runner = runtime
-	klet.allocationManager.SetContainerRuntime(runtime)
-	resizeAdmitHandler := allocation.NewPodResizesAdmitHandler(klet.containerManager, runtime, klet.allocationManager, logger)
 
-	runtimeCache, err := kubecontainer.NewRuntimeCache(klet.containerRuntime, runtimeCacheRefreshPeriod)
+	runtimeCache, err := kubecontainer.NewRuntimeCache(klet.containerRuntime)
 	if err != nil {
 		return nil, err
 	}
@@ -830,68 +674,33 @@ func NewMainKubelet(ctx context.Context,
 	// common provider to get host file system usage associated with a pod managed by kubelet
 	hostStatsProvider := stats.NewHostStatsProvider(kubecontainer.RealOS{}, func(podUID types.UID) string {
 		return getEtcHostsPath(klet.getPodDir(podUID))
-	}, podLogsDirectory)
-
-	cadvisorStatsProvider := stats.NewCadvisorStatsProvider(
-		klet.cadvisor,
-		klet.resourceAnalyzer,
-		klet.podManager,
-		klet.containerRuntime,
-		klet.statusManager,
-		hostStatsProvider,
-		kubeDeps.ContainerManager,
-	)
+	})
 	if kubeDeps.useLegacyCadvisorStats {
-		klet.StatsProvider = cadvisorStatsProvider
+		klet.StatsProvider = stats.NewCadvisorStatsProvider(
+			klet.cadvisor,
+			klet.resourceAnalyzer,
+			klet.podManager,
+			klet.runtimeCache,
+			klet.containerRuntime,
+			klet.statusManager,
+			hostStatsProvider)
 	} else {
 		klet.StatsProvider = stats.NewCRIStatsProvider(
 			klet.cadvisor,
 			klet.resourceAnalyzer,
 			klet.podManager,
+			klet.runtimeCache,
 			kubeDeps.RemoteRuntimeService,
 			kubeDeps.RemoteImageService,
 			hostStatsProvider,
-			utilfeature.DefaultFeatureGate.Enabled(features.PodAndContainerStatsFromCRI),
-			cadvisorStatsProvider,
-		)
+			utilfeature.DefaultFeatureGate.Enabled(features.PodAndContainerStatsFromCRI))
 	}
 
-	eventChannel := make(chan *pleg.PodLifecycleEvent, plegChannelCapacity)
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.EventedPLEG) {
-		// adjust Generic PLEG relisting period and threshold to higher value when Evented PLEG is turned on
-		genericRelistDuration := &pleg.RelistDuration{
-			RelistPeriod:    eventedPlegRelistPeriod,
-			RelistThreshold: eventedPlegRelistThreshold,
-		}
-		klet.pleg = pleg.NewGenericPLEG(logger, klet.containerRuntime, eventChannel, genericRelistDuration, podCache, clock.RealClock{})
-		// In case Evented PLEG has to fall back on Generic PLEG due to an error,
-		// Evented PLEG should be able to reset the Generic PLEG relisting duration
-		// to the default value.
-		eventedRelistDuration := &pleg.RelistDuration{
-			RelistPeriod:    genericPlegRelistPeriod,
-			RelistThreshold: genericPlegRelistThreshold,
-		}
-		klet.eventedPleg, err = pleg.NewEventedPLEG(logger, klet.containerRuntime, klet.runtimeService, eventChannel,
-			podCache, klet.pleg, eventedPlegMaxStreamRetries, eventedRelistDuration, clock.RealClock{})
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		genericRelistDuration := &pleg.RelistDuration{
-			RelistPeriod:    genericPlegRelistPeriod,
-			RelistThreshold: genericPlegRelistThreshold,
-		}
-		klet.pleg = pleg.NewGenericPLEG(logger, klet.containerRuntime, eventChannel, genericRelistDuration, podCache, clock.RealClock{})
-	}
-
+	klet.pleg = pleg.NewGenericPLEG(klet.containerRuntime, plegChannelCapacity, plegRelistPeriod, klet.podCache, clock.RealClock{})
 	klet.runtimeState = newRuntimeState(maxWaitForContainerRuntime)
 	klet.runtimeState.addHealthCheck("PLEG", klet.pleg.Healthy)
-	if utilfeature.DefaultFeatureGate.Enabled(features.EventedPLEG) {
-		klet.runtimeState.addHealthCheck("EventedPLEG", klet.eventedPleg.Healthy)
-	}
-	if _, err := klet.updatePodCIDR(ctx, kubeCfg.PodCIDR); err != nil {
-		logger.Error(err, "Pod CIDR update failed")
+	if _, err := klet.updatePodCIDR(kubeCfg.PodCIDR); err != nil {
+		klog.ErrorS(err, "Pod CIDR update failed")
 	}
 
 	// setup containerGC
@@ -900,85 +709,26 @@ func NewMainKubelet(ctx context.Context,
 		return nil, err
 	}
 	klet.containerGC = containerGC
-	klet.containerDeletor = newPodContainerDeletor(klet.containerRuntime, max(containerGCPolicy.MaxPerPodContainer, minDeadContainerInPod))
+	klet.containerDeletor = newPodContainerDeletor(klet.containerRuntime, integer.IntMax(containerGCPolicy.MaxPerPodContainer, minDeadContainerInPod))
 
 	// setup imageManager
-	imageManager, err := images.NewImageGCManager(klet.containerRuntime, klet.StatsProvider, postImageGCHooks, kubeDeps.Recorder, nodeRef, imageGCPolicy, kubeDeps.TracerProvider)
+	imageManager, err := images.NewImageGCManager(klet.containerRuntime, klet.StatsProvider, kubeDeps.Recorder, nodeRef, imageGCPolicy, crOptions.PodSandboxImage)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize image manager: %v", err)
 	}
 	klet.imageManager = imageManager
 
-	if kubeDeps.TLSOptions != nil {
-		kubeDeps.TLSConfig = &tls.Config{}
-
-		kubeDeps.TLSConfig.MinVersion = kubeDeps.TLSOptions.MinVersion
-		kubeDeps.TLSConfig.CipherSuites = kubeDeps.TLSOptions.CipherSuites
-		kubeDeps.TLSConfig.CurvePreferences = kubeDeps.TLSOptions.CurvePreferences
-
-		getServingCertificate := func() *tls.Certificate { return nil }
-
-		// kubelet configuration that automatically rotates serving certs
-		if kubeCfg.ServerTLSBootstrap && utilfeature.DefaultFeatureGate.Enabled(features.RotateKubeletServerCertificate) {
-			klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateManager(klet.kubeClient, kubeCfg, klet.nodeName, func() []v1.NodeAddress {
-				return klet.getLastObservedNodeAddresses(ctx)
-			}, certDirectory)
-			if err != nil {
-				return nil, fmt.Errorf("failed to initialize certificate manager: %w", err)
-			}
-			getServingCertificate = klet.serverCertificateManager.Current
-
-		} else if kubeDeps.TLSOptions.CertFile != "" && kubeDeps.TLSOptions.KeyFile != "" {
-
-			if utilfeature.DefaultFeatureGate.Enabled(features.ReloadKubeletServerCertificateFile) {
-				// kubelet configuration that reloads serving certs from the disk when updated
-				klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateDynamicFileManager(kubeDeps.TLSOptions.CertFile, kubeDeps.TLSOptions.KeyFile)
-				if err != nil {
-					return nil, fmt.Errorf("failed to initialize file based certificate manager: %w", err)
-				}
-				getServingCertificate = klet.serverCertificateManager.Current
-
-			} else {
-				// kubelet configuration that sets static serving certs
-				servingCert, err := tls.LoadX509KeyPair(kubeDeps.TLSOptions.CertFile, kubeDeps.TLSOptions.KeyFile)
-				if err != nil {
-					return nil, fmt.Errorf("failed to load certificate: %w", err)
-				}
-				getServingCertificate = func() *tls.Certificate { return &servingCert }
-			}
+	if kubeCfg.ServerTLSBootstrap && kubeDeps.TLSOptions != nil && utilfeature.DefaultFeatureGate.Enabled(features.RotateKubeletServerCertificate) {
+		klet.serverCertificateManager, err = kubeletcertificate.NewKubeletServerCertificateManager(klet.kubeClient, kubeCfg, klet.nodeName, klet.getLastObservedNodeAddresses, certDirectory)
+		if err != nil {
+			return nil, fmt.Errorf("failed to initialize certificate manager: %v", err)
 		}
-
-		kubeDeps.TLSConfig.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
-			cert := getServingCertificate()
+		kubeDeps.TLSOptions.Config.GetCertificate = func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+			cert := klet.serverCertificateManager.Current()
 			if cert == nil {
 				return nil, fmt.Errorf("no serving certificate available for the kubelet")
 			}
 			return cert, nil
-		}
-
-		if kubeDeps.TLSOptions.ClientCAFile != "" {
-			// Populate PeerCertificates in requests, but don't reject connections without verified certificates
-			kubeDeps.TLSConfig.ClientAuth = tls.RequestClientCert
-
-			if utilfeature.DefaultFeatureGate.Enabled(features.ReloadKubeletClientCAFile) {
-				// kubelet configuration that reloads Client CA Bundle from the disk when updated
-				klet.clientCAManager = dynamiccertificates.NewDynamicServingCertificateController(kubeDeps.TLSConfig.Clone(), kubeDeps.Auth, nil, nil, nil)
-
-				err := klet.clientCAManager.RunOnce()
-				if err != nil {
-					return nil, fmt.Errorf("unable to load client CA file %s: %w", kubeDeps.TLSOptions.ClientCAFile, err)
-				}
-
-				kubeDeps.TLSConfig.GetConfigForClient = klet.clientCAManager.GetConfigForClient
-
-			} else {
-				// kubelet configuration that sets static Client CA Bundle
-				clientCAs, err := certutil.NewPool(kubeDeps.TLSOptions.ClientCAFile)
-				if err != nil {
-					return nil, fmt.Errorf("unable to load client CA file %s: %w", kubeDeps.TLSOptions.ClientCAFile, err)
-				}
-				kubeDeps.TLSConfig.ClientCAs = clientCAs
-			}
 		}
 	}
 
@@ -994,45 +744,13 @@ func NewMainKubelet(ctx context.Context,
 			kubeDeps.Recorder)
 	}
 
-	var clusterTrustBundleManager clustertrustbundle.Manager = &clustertrustbundle.NoopManager{}
-	if kubeDeps.KubeClient != nil && utilfeature.DefaultFeatureGate.Enabled(features.ClusterTrustBundleProjection) {
-		clusterTrustBundleManager = clustertrustbundle.NewLazyInformerManager(ctx, kubeDeps.KubeClient, 2*int(kubeCfg.MaxPods))
-		logger.Info("ClusterTrustBundle informer will be started eventually once a trust bundle is requested")
-	} else {
-		logger.Info("Not starting ClusterTrustBundle informer because we are in static kubelet mode or the ClusterTrustBundleProjection featuregate is disabled")
-	}
-
-	if kubeDeps.KubeClient != nil && utilfeature.DefaultFeatureGate.Enabled(features.PodCertificateRequest) {
-		kubeInformers := informers.NewSharedInformerFactoryWithOptions(
-			kubeDeps.KubeClient,
-			0,
-			informers.WithTweakListOptions(func(options *metav1.ListOptions) {
-				options.FieldSelector = fields.OneTermEqualSelector("spec.nodeName", string(nodeName)).String()
-			}),
-		)
-		podCertificateManager := podcertificate.NewIssuingManager(
-			kubeDeps.KubeClient,
-			klet.podManager,
-			kubeDeps.Recorder,
-			kubeInformers.Certificates().V1beta1().PodCertificateRequests(),
-			nodeInformer,
-			nodeName,
-			clock.RealClock{},
-		)
-		klet.podCertificateManager = podCertificateManager
-		kubeInformers.Start(ctx.Done())
-		go podCertificateManager.Run(ctx)
-
-		metrics.RegisterCollectors(collectors.PodCertificateCollectorFor(podCertificateManager))
-	} else {
-		klet.podCertificateManager = &podcertificate.NoOpManager{}
-		logger.Info("Not starting PodCertificateRequest manager because we are in static kubelet mode or the PodCertificateProjection feature gate is disabled")
-	}
+	tokenManager := token.NewManager(kubeDeps.KubeClient)
 
 	// NewInitializedVolumePluginMgr initializes some storageErrors on the Kubelet runtimeState (in csi_plugin.go init)
 	// which affects node ready status. This function must be called before Kubelet is initialized so that the Node
 	// ReadyState is accurate with the storage state.
-	klet.volumePluginMgr, err = NewInitializedVolumePluginMgr(klet, secretManager, configMapManager, tokenManager, clusterTrustBundleManager, kubeDeps.VolumePlugins, kubeDeps.DynamicPluginProber)
+	klet.volumePluginMgr, err =
+		NewInitializedVolumePluginMgr(klet, secretManager, configMapManager, tokenManager, kubeDeps.VolumePlugins, kubeDeps.DynamicPluginProber)
 	if err != nil {
 		return nil, err
 	}
@@ -1046,7 +764,7 @@ func NewMainKubelet(ctx context.Context,
 	if len(experimentalMounterPath) != 0 {
 		// Replace the nameserver in containerized-mounter's rootfs/etc/resolv.conf with kubelet.ClusterDNS
 		// so that service name could be resolved
-		klet.dnsConfigurer.SetupDNSinContainerizedMounter(logger, experimentalMounterPath)
+		klet.dnsConfigurer.SetupDNSinContainerizedMounter(experimentalMounterPath)
 	}
 
 	// setup volumeManager
@@ -1057,52 +775,31 @@ func NewMainKubelet(ctx context.Context,
 		klet.podWorkers,
 		klet.kubeClient,
 		klet.volumePluginMgr,
+		klet.containerRuntime,
 		kubeDeps.Mounter,
 		kubeDeps.HostUtil,
 		klet.getPodsDir(),
 		kubeDeps.Recorder,
+		keepTerminatedPodVolumes,
 		volumepathhandler.NewBlockVolumePathHandler())
 
-	boMax, base := newCrashLoopBackOff(kubeCfg)
-
-	klet.crashLoopBackOff = flowcontrol.NewBackOff(base, boMax)
-	klet.crashLoopBackOff.HasExpiredFunc = func(eventTime time.Time, lastUpdate time.Time, maxDuration time.Duration) bool {
-		return eventTime.Sub(lastUpdate) > 600*time.Second
-	}
+	klet.backOff = flowcontrol.NewBackOff(backOffPeriod, MaxContainerBackOff)
 
 	// setup eviction manager
 	evictionManager, evictionAdmitHandler := eviction.NewManager(klet.resourceAnalyzer, evictionConfig,
-		killPodNow(ctx, klet.podWorkers, kubeDeps.Recorder), klet.imageManager, klet.containerGC, kubeDeps.Recorder, nodeRef, klet.clock, kubeCfg.LocalStorageCapacityIsolation)
+		killPodNow(klet.podWorkers, kubeDeps.Recorder), klet.podManager.GetMirrorPodByPod, klet.imageManager, klet.containerGC, kubeDeps.Recorder, nodeRef, klet.clock, kubeCfg.LocalStorageCapacityIsolation)
 
 	klet.evictionManager = evictionManager
-	handlers := []lifecycle.PodAdmitHandler{}
-	handlers = append(handlers, evictionAdmitHandler)
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) {
-		if status, err := klet.containerRuntime.Status(ctx); err == nil && status != nil {
-			klet.runtimeState.setRuntimeFeatures(status.Features)
-		} else if err != nil {
-			logger.V(4).Info("Unable to prefetch container runtime features for node declared features", "err", err)
-		}
-		v, err := versionutil.Parse(version.Get().String())
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse version: %w", err)
-		}
-		framework := ndf.DefaultFramework
-		klet.version = v
-		klet.nodeDeclaredFeaturesFramework = framework
-		klet.nodeDeclaredFeatures = klet.discoverNodeDeclaredFeatures()
-		klet.nodeDeclaredFeaturesSet = framework.MustMapSorted(klet.nodeDeclaredFeatures)
-	}
+	klet.admitHandlers.AddPodAdmitHandler(evictionAdmitHandler)
 
 	// Safe, allowed sysctls can always be used as unsafe sysctls in the spec.
 	// Hence, we concatenate those two lists.
-	safeAndUnsafeSysctls := append(sysctl.SafeSysctlAllowlist(ctx), allowedUnsafeSysctls...)
+	safeAndUnsafeSysctls := append(sysctl.SafeSysctlAllowlist(), allowedUnsafeSysctls...)
 	sysctlsAllowlist, err := sysctl.NewAllowlist(safeAndUnsafeSysctls)
 	if err != nil {
 		return nil, err
 	}
-	handlers = append(handlers, sysctlsAllowlist)
+	klet.admitHandlers.AddPodAdmitHandler(sysctlsAllowlist)
 
 	// enable active deadline handler
 	activeDeadlineHandler, err := newActiveDeadlineHandler(klet.statusManager, kubeDeps.Recorder, klet.clock)
@@ -1112,25 +809,19 @@ func NewMainKubelet(ctx context.Context,
 	klet.AddPodSyncLoopHandler(activeDeadlineHandler)
 	klet.AddPodSyncHandler(activeDeadlineHandler)
 
-	handlers = append(handlers, klet.containerManager.GetAllocateResourcesPodAdmitHandler())
+	klet.admitHandlers.AddPodAdmitHandler(klet.containerManager.GetAllocateResourcesPodAdmitHandler())
 
-	criticalPodAdmissionHandler := preemption.NewCriticalPodAdmissionHandler(klet.getAllocatedPods, killPodNow(ctx, klet.podWorkers, kubeDeps.Recorder), kubeDeps.Recorder)
-	handlers = append(handlers, lifecycle.NewPredicateAdmitHandler(klet.GetCachedNode, criticalPodAdmissionHandler, klet.containerManager.UpdatePluginResources))
+	criticalPodAdmissionHandler := preemption.NewCriticalPodAdmissionHandler(klet.GetActivePods, killPodNow(klet.podWorkers, kubeDeps.Recorder), kubeDeps.Recorder)
+	klet.admitHandlers.AddPodAdmitHandler(lifecycle.NewPredicateAdmitHandler(klet.getNodeAnyWay, criticalPodAdmissionHandler, klet.containerManager.UpdatePluginResources))
 	// apply functional Option's
 	for _, opt := range kubeDeps.Options {
 		opt(klet)
 	}
 
-	if goos == "linux" {
+	if sysruntime.GOOS == "linux" {
 		// AppArmor is a Linux kernel security module and it does not support other operating systems.
 		klet.appArmorValidator = apparmor.NewValidator()
-		handlers = append(handlers, lifecycle.NewAppArmorAdmitHandler(klet.appArmorValidator))
-	}
-
-	handlers = append(handlers, lifecycle.NewPodFeaturesAdmitHandler())
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) {
-		handlers = append(handlers, lifecycle.NewDeclaredFeaturesAdmitHandler(klet.nodeDeclaredFeaturesFramework, klet.nodeDeclaredFeaturesSet, klet.version))
+		klet.softAdmitHandlers.AddPodAdmitHandler(lifecycle.NewAppArmorAdmitHandler(klet.appArmorValidator))
 	}
 
 	leaseDuration := time.Duration(kubeCfg.NodeLeaseDurationSeconds) * time.Second
@@ -1142,18 +833,17 @@ func NewMainKubelet(ctx context.Context,
 		kubeCfg.NodeLeaseDurationSeconds,
 		klet.onRepeatedHeartbeatFailure,
 		renewInterval,
-		string(klet.nodeName),
 		v1.NamespaceNodeLease,
-		util.SetNodeOwnerFunc(ctx, klet.heartbeatClient, string(klet.nodeName)))
+		util.SetNodeOwnerFunc(klet.heartbeatClient, string(klet.nodeName)))
 
 	// setup node shutdown manager
-	shutdownManager := nodeshutdown.NewManager(&nodeshutdown.Config{
+	shutdownManager, shutdownAdmitHandler := nodeshutdown.NewManager(&nodeshutdown.Config{
 		Logger:                           logger,
-		VolumeManager:                    klet.volumeManager,
+		ProbeManager:                     klet.probeManager,
 		Recorder:                         kubeDeps.Recorder,
 		NodeRef:                          nodeRef,
 		GetPodsFunc:                      klet.GetActivePods,
-		KillPodFunc:                      killPodNow(ctx, klet.podWorkers, kubeDeps.Recorder),
+		KillPodFunc:                      killPodNow(klet.podWorkers, kubeDeps.Recorder),
 		SyncNodeStatusFunc:               klet.syncNodeStatus,
 		ShutdownGracePeriodRequested:     kubeCfg.ShutdownGracePeriod.Duration,
 		ShutdownGracePeriodCriticalPods:  kubeCfg.ShutdownGracePeriodCriticalPods.Duration,
@@ -1161,18 +851,11 @@ func NewMainKubelet(ctx context.Context,
 		StateDirectory:                   rootDirectory,
 	})
 	klet.shutdownManager = shutdownManager
-	handlers = append(handlers, shutdownManager)
-
-	klet.allocationManager.AddPodAdmitHandlers(append([]lifecycle.PodAdmitHandler{resizeAdmitHandler}, handlers...))
-
-	var usernsIDsPerPod *int64
-	if kubeCfg.UserNamespaces != nil {
-		usernsIDsPerPod = kubeCfg.UserNamespaces.IDsPerPod
-	}
-	klet.usernsManager, err = userns.MakeUserNsManager(logger, klet, usernsIDsPerPod)
+	klet.usernsManager, err = MakeUserNsManager(klet)
 	if err != nil {
-		return nil, fmt.Errorf("create user namespace manager: %w", err)
+		return nil, err
 	}
+	klet.admitHandlers.AddPodAdmitHandler(shutdownAdmitHandler)
 
 	// Finally, put the most recent version of the config on the Kubelet, so
 	// people can see how it was configured.
@@ -1195,113 +878,23 @@ type Kubelet struct {
 
 	// hostname is the hostname the kubelet detected or was given via flag/config
 	hostname string
+	// hostnameOverridden indicates the hostname was overridden via flag/config
+	hostnameOverridden bool
 
 	nodeName        types.NodeName
-	cachedNode      *v1.Node
 	runtimeCache    kubecontainer.RuntimeCache
 	kubeClient      clientset.Interface
 	heartbeatClient clientset.Interface
-	// mirrorPodClient is used to create and delete mirror pods in the API for static
-	// pods.
-	mirrorPodClient kubepod.MirrorClient
+	rootDirectory   string
 
-	rootDirectory    string
-	podLogsDirectory string
+	lastObservedNodeAddressesMux sync.RWMutex
+	lastObservedNodeAddresses    []v1.NodeAddress
 
 	// onRepeatedHeartbeatFailure is called when a heartbeat operation fails more than once. optional.
 	onRepeatedHeartbeatFailure func()
 
-	// podManager stores the desired set of admitted pods and mirror pods that the kubelet should be
-	// running. The actual set of running pods is stored on the podWorkers. The manager is populated
-	// by the kubelet config loops which abstracts receiving configuration from many different sources
-	// (api for regular pods, local filesystem or http for static pods). The manager may be consulted
-	// by other components that need to see the set of desired pods. Note that not all desired pods are
-	// running, and not all running pods are in the podManager - for instance, force deleting a pod
-	// from the apiserver will remove it from the podManager, but the pod may still be terminating and
-	// tracked by the podWorkers. Components that need to know the actual consumed resources of the
-	// node or are driven by podWorkers and the sync*Pod methods (status, volume, stats) should also
-	// consult the podWorkers when reconciling.
-	//
-	// TODO: review all kubelet components that need the actual set of pods (vs the desired set)
-	// and update them to use podWorkers instead of podManager. This may introduce latency in some
-	// methods, but avoids race conditions and correctly accounts for terminating pods that have
-	// been force deleted or static pods that have been updated.
-	// https://github.com/kubernetes/kubernetes/issues/116970
-	podManager kubepod.Manager
-
-	// podWorkers is responsible for driving the lifecycle state machine of each pod. The worker is
-	// notified of config changes, updates, periodic reconciliation, container runtime updates, and
-	// evictions of all desired pods and will invoke reconciliation methods per pod in separate
-	// goroutines. The podWorkers are authoritative in the kubelet for what pods are actually being
-	// run and their current state:
-	//
-	// * syncing: pod should be running (syncPod)
-	// * terminating: pod should be stopped (syncTerminatingPod)
-	// * terminated: pod should have all resources cleaned up (syncTerminatedPod)
-	//
-	// and invoke the handler methods that correspond to each state. Components within the
-	// kubelet that need to know the phase of the pod in order to correctly set up or tear down
-	// resources must consult the podWorkers.
-	//
-	// Once a pod has been accepted by the pod workers, no other pod with that same UID (and
-	// name+namespace, for static pods) will be started until the first pod has fully terminated
-	// and been cleaned up by SyncKnownPods. This means a pod may be desired (in API), admitted
-	// (in pod manager), and requested (by invoking UpdatePod) but not start for an arbitrarily
-	// long interval because a prior pod is still terminating.
-	//
-	// As an event-driven (by UpdatePod) controller, the podWorkers must periodically be resynced
-	// by the kubelet invoking SyncKnownPods with the desired state (admitted pods in podManager).
-	// Since the podManager may be unaware of some running pods due to force deletion, the
-	// podWorkers are responsible for triggering a sync of pods that are no longer desired but
-	// must still run to completion.
+	// podWorkers handle syncing Pods in response to events.
 	podWorkers PodWorkers
-
-	// evictionManager observes the state of the node for situations that could impact node stability
-	// and evicts pods (sets to phase Failed with reason Evicted) to reduce resource pressure. The
-	// eviction manager acts on the actual state of the node and considers the podWorker to be
-	// authoritative.
-	evictionManager eviction.Manager
-
-	// probeManager tracks the set of running pods and ensures any user-defined periodic checks are
-	// run to introspect the state of each pod.  The probe manager acts on the actual state of the node
-	// and is notified of pods by the podWorker. The probe manager is the authoritative source of the
-	// most recent probe status and is responsible for notifying the status manager, which
-	// synthesizes them into the overall pod status.
-	probeManager prober.Manager
-
-	// secretManager caches the set of secrets used by running pods on this node. The podWorkers
-	// notify the secretManager when pods are started and terminated, and the secretManager must
-	// then keep the needed secrets up-to-date as they change.
-	secretManager secret.Manager
-
-	// configMapManager caches the set of config maps used by running pods on this node. The
-	// podWorkers notify the configMapManager when pods are started and terminated, and the
-	// configMapManager must then keep the needed config maps up-to-date as they change.
-	configMapManager configmap.Manager
-
-	// volumeManager observes the set of running pods and is responsible for attaching, mounting,
-	// unmounting, and detaching as those pods move through their lifecycle. It periodically
-	// synchronizes the set of known volumes to the set of actually desired volumes and cleans up
-	// any orphaned volumes. The volume manager considers the podWorker to be authoritative for
-	// which pods are running.
-	volumeManager volumemanager.VolumeManager
-
-	// statusManager receives updated pod status updates from the podWorker and updates the API
-	// status of those pods to match. The statusManager is authoritative for the synthesized
-	// status of the pod from the kubelet's perspective (other components own the individual
-	// elements of status) and should be consulted by components in preference to assembling
-	// that status themselves. Note that the status manager is downstream of the pod worker
-	// and components that need to check whether a pod is still running should instead directly
-	// consult the pod worker.
-	statusManager status.Manager
-
-	// allocationManager manages allocated resources for pods.
-	allocationManager allocation.Manager
-
-	// podCertificateManager is fed updates as pods are added and removed from
-	// the node, and requests certificates for them based on their configured
-	// pod certificate volumes.
-	podCertificateManager podcertificate.Manager
 
 	// resyncInterval is the interval between periodic full reconciliations of
 	// pods on this node.
@@ -1309,6 +902,13 @@ type Kubelet struct {
 
 	// sourcesReady records the sources seen by the kubelet, it is thread-safe.
 	sourcesReady config.SourcesReady
+
+	// podManager is a facade that abstracts away the various sources of pods
+	// this Kubelet services.
+	podManager kubepod.Manager
+
+	// Needed to observe and respond to situations that could impact node stability
+	evictionManager eviction.Manager
 
 	// Optional, defaults to /logs/ from /var/log
 	logServer http.Handler
@@ -1322,12 +922,16 @@ type Kubelet struct {
 	registerNode bool
 	// List of taints to add to a node object when the kubelet registers itself.
 	registerWithTaints []v1.Taint
+	// Set to true to have the node register itself as schedulable.
+	registerSchedulable bool
 	// for internal book keeping; access only from within registerWithApiserver
 	registrationCompleted bool
 
 	// dnsConfigurer is used for setting up DNS resolver configuration when launching pods.
 	dnsConfigurer *dns.Configurer
 
+	// masterServiceNamespace is the namespace that the master service is exposed in.
+	masterServiceNamespace string
 	// serviceLister knows how to list services
 	serviceLister serviceLister
 	// serviceHasSynced indicates whether services have been sync'd at least once.
@@ -1341,16 +945,6 @@ type Kubelet struct {
 	// a list of node labels to register
 	nodeLabels map[string]string
 
-	// nodeDeclaredFeatures is the ordered static list of features that are determined at startup and declared in node status.
-	nodeDeclaredFeatures []string
-	// nodeDeclaredFeaturesSet provides the same features as nodeDeclaredFeatures, but as a set for faster inference.
-	nodeDeclaredFeaturesSet ndf.FeatureSet
-	// nodeDeclaredFeaturesFramework provides the shared logic for feature discovery and pod requirement inference.
-	nodeDeclaredFeaturesFramework *ndf.Framework
-
-	// kubelet version
-	version *versionutil.Version
-
 	// Last timestamp when runtime responded on ping.
 	// Mutex is used to protect this value.
 	runtimeState *runtimeState
@@ -1358,13 +952,19 @@ type Kubelet struct {
 	// Volume plugins.
 	volumePluginMgr *volume.VolumePluginMgr
 
+	// Handles container probing.
+	probeManager prober.Manager
 	// Manages container health check results.
 	livenessManager  proberesults.Manager
 	readinessManager proberesults.Manager
 	startupManager   proberesults.Manager
 
+	// How long to keep idle streaming command execution/port forwarding
+	// connections open before terminating them
+	streamingConnectionIdleTimeout time.Duration
+
 	// The EventRecorder to use
-	recorder record.EventRecorderLogger
+	recorder record.EventRecorder
 
 	// Policy for handling garbage collection of dead containers.
 	containerGC kubecontainer.GC
@@ -1375,6 +975,12 @@ type Kubelet struct {
 	// Manager for container logs.
 	containerLogManager logs.ContainerLogManager
 
+	// Secret manager.
+	secretManager secret.Manager
+
+	// ConfigMap manager.
+	configMapManager configmap.Manager
+
 	// Cached MachineInfo returned by cadvisor.
 	machineInfoLock sync.RWMutex
 	machineInfo     *cadvisorapi.MachineInfo
@@ -1382,8 +988,18 @@ type Kubelet struct {
 	// Handles certificate rotations.
 	serverCertificateManager certificate.Manager
 
-	// handles reloading of ClientCA from the disk
-	clientCAManager *dynamiccertificates.DynamicServingCertificateController
+	// Syncs pods statuses with apiserver; also used as a cache of statuses.
+	statusManager status.Manager
+
+	// VolumeManager runs a set of asynchronous loops that figure out which
+	// volumes need to be attached/mounted/unmounted/detached based on the pods
+	// scheduled on this node and makes it so.
+	volumeManager volumemanager.VolumeManager
+
+	// Cloud provider interface.
+	cloud cloudprovider.Interface
+	// Handles requests to cloud provider with timeout
+	cloudResourceSyncManager cloudresource.SyncManager
 
 	// Indicates that the node initialization happens in an external cloud controller
 	externalCloudProvider bool
@@ -1403,12 +1019,6 @@ type Kubelet struct {
 	// used for generating ContainerStatus.
 	reasonCache *ReasonCache
 
-	// containerRuntimeReadyExpected indicates whether container runtime being ready is expected
-	// so errors are logged without verbosity guard, to avoid excessive error logs at node startup.
-	// It's false during the node initialization period of nodeReadyGracePeriod, and after that
-	// it's set to true by fastStatusUpdateOnce when it exits.
-	containerRuntimeReadyExpected bool
-
 	// nodeStatusUpdateFrequency specifies how often kubelet computes node status. If node lease
 	// feature is not enabled, it is also the frequency that kubelet posts node status to master.
 	// In that case, be cautious when changing the constant, it must work with nodeMonitorGracePeriod
@@ -1427,41 +1037,29 @@ type Kubelet struct {
 	// status to master. It is only used when node lease feature is enabled.
 	nodeStatusReportFrequency time.Duration
 
-	// delayAfterNodeStatusChange is the one-time random duration that we add to the next node status report interval
-	// every time when there's an actual node status change or kubelet restart. But all future node status update that
-	// is not caused by real status change will stick with nodeStatusReportFrequency. The random duration is a uniform
-	// distribution over [-0.5*nodeStatusReportFrequency, 0.5*nodeStatusReportFrequency]
-	delayAfterNodeStatusChange time.Duration
-
 	// lastStatusReportTime is the time when node status was last reported.
 	lastStatusReportTime time.Time
 
 	// syncNodeStatusMux is a lock on updating the node status, because this path is not thread-safe.
-	// This lock is used by Kubelet.syncNodeStatus and Kubelet.fastNodeStatusUpdate functions and shouldn't be used anywhere else.
+	// This lock is used by Kubelet.syncNodeStatus function and shouldn't be used anywhere else.
 	syncNodeStatusMux sync.Mutex
 
 	// updatePodCIDRMux is a lock on updating pod CIDR, because this path is not thread-safe.
-	// This lock is used by Kubelet.updatePodCIDR function and shouldn't be used anywhere else.
+	// This lock is used by Kubelet.syncNodeStatus function and shouldn't be used anywhere else.
 	updatePodCIDRMux sync.Mutex
 
 	// updateRuntimeMux is a lock on updating runtime, because this path is not thread-safe.
-	// This lock is used by Kubelet.updateRuntimeUp, Kubelet.fastNodeStatusUpdate and
-	// Kubelet.HandlerSupportsUserNamespaces functions and shouldn't be used anywhere else.
+	// This lock is used by Kubelet.updateRuntimeUp function and shouldn't be used anywhere else.
 	updateRuntimeMux sync.Mutex
 
 	// nodeLeaseController claims and renews the node lease for this Kubelet
 	nodeLeaseController lease.Controller
 
-	// pleg observes the state of the container runtime and notifies the kubelet of changes to containers, which
-	// notifies the podWorkers to reconcile the state of the pod (for instance, if a container dies and needs to
-	// be restarted).
+	// Generates pod events.
 	pleg pleg.PodLifecycleEventGenerator
 
-	// eventedPleg supplements the pleg to deliver edge-driven container changes with low-latency.
-	eventedPleg pleg.PodLifecycleEventGenerator
-
 	// Store kubecontainer.PodStatus for all pods.
-	podCache kubecontainer.ROCache
+	podCache kubecontainer.Cache
 
 	// os is a facade for various syscalls that need to be mocked during testing.
 	os kubecontainer.OSInterface
@@ -1497,7 +1095,7 @@ type Kubelet struct {
 	syncLoopMonitor atomic.Value
 
 	// Container restart Backoff
-	crashLoopBackOff *flowcontrol.Backoff
+	backOff *flowcontrol.Backoff
 
 	// Information about the ports which are opened by daemons on Node running this Kubelet server.
 	daemonEndpoints *v1.NodeDaemonEndpoints
@@ -1522,11 +1120,20 @@ type Kubelet struct {
 	clock clock.WithTicker
 
 	// handlers called during the tryUpdateNodeStatus cycle
-	setNodeStatusFuncs []func(context.Context, *v1.Node) error
+	setNodeStatusFuncs []func(*v1.Node) error
 
 	lastNodeUnschedulableLock sync.Mutex
 	// maintains Node.Spec.Unschedulable value from previous run of tryUpdateNodeStatus()
 	lastNodeUnschedulable bool
+
+	// the list of handlers to call during pod admission.
+	admitHandlers lifecycle.PodAdmitHandlers
+
+	// softAdmithandlers are applied to the pod after it is admitted by the Kubelet, but before it is
+	// run. A pod rejected by a softAdmitHandler will be left in a Pending state indefinitely. If a
+	// rejected pod should not be recreated, or the scheduler is not aware of the rejection rule, the
+	// admission rule should be applied by a softAdmitHandler.
+	softAdmitHandlers lifecycle.PodAdmitHandlers
 
 	// the list of handlers to call during pod sync loop.
 	lifecycle.PodSyncLoopHandlers
@@ -1548,11 +1155,28 @@ type Kubelet struct {
 	// config iptables util rules
 	makeIPTablesUtilChains bool
 
+	// The bit of the fwmark space to mark packets for SNAT.
+	iptablesMasqueradeBit int
+
+	// The bit of the fwmark space to mark packets for dropping.
+	iptablesDropBit int
+
 	// The AppArmor validator for checking whether AppArmor is supported.
 	appArmorValidator apparmor.Validator
 
+	// experimentalHostUserNamespaceDefaulting sets userns=true when users request host namespaces (pid, ipc, net),
+	// are using non-namespaced capabilities (mknod, sys_time, sys_module), the pod contains a privileged container,
+	// or using host path volumes.
+	// This should only be enabled when the container runtime is performing user remapping AND if the
+	// experimental behavior is desired.
+	experimentalHostUserNamespaceDefaulting bool
+
 	// StatsProvider provides the node and the container stats.
 	StatsProvider *stats.Provider
+
+	// This flag, if set, instructs the kubelet to keep volumes from terminated pods mounted to the node.
+	// This can be useful for debugging volume related issues.
+	keepTerminatedPodVolumes bool // DEPRECATED
 
 	// pluginmanager runs a set of asynchronous loops that figure out which
 	// plugins need to be registered/unregistered based on this node and makes it so.
@@ -1568,50 +1192,27 @@ type Kubelet struct {
 	shutdownManager nodeshutdown.Manager
 
 	// Manage user namespaces
-	usernsManager *userns.UsernsManager
-
-	// OpenTelemetry Tracer
-	tracer trace.Tracer
-
-	// Track node startup latencies
-	nodeStartupLatencyTracker util.NodeStartupLatencyTracker
-
-	// Track pod startup latencies
-	podStartupLatencyTracker util.PodStartupLatencyTracker
-
-	// Health check kubelet
-	healthChecker watchdog.HealthChecker
-
-	// flagz is the Reader interface to get flags for flagz page.
-	flagz flagz.Reader
-
-	// podsServer is the server that provides the pods gRPC service.
-	podsServer *pods.PodsServer
+	usernsManager *usernsManager
 }
 
 // ListPodStats is delegated to StatsProvider, which implements stats.Provider interface
-func (kl *Kubelet) ListPodStats(ctx context.Context) ([]statsapi.PodStats, error) {
-	return kl.StatsProvider.ListPodStats(ctx)
+func (kl *Kubelet) ListPodStats() ([]statsapi.PodStats, error) {
+	return kl.StatsProvider.ListPodStats()
 }
 
 // ListPodCPUAndMemoryStats is delegated to StatsProvider, which implements stats.Provider interface
-func (kl *Kubelet) ListPodCPUAndMemoryStats(ctx context.Context) ([]statsapi.PodStats, error) {
-	return kl.StatsProvider.ListPodCPUAndMemoryStats(ctx)
-}
-
-// PodCPUAndMemoryStats is delegated to StatsProvider
-func (kl *Kubelet) PodCPUAndMemoryStats(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) (*statsapi.PodStats, error) {
-	return kl.StatsProvider.PodCPUAndMemoryStats(ctx, pod, podStatus)
+func (kl *Kubelet) ListPodCPUAndMemoryStats() ([]statsapi.PodStats, error) {
+	return kl.StatsProvider.ListPodCPUAndMemoryStats()
 }
 
 // ListPodStatsAndUpdateCPUNanoCoreUsage is delegated to StatsProvider, which implements stats.Provider interface
-func (kl *Kubelet) ListPodStatsAndUpdateCPUNanoCoreUsage(ctx context.Context) ([]statsapi.PodStats, error) {
-	return kl.StatsProvider.ListPodStatsAndUpdateCPUNanoCoreUsage(ctx)
+func (kl *Kubelet) ListPodStatsAndUpdateCPUNanoCoreUsage() ([]statsapi.PodStats, error) {
+	return kl.StatsProvider.ListPodStatsAndUpdateCPUNanoCoreUsage()
 }
 
 // ImageFsStats is delegated to StatsProvider, which implements stats.Provider interface
-func (kl *Kubelet) ImageFsStats(ctx context.Context) (*statsapi.FsStats, *statsapi.FsStats, error) {
-	return kl.StatsProvider.ImageFsStats(ctx)
+func (kl *Kubelet) ImageFsStats() (*statsapi.FsStats, error) {
+	return kl.StatsProvider.ImageFsStats()
 }
 
 // GetCgroupStats is delegated to StatsProvider, which implements stats.Provider interface
@@ -1629,6 +1230,16 @@ func (kl *Kubelet) RootFsStats() (*statsapi.FsStats, error) {
 	return kl.StatsProvider.RootFsStats()
 }
 
+// GetContainerInfo is delegated to StatsProvider, which implements stats.Provider interface
+func (kl *Kubelet) GetContainerInfo(podFullName string, uid types.UID, containerName string, req *cadvisorapi.ContainerInfoRequest) (*cadvisorapi.ContainerInfo, error) {
+	return kl.StatsProvider.GetContainerInfo(podFullName, uid, containerName, req)
+}
+
+// GetRawContainerInfo is delegated to StatsProvider, which implements stats.Provider interface
+func (kl *Kubelet) GetRawContainerInfo(containerName string, req *cadvisorapi.ContainerInfoRequest, subcontainers bool) (map[string]*cadvisorapi.ContainerInfo, error) {
+	return kl.StatsProvider.GetRawContainerInfo(containerName, req, subcontainers)
+}
+
 // RlimitStats is delegated to StatsProvider, which implements stats.Provider interface
 func (kl *Kubelet) RlimitStats() (*statsapi.RlimitStats, error) {
 	return kl.StatsProvider.RlimitStats()
@@ -1640,18 +1251,12 @@ func (kl *Kubelet) RlimitStats() (*statsapi.RlimitStats, error) {
 // 3.  the plugins directory
 // 4.  the pod-resources directory
 // 5.  the checkpoint directory
-// 6.  the pod logs root directory
-func (kl *Kubelet) setupDataDirs(logger klog.Logger) error {
-	if cleanedRoot := filepath.Clean(kl.rootDirectory); cleanedRoot != kl.rootDirectory {
-		return fmt.Errorf("rootDirectory not in canonical form: expected %s, was %s", cleanedRoot, kl.rootDirectory)
-	}
+func (kl *Kubelet) setupDataDirs() error {
+	kl.rootDirectory = path.Clean(kl.rootDirectory)
 	pluginRegistrationDir := kl.getPluginsRegistrationDir()
 	pluginsDir := kl.getPluginsDir()
 	if err := os.MkdirAll(kl.getRootDir(), 0750); err != nil {
 		return fmt.Errorf("error creating root directory: %v", err)
-	}
-	if err := utilfs.MkdirAll(kl.getPodLogsDir(), 0750); err != nil {
-		return fmt.Errorf("error creating pod logs root directory %q: %w", kl.getPodLogsDir(), err)
 	}
 	if err := kl.hostutil.MakeRShared(kl.getRootDir()); err != nil {
 		return fmt.Errorf("error configuring root directory: %v", err)
@@ -1659,41 +1264,40 @@ func (kl *Kubelet) setupDataDirs(logger klog.Logger) error {
 	if err := os.MkdirAll(kl.getPodsDir(), 0750); err != nil {
 		return fmt.Errorf("error creating pods directory: %v", err)
 	}
-	if err := utilfs.MkdirAll(kl.getPluginsDir(), 0750); err != nil {
+	if err := os.MkdirAll(kl.getPluginsDir(), 0750); err != nil {
 		return fmt.Errorf("error creating plugins directory: %v", err)
 	}
-	if err := utilfs.MkdirAll(kl.getPluginsRegistrationDir(), 0750); err != nil {
+	if err := os.MkdirAll(kl.getPluginsRegistrationDir(), 0750); err != nil {
 		return fmt.Errorf("error creating plugins registry directory: %v", err)
 	}
 	if err := os.MkdirAll(kl.getPodResourcesDir(), 0750); err != nil {
 		return fmt.Errorf("error creating podresources directory: %v", err)
 	}
 	if utilfeature.DefaultFeatureGate.Enabled(features.ContainerCheckpoint) {
-		if err := utilfs.MkdirAll(kl.getCheckpointsDir(), 0700); err != nil {
+		if err := os.MkdirAll(kl.getCheckpointsDir(), 0700); err != nil {
 			return fmt.Errorf("error creating checkpoint directory: %v", err)
 		}
 	}
 	if selinux.GetEnabled() {
-		err := selinux.SetFileLabel(pluginRegistrationDir, kubeletconfig.KubeletPluginsDirSELinuxLabel)
+		err := selinux.SetFileLabel(pluginRegistrationDir, config.KubeletPluginsDirSELinuxLabel)
 		if err != nil {
-			logger.Info("Unprivileged containerized plugins might not work, could not set selinux context on plugin registration dir", "path", pluginRegistrationDir, "err", err)
+			klog.InfoS("Unprivileged containerized plugins might not work, could not set selinux context on plugin registration dir", "path", pluginRegistrationDir, "err", err)
 		}
-		err = selinux.SetFileLabel(pluginsDir, kubeletconfig.KubeletPluginsDirSELinuxLabel)
+		err = selinux.SetFileLabel(pluginsDir, config.KubeletPluginsDirSELinuxLabel)
 		if err != nil {
-			logger.Info("Unprivileged containerized plugins might not work, could not set selinux context on plugins dir", "path", pluginsDir, "err", err)
+			klog.InfoS("Unprivileged containerized plugins might not work, could not set selinux context on plugins dir", "path", pluginsDir, "err", err)
 		}
 	}
 	return nil
 }
 
 // StartGarbageCollection starts garbage collection threads.
-func (kl *Kubelet) StartGarbageCollection(ctx context.Context) {
-	logger := klog.FromContext(ctx)
+func (kl *Kubelet) StartGarbageCollection() {
 	loggedContainerGCFailure := false
 	go wait.Until(func() {
-		if err := kl.containerGC.GarbageCollect(ctx); err != nil {
-			logger.Error(err, "Container garbage collection failed")
-			kl.recorder.WithLogger(logger).Eventf(kl.nodeRef, v1.EventTypeWarning, events.ContainerGCFailed, "%s", err.Error())
+		if err := kl.containerGC.GarbageCollect(); err != nil {
+			klog.ErrorS(err, "Container garbage collection failed")
+			kl.recorder.Eventf(kl.nodeRef, v1.EventTypeWarning, events.ContainerGCFailed, err.Error())
 			loggedContainerGCFailure = true
 		} else {
 			var vLevel klog.Level = 4
@@ -1702,27 +1306,25 @@ func (kl *Kubelet) StartGarbageCollection(ctx context.Context) {
 				loggedContainerGCFailure = false
 			}
 
-			logger.V(int(vLevel)).Info("Container garbage collection succeeded")
+			klog.V(vLevel).InfoS("Container garbage collection succeeded")
 		}
 	}, ContainerGCPeriod, wait.NeverStop)
 
-	// when the high threshold is set to 100, and the max age is 0 (or the max age feature is disabled)
-	// stub the image GC manager
-	if kl.kubeletConfiguration.ImageGCHighThresholdPercent == 100 && kl.kubeletConfiguration.ImageMaximumGCAge.Duration == 0 {
-		logger.V(2).Info("ImageGCHighThresholdPercent is set 100 and ImageMaximumGCAge is 0, Disable image GC")
+	// when the high threshold is set to 100, stub the image GC manager
+	if kl.kubeletConfiguration.ImageGCHighThresholdPercent == 100 {
+		klog.V(2).InfoS("ImageGCHighThresholdPercent is set 100, Disable image GC")
 		return
 	}
 
 	prevImageGCFailed := false
-	beganGC := time.Now()
 	go wait.Until(func() {
-		if err := kl.imageManager.GarbageCollect(ctx, beganGC); err != nil {
+		if err := kl.imageManager.GarbageCollect(); err != nil {
 			if prevImageGCFailed {
-				logger.Error(err, "Image garbage collection failed multiple times in a row")
+				klog.ErrorS(err, "Image garbage collection failed multiple times in a row")
 				// Only create an event for repeated failures
-				kl.recorder.WithLogger(logger).Event(kl.nodeRef, v1.EventTypeWarning, events.ImageGCFailed, err.Error())
+				kl.recorder.Eventf(kl.nodeRef, v1.EventTypeWarning, events.ImageGCFailed, err.Error())
 			} else {
-				logger.Error(err, "Image garbage collection failed once. Stats initialization may not have completed yet")
+				klog.ErrorS(err, "Image garbage collection failed once. Stats initialization may not have completed yet")
 			}
 			prevImageGCFailed = true
 		} else {
@@ -1732,18 +1334,16 @@ func (kl *Kubelet) StartGarbageCollection(ctx context.Context) {
 				prevImageGCFailed = false
 			}
 
-			logger.V(int(vLevel)).Info("Image garbage collection succeeded")
+			klog.V(vLevel).InfoS("Image garbage collection succeeded")
 		}
 	}, ImageGCPeriod, wait.NeverStop)
 }
 
 // initializeModules will initialize internal modules that do not require the container runtime to be up.
 // Note that the modules here must not depend on modules that are not initialized here.
-func (kl *Kubelet) initializeModules(ctx context.Context) error {
-	logger := klog.FromContext(ctx)
+func (kl *Kubelet) initializeModules() error {
 	// Prometheus metrics.
-	metrics.Register()
-	metrics.RegisterCollectors(
+	metrics.Register(
 		collectors.NewVolumeStatsCollector(kl),
 		collectors.NewLogMetricsCollector(kl.StatsProvider.ListPodStats),
 	)
@@ -1751,7 +1351,7 @@ func (kl *Kubelet) initializeModules(ctx context.Context) error {
 	servermetrics.Register()
 
 	// Setup filesystem directories.
-	if err := kl.setupDataDirs(logger); err != nil {
+	if err := kl.setupDataDirs(); err != nil {
 		return err
 	}
 
@@ -1762,46 +1362,32 @@ func (kl *Kubelet) initializeModules(ctx context.Context) error {
 		}
 	}
 
-	if goos == "windows" {
-		// On Windows we should not allow other users to read the logs directory
-		// to avoid allowing non-root containers from reading the logs of other containers.
-		if err := utilfs.Chmod(ContainerLogsDir, 0750); err != nil {
-			return fmt.Errorf("failed to set permissions on directory %q: %w", ContainerLogsDir, err)
-		}
-	}
-
 	// Start the image manager.
-	kl.imageManager.Start(ctx)
+	kl.imageManager.Start()
 
 	// Start the certificate manager if it was enabled.
 	if kl.serverCertificateManager != nil {
 		kl.serverCertificateManager.Start()
 	}
 
-	// Start the client CA manager if it was enabled.
-	if kl.clientCAManager != nil {
-		go kl.clientCAManager.Run(1, ctx.Done())
-	}
-
 	// Start out of memory watcher.
 	if kl.oomWatcher != nil {
-		if err := kl.oomWatcher.Start(ctx, kl.nodeRef); err != nil {
+		if err := kl.oomWatcher.Start(kl.nodeRef); err != nil {
 			return fmt.Errorf("failed to start OOM watcher: %w", err)
 		}
 	}
 
 	// Start resource analyzer
-	kl.resourceAnalyzer.Start(ctx)
+	kl.resourceAnalyzer.Start()
 
 	return nil
 }
 
 // initializeRuntimeDependentModules will initialize internal modules that require the container runtime to be up.
-func (kl *Kubelet) initializeRuntimeDependentModules(ctx context.Context) {
-	logger := klog.FromContext(ctx)
+func (kl *Kubelet) initializeRuntimeDependentModules() {
 	if err := kl.cadvisor.Start(); err != nil {
 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
-		logger.Error(err, "Failed to start cAdvisor")
+		klog.ErrorS(err, "Failed to start cAdvisor")
 		os.Exit(1)
 	}
 
@@ -1809,143 +1395,81 @@ func (kl *Kubelet) initializeRuntimeDependentModules(ctx context.Context) {
 	// ignore any errors, since if stats collection is not successful, the container manager will fail to start below.
 	kl.StatsProvider.GetCgroupStats("/", true)
 	// Start container manager.
-	node, err := kl.getNodeAnyWay(ctx)
+	node, err := kl.getNodeAnyWay()
 	if err != nil {
 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
-		logger.Error(err, "Kubelet failed to get node info")
+		klog.ErrorS(err, "Kubelet failed to get node info")
 		os.Exit(1)
 	}
 	// containerManager must start after cAdvisor because it needs filesystem capacity information
-	if err := kl.containerManager.Start(ctx, node, kl.GetActivePods, kl.getNodeAnyWay, kl.sourcesReady, kl.statusManager, kl.runtimeService, kl.supportLocalStorageCapacityIsolation()); err != nil {
+	if err := kl.containerManager.Start(node, kl.GetActivePods, kl.sourcesReady, kl.statusManager, kl.runtimeService, kl.supportLocalStorageCapacityIsolation()); err != nil {
 		// Fail kubelet and rely on the babysitter to retry starting kubelet.
-		logger.Error(err, "Failed to start ContainerManager")
+		klog.ErrorS(err, "Failed to start ContainerManager")
 		os.Exit(1)
 	}
 	// eviction manager must start after cadvisor because it needs to know if the container runtime has a dedicated imagefs
-	// Eviction decisions are based on the allocated (rather than desired) pod resources.
-	kl.evictionManager.Start(ctx, kl.StatsProvider, kl.getAllocatedPods, kl.PodIsFinished, evictionMonitoringPeriod)
+	kl.evictionManager.Start(kl.StatsProvider, kl.GetActivePods, kl.podResourcesAreReclaimed, evictionMonitoringPeriod)
 
 	// container log manager must start after container runtime is up to retrieve information from container runtime
 	// and inform container to reopen log file after log rotation.
-	kl.containerLogManager.Start(ctx)
+	kl.containerLogManager.Start()
 	// Adding Registration Callback function for CSI Driver
 	kl.pluginManager.AddHandler(pluginwatcherapi.CSIPlugin, plugincache.PluginHandler(csi.PluginHandler))
-	// Adding Registration Callback function for DRA Plugin and Device Plugin
-	for name, handler := range kl.containerManager.GetPluginRegistrationHandlers() {
-		kl.pluginManager.AddHandler(name, handler)
-	}
-
+	// Adding Registration Callback function for Device Manager
+	kl.pluginManager.AddHandler(pluginwatcherapi.DevicePlugin, kl.containerManager.GetPluginRegistrationHandler())
 	// Start the plugin manager
-	logger.V(4).Info("Starting plugin manager")
-	go kl.pluginManager.Run(ctx, kl.sourcesReady, wait.NeverStop)
+	klog.V(4).InfoS("Starting plugin manager")
+	go kl.pluginManager.Run(kl.sourcesReady, wait.NeverStop)
 
-	err = kl.shutdownManager.Start(ctx)
+	err = kl.shutdownManager.Start()
 	if err != nil {
 		// The shutdown manager is not critical for kubelet, so log failure, but don't block Kubelet startup if there was a failure starting it.
-		logger.Error(err, "Failed to start node shutdown manager")
+		klog.ErrorS(err, "Failed to start node shutdown manager")
 	}
 }
 
 // Run starts the kubelet reacting to config updates
-func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) {
-	logger := klog.FromContext(ctx)
+func (kl *Kubelet) Run(updates <-chan kubetypes.PodUpdate) {
 	if kl.logServer == nil {
-		file := http.FileServer(http.Dir(nodeLogDir))
-		if utilfeature.DefaultFeatureGate.Enabled(features.NodeLogQuery) && kl.kubeletConfiguration.EnableSystemLogQuery {
-			kl.logServer = http.StripPrefix("/logs/", http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-				if nlq, errs := newNodeLogQuery(req.URL.Query()); len(errs) > 0 {
-					http.Error(w, errs.ToAggregate().Error(), http.StatusBadRequest)
-					return
-				} else if nlq != nil {
-					if req.URL.Path != "/" && req.URL.Path != "" {
-						http.Error(w, "path not allowed in query mode", http.StatusNotAcceptable)
-						return
-					}
-					if errs := nlq.validate(); len(errs) > 0 {
-						http.Error(w, errs.ToAggregate().Error(), http.StatusNotAcceptable)
-						return
-					}
-					// Validation ensures that the request does not query services and files at the same time
-					if len(nlq.Services) > 0 {
-						journal.ServeHTTP(w, req)
-						return
-					}
-					// Validation ensures that the request does not explicitly query multiple files at the same time
-					if len(nlq.Files) == 1 {
-						// Account for the \ being used on Windows clients
-						req.URL.Path = filepath.ToSlash(nlq.Files[0])
-					}
-				}
-				// Fall back in case the caller is directly trying to query a file
-				// Example: kubectl get --raw /api/v1/nodes/$name/proxy/logs/foo.log
-				file.ServeHTTP(w, req)
-			}))
-		} else {
-			kl.logServer = http.StripPrefix("/logs/", file)
-		}
+		kl.logServer = http.StripPrefix("/logs/", http.FileServer(http.Dir("/var/log/")))
 	}
 	if kl.kubeClient == nil {
-		logger.Info("No API server defined - no node status update will be sent")
+		klog.InfoS("No API server defined - no node status update will be sent")
 	}
 
-	if err := kl.initializeModules(ctx); err != nil {
-		kl.recorder.WithLogger(logger).Eventf(kl.nodeRef, v1.EventTypeWarning, events.KubeletSetupFailed, "%s", err.Error())
-		logger.Error(err, "Failed to initialize internal modules")
+	// Start the cloud provider sync manager
+	if kl.cloudResourceSyncManager != nil {
+		go kl.cloudResourceSyncManager.Run(wait.NeverStop)
+	}
+
+	if err := kl.initializeModules(); err != nil {
+		kl.recorder.Eventf(kl.nodeRef, v1.EventTypeWarning, events.KubeletSetupFailed, err.Error())
+		klog.ErrorS(err, "Failed to initialize internal modules")
 		os.Exit(1)
 	}
 
-	if err := kl.cgroupVersionCheck(); err != nil {
-		logger.V(2).Info("Warning: cgroup check", "error", err)
-	}
-
-	// Start the allocation manager
-	if kl.allocationManager != nil {
-		kl.allocationManager.Run(ctx)
-	}
-
 	// Start volume manager
-	go kl.volumeManager.Run(ctx, kl.sourcesReady)
+	go kl.volumeManager.Run(kl.sourcesReady, wait.NeverStop)
 
 	if kl.kubeClient != nil {
-		// Start two go-routines to update the status.
-		//
-		// The first will report to the apiserver every nodeStatusUpdateFrequency and is aimed to provide regular status intervals,
-		// while the second is used to provide a more timely status update during initialization and runs an one-shot update to the apiserver
-		// once the node becomes ready, then exits afterwards.
-		//
 		// Introduce some small jittering to ensure that over time the requests won't start
 		// accumulating at approximately the same time from the set of nodes due to priority and
 		// fairness effect.
-		go func() {
-			// Call updateRuntimeUp once before syncNodeStatus to make sure kubelet had already checked runtime state
-			// otherwise when restart kubelet, syncNodeStatus will report node notReady in first report period
-			kl.updateRuntimeUp(ctx)
-			wait.JitterUntil(func() { kl.syncNodeStatus(ctx) }, kl.nodeStatusUpdateFrequency, 0.04, true, wait.NeverStop)
-		}()
-
+		go wait.JitterUntil(kl.syncNodeStatus, kl.nodeStatusUpdateFrequency, 0.04, true, wait.NeverStop)
 		go kl.fastStatusUpdateOnce()
 
-		// Keep renewing the node lease until the kubelet exits.
-		// This intentionally does not use the kubelet context so lease renewal can
-		// continue during graceful shutdown.
-		go kl.nodeLeaseController.Run(context.Background())
-
-		// Mirror pods for static pods may not be created immediately during node startup
-		// due to node registration or informer sync delays. They will be created eventually
-		//  when static pods are resynced (every 1-1.5 minutes).
-		// To ensure kube-scheduler is aware of static pod resource usage faster,
-		// mirror pods are created as soon as the node registers.
-		go kl.fastStaticPodsRegistration(ctx)
+		// start syncing lease
+		go kl.nodeLeaseController.Run(wait.NeverStop)
 	}
-	go wait.UntilWithContext(ctx, kl.updateRuntimeUp, 5*time.Second)
+	go wait.Until(kl.updateRuntimeUp, 5*time.Second, wait.NeverStop)
 
 	// Set up iptables util rules
 	if kl.makeIPTablesUtilChains {
-		kl.initNetworkUtil(logger)
+		kl.initNetworkUtil()
 	}
 
 	// Start component sync loops.
-	kl.statusManager.Start(ctx)
+	kl.statusManager.Start()
 
 	// Start syncing RuntimeClasses if enabled.
 	if kl.runtimeClassManager != nil {
@@ -1954,44 +1478,33 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 
 	// Start the pod lifecycle event generator.
 	kl.pleg.Start()
-
-	// Start eventedPLEG only if EventedPLEG feature gate is enabled.
-	if utilfeature.DefaultFeatureGate.Enabled(features.EventedPLEG) {
-		kl.eventedPleg.Start()
-	}
-
-	if kl.healthChecker != nil {
-		kl.healthChecker.SetHealthCheckers(kl, kl.containerManager.GetHealthCheckers())
-	}
-
-	kl.syncLoop(ctx, updates, kl)
+	kl.syncLoop(updates, kl)
 }
 
-// SyncPod is the transaction script for the sync of a single pod (setting up)
+// syncPod is the transaction script for the sync of a single pod (setting up)
 // a pod. This method is reentrant and expected to converge a pod towards the
 // desired state of the spec. The reverse (teardown) is handled in
-// SyncTerminatingPod and SyncTerminatedPod. If SyncPod exits without error,
+// syncTerminatingPod and syncTerminatedPod. If syncPod exits without error,
 // then the pod runtime state is in sync with the desired configuration state
-// (pod is running). If SyncPod exits with a transient error, the next
-// invocation of SyncPod is expected to make progress towards reaching the
-// desired state. SyncPod exits with isTerminal when the pod was detected to
+// (pod is running). If syncPod exits with a transient error, the next
+// invocation of syncPod is expected to make progress towards reaching the
+// runtime state. syncPod exits with isTerminal when the pod was detected to
 // have reached a terminal lifecycle phase due to container exits (for
-// RestartNever or RestartOnFailure) and the next method invoked will be
-// SyncTerminatingPod. If the pod terminates for any other reason, SyncPod
-// will receive a context cancellation and should exit as soon as possible.
+// RestartNever or RestartOnFailure) and the next method invoked will by
+// syncTerminatingPod.
 //
 // Arguments:
 //
 // updateType - whether this is a create (first time) or an update, should
-// only be used for metrics since this method must be reentrant
+//
+//	only be used for metrics since this method must be reentrant
 //
 // pod - the pod that is being set up
-//
 // mirrorPod - the mirror pod known to the kubelet for this pod, if any
-//
 // podStatus - the most recent pod status observed for this pod which can
-// be used to determine the set of actions that should be taken during
-// this loop of SyncPod
+//
+//	be used to determine the set of actions that should be taken during
+//	this loop of syncPod
 //
 // The workflow is:
 //   - If the pod is being created, record pod worker start latency
@@ -2011,28 +1524,15 @@ func (kl *Kubelet) Run(ctx context.Context, updates <-chan kubetypes.PodUpdate) 
 //   - Update the traffic shaping for the pod's ingress and egress limits
 //
 // If any step of this workflow errors, the error is returned, and is repeated
-// on the next SyncPod call.
+// on the next syncPod call.
 //
 // This operation writes all events that are dispatched in order to provide
 // the most accurate information possible about an error situation to aid debugging.
 // Callers should not write an event if this operation returns an error.
-func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (isTerminal bool, postSync func(), err error) {
-	ctx, otelSpan := kl.tracer.Start(ctx, "syncPod", trace.WithAttributes(
-		semconv.K8SPodUIDKey.String(string(pod.UID)),
-		attribute.String("k8s.pod", klog.KObj(pod).String()),
-		semconv.K8SPodNameKey.String(pod.Name),
-		attribute.String("k8s.pod.update_type", updateType.String()),
-		semconv.K8SNamespaceNameKey.String(pod.Namespace),
-	))
-	logger := klog.FromContext(ctx)
-	logger.V(4).Info("SyncPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
+func (kl *Kubelet) syncPod(ctx context.Context, updateType kubetypes.SyncPodType, pod, mirrorPod *v1.Pod, podStatus *kubecontainer.PodStatus) (isTerminal bool, err error) {
+	klog.V(4).InfoS("syncPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
 	defer func() {
-		if err != nil {
-			otelSpan.RecordError(err)
-			otelSpan.SetStatus(codes.Error, err.Error())
-		}
-		logger.V(4).Info("SyncPod exit", "pod", klog.KObj(pod), "podUID", pod.UID, "isTerminal", isTerminal)
-		otelSpan.End()
+		klog.V(4).InfoS("syncPod exit", "pod", klog.KObj(pod), "podUID", pod.UID, "isTerminal", isTerminal)
 	}()
 
 	// Latency measurements for the main workflow are relative to the
@@ -2050,28 +1550,14 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 			// since kubelet first saw the pod if firstSeenTime is set.
 			metrics.PodWorkerStartDuration.Observe(metrics.SinceInSeconds(firstSeenTime))
 		} else {
-			logger.V(3).Info("First seen time not recorded for pod",
+			klog.V(3).InfoS("First seen time not recorded for pod",
 				"podUID", pod.UID,
 				"pod", klog.KObj(pod))
 		}
 	}
 
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		// Check whether a resize is in progress so we can set the PodResizeInProgressCondition accordingly.
-		if kl.containerRuntime.IsPodResizeInProgress(pod, podStatus) {
-			kl.statusManager.SetPodResizeInProgressCondition(pod.UID, "", "", pod.Generation)
-		} else if generation, cleared := kl.statusManager.ClearPodResizeInProgressCondition(pod.UID); cleared {
-			// (Allocated == Actual) => clear the resize in-progress status.
-			msg := events.PodResizeCompletedMsg(logger, pod, generation)
-			kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeNormal, events.ResizeCompleted, "%s", msg)
-		}
-		// TODO(natasha41575): There is a race condition here, where the goroutine in the
-		// allocation manager may allocate a new resize and unconditionally set the
-		// PodResizeInProgressCondition before we set the status below.
-	}
-
 	// Generate final API pod status with pod and status manager status
-	apiPodStatus := kl.generateAPIPodStatus(ctx, pod, podStatus, false)
+	apiPodStatus := kl.generateAPIPodStatus(pod, podStatus)
 	// The pod IP may be changed in generateAPIPodStatus if the pod is using host network. (See #24576)
 	// TODO(random-liu): After writing pod spec into container labels, check whether pod is using host network, and
 	// set pod IP to hostIP directly in runtime.GetPodStatus
@@ -2085,9 +1571,34 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 
 	// If the pod is terminal, we don't need to continue to setup the pod
 	if apiPodStatus.Phase == v1.PodSucceeded || apiPodStatus.Phase == v1.PodFailed {
-		kl.statusManager.SetPodStatus(logger, pod, apiPodStatus)
+		kl.statusManager.SetPodStatus(pod, apiPodStatus)
 		isTerminal = true
-		return isTerminal, nil, nil
+		return isTerminal, nil
+	}
+
+	// If the pod should not be running, we request the pod's containers be stopped. This is not the same
+	// as termination (we want to stop the pod, but potentially restart it later if soft admission allows
+	// it later). Set the status and phase appropriately
+	runnable := kl.canRunPod(pod)
+	if !runnable.Admit {
+		// Pod is not runnable; and update the Pod and Container statuses to why.
+		if apiPodStatus.Phase != v1.PodFailed && apiPodStatus.Phase != v1.PodSucceeded {
+			apiPodStatus.Phase = v1.PodPending
+		}
+		apiPodStatus.Reason = runnable.Reason
+		apiPodStatus.Message = runnable.Message
+		// Waiting containers are not creating.
+		const waitingReason = "Blocked"
+		for _, cs := range apiPodStatus.InitContainerStatuses {
+			if cs.State.Waiting != nil {
+				cs.State.Waiting.Reason = waitingReason
+			}
+		}
+		for _, cs := range apiPodStatus.ContainerStatuses {
+			if cs.State.Waiting != nil {
+				cs.State.Waiting.Reason = waitingReason
+			}
+		}
 	}
 
 	// Record the time it takes for the pod to become running
@@ -2098,12 +1609,29 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 		metrics.PodStartDuration.Observe(metrics.SinceInSeconds(firstSeenTime))
 	}
 
-	kl.statusManager.SetPodStatus(logger, pod, apiPodStatus)
+	kl.statusManager.SetPodStatus(pod, apiPodStatus)
+
+	// Pods that are not runnable must be stopped - return a typed error to the pod worker
+	if !runnable.Admit {
+		klog.V(2).InfoS("Pod is not runnable and must have running containers stopped", "pod", klog.KObj(pod), "podUID", pod.UID, "message", runnable.Message)
+		var syncErr error
+		p := kubecontainer.ConvertPodStatusToRunningPod(kl.getRuntime().Type(), podStatus)
+		if err := kl.killPod(pod, p, nil); err != nil {
+			kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedToKillPod, "error killing pod: %v", err)
+			syncErr = fmt.Errorf("error killing pod: %v", err)
+			utilruntime.HandleError(syncErr)
+		} else {
+			// There was no error killing the pod, but the pod cannot be run.
+			// Return an error to signal that the sync loop should back off.
+			syncErr = fmt.Errorf("pod cannot be run: %s", runnable.Message)
+		}
+		return false, syncErr
+	}
 
 	// If the network plugin is not ready, only start the pod if it uses the host network
 	if err := kl.runtimeState.networkErrors(); err != nil && !kubecontainer.IsHostNetworkPod(pod) {
-		kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.NetworkNotReady, "%s: %v", NetworkNotReadyErrorMsg, err)
-		return false, nil, fmt.Errorf("%s: %v", NetworkNotReadyErrorMsg, err)
+		kl.recorder.Eventf(pod, v1.EventTypeWarning, events.NetworkNotReady, "%s: %v", NetworkNotReadyErrorMsg, err)
+		return false, fmt.Errorf("%s: %v", NetworkNotReadyErrorMsg, err)
 	}
 
 	// ensure the kubelet knows about referenced secrets or configmaps used by the pod
@@ -2140,13 +1668,10 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 		podKilled := false
 		if !pcm.Exists(pod) && !firstSync {
 			p := kubecontainer.ConvertPodStatusToRunningPod(kl.getRuntime().Type(), podStatus)
-			if err := kl.killPod(ctx, pod, p, nil); err == nil {
+			if err := kl.killPod(pod, p, nil); err == nil {
 				podKilled = true
 			} else {
-				if wait.Interrupted(err) {
-					return false, nil, nil
-				}
-				logger.Error(err, "KillPod failed", "pod", klog.KObj(pod), "podStatus", podStatus)
+				klog.ErrorS(err, "KillPod failed", "pod", klog.KObj(pod), "podStatus", podStatus)
 			}
 		}
 		// Create and Update pod's Cgroups
@@ -2156,177 +1681,140 @@ func (kl *Kubelet) SyncPod(ctx context.Context, updateType kubetypes.SyncPodType
 		// expected to run only once and if the kubelet is restarted then
 		// they are not expected to run again.
 		// We don't create and apply updates to cgroup if its a run once pod and was killed above
-		runOnce := pod.Spec.RestartPolicy == v1.RestartPolicyNever
-		// With ContainerRestartRules, if any container is restartable, the pod should be restarted.
-		if utilfeature.DefaultFeatureGate.Enabled(features.ContainerRestartRules) {
-			for _, c := range pod.Spec.Containers {
-				if podutil.IsContainerRestartable(pod.Spec, c) {
-					runOnce = false
-				}
-			}
-		}
-		if !podKilled || !runOnce {
+		if !(podKilled && pod.Spec.RestartPolicy == v1.RestartPolicyNever) {
 			if !pcm.Exists(pod) {
-				if err := kl.containerManager.UpdateQOSCgroups(logger); err != nil {
-					logger.V(2).Info("Failed to update QoS cgroups while syncing pod", "pod", klog.KObj(pod), "err", err)
+				if err := kl.containerManager.UpdateQOSCgroups(); err != nil {
+					klog.V(2).InfoS("Failed to update QoS cgroups while syncing pod", "pod", klog.KObj(pod), "err", err)
 				}
-				if err := pcm.EnsureExists(logger, pod); err != nil {
-					kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedToCreatePodContainer, "unable to ensure pod container exists: %v", err)
-					return false, nil, fmt.Errorf("failed to ensure that the pod: %v cgroups exist and are correctly applied: %v", pod.UID, err)
-				}
-
-				if err = kl.containerRuntime.UpdateActuatedPodLevelResources(pod); err != nil {
-					return false, nil, fmt.Errorf("failed to update the state of pod-level resources for the pod %v : %w", pod.UID, err)
+				if err := pcm.EnsureExists(pod); err != nil {
+					kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedToCreatePodContainer, "unable to ensure pod container exists: %v", err)
+					return false, fmt.Errorf("failed to ensure that the pod: %v cgroups exist and are correctly applied: %v", pod.UID, err)
 				}
 			}
 		}
 	}
 
 	// Create Mirror Pod for Static Pod if it doesn't already exist
-	kl.tryReconcileMirrorPods(ctx, pod, mirrorPod)
-
-	// Make data directories for the pod
-	if err := kl.makePodDataDirs(pod); err != nil {
-		kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedToMakePodDataDirectories, "error making pod data directories: %v", err)
-		logger.Error(err, "Unable to make pod data directories for pod", "pod", klog.KObj(pod))
-		return false, nil, err
-	}
-
-	// Wait for volumes to attach/mount
-	if err := kl.volumeManager.WaitForAttachAndMount(ctx, pod); err != nil {
-		var volumeAttachLimitErr *volumemanager.VolumeAttachLimitExceededError
-		if errors.As(err, &volumeAttachLimitErr) {
-			kl.rejectPod(ctx, pod, volumemanager.VolumeAttachmentLimitExceededReason, volumeAttachLimitErr.Error())
-			recordAdmissionRejection(volumemanager.VolumeAttachmentLimitExceededReason)
-			return true, nil, nil
-		}
-		if !wait.Interrupted(err) {
-			kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedMountVolume, "Unable to attach or mount volumes: %v", err)
-			logger.Error(err, "Unable to attach or mount volumes for pod; skipping pod", "pod", klog.KObj(pod))
-		}
-		return false, nil, err
-	}
-
-	// Fetch the pull secrets for the pod
-	pullSecrets := kl.getPullSecretsForPod(logger, pod)
-
-	// Ensure the pod is being probed
-	kl.probeManager.AddPod(ctx, pod)
-
-	// TODO(#113606): use cancellation from the incoming context parameter, which comes from the pod worker.
-	// Currently, using cancellation from that context causes test failures. To remove this WithoutCancel,
-	// any wait.Interrupted errors need to be filtered from result and bypass the reasonCache - cancelling
-	// the context for SyncPod is a known and deliberate error, not a generic error.
-	// Use WithoutCancel instead of a new context.TODO() to propagate trace context
-	// Call the container runtime's SyncPod callback
-	sctx := context.WithoutCancel(ctx)
-	restartingAllContainers := false
-	if utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits) {
-		for _, cond := range apiPodStatus.Conditions {
-			if cond.Type == v1.AllContainersRestarting && cond.Status == v1.ConditionTrue {
-				restartingAllContainers = true
+	if kubetypes.IsStaticPod(pod) {
+		deleted := false
+		if mirrorPod != nil {
+			if mirrorPod.DeletionTimestamp != nil || !kl.podManager.IsMirrorPodOf(mirrorPod, pod) {
+				// The mirror pod is semantically different from the static pod. Remove
+				// it. The mirror pod will get recreated later.
+				klog.InfoS("Trying to delete pod", "pod", klog.KObj(pod), "podUID", mirrorPod.ObjectMeta.UID)
+				podFullName := kubecontainer.GetPodFullName(pod)
+				var err error
+				deleted, err = kl.podManager.DeleteMirrorPod(podFullName, &mirrorPod.ObjectMeta.UID)
+				if deleted {
+					klog.InfoS("Deleted mirror pod because it is outdated", "pod", klog.KObj(mirrorPod))
+				} else if err != nil {
+					klog.ErrorS(err, "Failed deleting mirror pod", "pod", klog.KObj(mirrorPod))
+				}
 			}
 		}
-	}
-	result := kl.containerRuntime.SyncPod(sctx, pod, podStatus, pullSecrets, kl.crashLoopBackOff, restartingAllContainers)
-	kl.reasonCache.Update(pod.UID, result)
-
-	// If we just performed a RestartAllContainers reset, we want to immediately
-	// trigger another sync to start the containers, rather than waiting for PLEG
-	// or the periodic resync.
-	if utilfeature.DefaultFeatureGate.Enabled(features.RestartAllContainersOnContainerExits) &&
-		restartingAllContainers && result.Error() == nil {
-		shouldRequeue := false
-		for _, r := range result.SyncResults {
-			if r.Action == kubecontainer.RemoveContainer && r.Error == nil {
-				shouldRequeue = true
-				break
-			}
-		}
-		if shouldRequeue {
-			// This will not cause an infinite loop because UpdatePod merges concurrent updates
-			// to the same pod. Because all containers are removed, the subsequent SyncPod
-			// execution will unset the AllContainersRestarting condition and break the cycle.
-			kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-				Pod:        pod,
-				MirrorPod:  mirrorPod,
-				UpdateType: kubetypes.SyncPodUpdate,
-			})
-		}
-	}
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		for _, r := range result.SyncResults {
-			if r.Action == kubecontainer.ResizePodInPlace && r.Error != nil {
-				// If the condition already exists, the observedGeneration does not get updated.
-				if generation, updated := kl.statusManager.SetPodResizeInProgressCondition(pod.UID, v1.PodReasonError, r.Message, pod.Generation); updated {
-					msg := events.PodResizeErrorMsg(logger, pod, generation, r.Message)
-					kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.ResizeError, "%s", msg)
+		if mirrorPod == nil || deleted {
+			node, err := kl.GetNode()
+			if err != nil || node.DeletionTimestamp != nil {
+				klog.V(4).InfoS("No need to create a mirror pod, since node has been removed from the cluster", "node", klog.KRef("", string(kl.nodeName)))
+			} else {
+				klog.V(4).InfoS("Creating a mirror pod for static pod", "pod", klog.KObj(pod))
+				if err := kl.podManager.CreateMirrorPod(pod); err != nil {
+					klog.ErrorS(err, "Failed creating a mirror pod for", "pod", klog.KObj(pod))
 				}
 			}
 		}
 	}
 
-	err = result.Error()
-	if len(result.SyncResults) > 0 && err == nil {
-		postSync = func() {
-			kl.RequestPodRelist(pod.UID)
+	// Make data directories for the pod
+	if err := kl.makePodDataDirs(pod); err != nil {
+		kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedToMakePodDataDirectories, "error making pod data directories: %v", err)
+		klog.ErrorS(err, "Unable to make pod data directories for pod", "pod", klog.KObj(pod))
+		return false, err
+	}
+
+	// Volume manager will not mount volumes for terminating pods
+	// TODO: once context cancellation is added this check can be removed
+	if !kl.podWorkers.IsPodTerminationRequested(pod.UID) {
+		// Wait for volumes to attach/mount
+		if err := kl.volumeManager.WaitForAttachAndMount(pod); err != nil {
+			kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedMountVolume, "Unable to attach or mount volumes: %v", err)
+			klog.ErrorS(err, "Unable to attach or mount volumes for pod; skipping pod", "pod", klog.KObj(pod))
+			return false, err
 		}
 	}
 
-	return false, postSync, err
+	// Fetch the pull secrets for the pod
+	pullSecrets := kl.getPullSecretsForPod(pod)
+
+	// Ensure the pod is being probed
+	kl.probeManager.AddPod(pod)
+
+	// Call the container runtime's SyncPod callback
+	result := kl.containerRuntime.SyncPod(pod, podStatus, pullSecrets, kl.backOff)
+	kl.reasonCache.Update(pod.UID, result)
+	if err := result.Error(); err != nil {
+		// Do not return error if the only failures were pods in backoff
+		for _, r := range result.SyncResults {
+			if r.Error != kubecontainer.ErrCrashLoopBackOff && r.Error != images.ErrImagePullBackOff {
+				// Do not record an event here, as we keep all event logging for sync pod failures
+				// local to container runtime, so we get better errors.
+				return false, err
+			}
+		}
+
+		return false, nil
+	}
+
+	return false, nil
 }
 
-// SyncTerminatingPod is expected to terminate all running containers in a pod. Once this method
-// returns without error, the pod is considered to be terminated and it will be safe to clean up any
-// pod state that is tied to the lifetime of running containers. The next method invoked will be
-// SyncTerminatedPod. This method is expected to return with the grace period provided and the
-// provided context may be cancelled if the duration is exceeded. The method may also be interrupted
-// with a context cancellation if the grace period is shortened by the user or the kubelet (such as
-// during eviction). This method is not guaranteed to be called if a pod is force deleted from the
-// configuration and the kubelet is restarted - SyncTerminatingRuntimePod handles those orphaned
-// pods.
-func (kl *Kubelet) SyncTerminatingPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) (err error) {
-	// TODO(#113606): connect this with the incoming context parameter, which comes from the pod worker.
-	// Currently, using that context causes test failures.
-	logger := klog.FromContext(ctx)
-	ctx = klog.NewContext(context.TODO(), logger)
-	logger.V(4).Info("SyncTerminatingPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
+// syncTerminatingPod is expected to terminate all running containers in a pod. Once this method
+// returns without error, the pod's local state can be safely cleaned up. If runningPod is passed,
+// we perform no status updates.
+func (kl *Kubelet) syncTerminatingPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus, runningPod *kubecontainer.Pod, gracePeriod *int64, podStatusFn func(*v1.PodStatus)) error {
+	klog.V(4).InfoS("syncTerminatingPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
+	defer klog.V(4).InfoS("syncTerminatingPod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
 
-	ctx, otelSpan := kl.tracer.Start(ctx, "syncTerminatingPod", trace.WithAttributes(
-		semconv.K8SPodUIDKey.String(string(pod.UID)),
-		attribute.String("k8s.pod", klog.KObj(pod).String()),
-		semconv.K8SPodNameKey.String(pod.Name),
-		semconv.K8SNamespaceNameKey.String(pod.Namespace),
-	))
-	defer func() {
-		if err != nil {
-			otelSpan.RecordError(err)
-			otelSpan.SetStatus(codes.Error, err.Error())
+	// when we receive a runtime only pod (runningPod != nil) we don't need to update the status
+	// manager or refresh the status of the cache, because a successful killPod will ensure we do
+	// not get invoked again
+	if runningPod != nil {
+		// we kill the pod with the specified grace period since this is a termination
+		if gracePeriod != nil {
+			klog.V(4).InfoS("Pod terminating with grace period", "pod", klog.KObj(pod), "podUID", pod.UID, "gracePeriod", *gracePeriod)
+		} else {
+			klog.V(4).InfoS("Pod terminating with grace period", "pod", klog.KObj(pod), "podUID", pod.UID, "gracePeriod", nil)
 		}
-		otelSpan.End()
-		logger.V(4).Info("SyncTerminatingPod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
-	}()
+		if err := kl.killPod(pod, *runningPod, gracePeriod); err != nil {
+			kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedToKillPod, "error killing pod: %v", err)
+			// there was an error killing the pod, so we return that error directly
+			utilruntime.HandleError(err)
+			return err
+		}
+		klog.V(4).InfoS("Pod termination stopped all running orphan containers", "pod", klog.KObj(pod), "podUID", pod.UID)
+		return nil
+	}
 
-	apiPodStatus := kl.generateAPIPodStatus(ctx, pod, podStatus, false)
+	apiPodStatus := kl.generateAPIPodStatus(pod, podStatus)
 	if podStatusFn != nil {
 		podStatusFn(&apiPodStatus)
 	}
-	kl.statusManager.SetPodStatus(logger, pod, apiPodStatus)
+	kl.statusManager.SetPodStatus(pod, apiPodStatus)
 
 	if gracePeriod != nil {
-		logger.V(4).Info("Pod terminating with grace period", "pod", klog.KObj(pod), "podUID", pod.UID, "gracePeriod", *gracePeriod)
+		klog.V(4).InfoS("Pod terminating with grace period", "pod", klog.KObj(pod), "podUID", pod.UID, "gracePeriod", *gracePeriod)
 	} else {
-		logger.V(4).Info("Pod terminating with grace period", "pod", klog.KObj(pod), "podUID", pod.UID, "gracePeriod", nil)
+		klog.V(4).InfoS("Pod terminating with grace period", "pod", klog.KObj(pod), "podUID", pod.UID, "gracePeriod", nil)
 	}
 
 	kl.probeManager.StopLivenessAndStartup(pod)
 
 	p := kubecontainer.ConvertPodStatusToRunningPod(kl.getRuntime().Type(), podStatus)
-	if err := kl.killPod(ctx, pod, p, gracePeriod); err != nil {
-		kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedToKillPod, "error killing pod: %v", err)
+	if err := kl.killPod(pod, p, gracePeriod); err != nil {
+		kl.recorder.Eventf(pod, v1.EventTypeWarning, events.FailedToKillPod, "error killing pod: %v", err)
 		// there was an error killing the pod, so we return that error directly
-		return fmt.Errorf("error killing terminating pod: %w", err)
+		utilruntime.HandleError(err)
+		return err
 	}
 
 	// Once the containers are stopped, we can stop probing for liveness and readiness.
@@ -2340,25 +1828,11 @@ func (kl *Kubelet) SyncTerminatingPod(ctx context.Context, pod *v1.Pod, podStatu
 	// catch race conditions introduced by callers updating pod status out of order.
 	// TODO: have KillPod return the terminal status of stopped containers and write that into the
 	//  cache immediately
-	runtimePod, err := kl.containerRuntime.GetPod(ctx, pod.UID)
+	podStatus, err := kl.containerRuntime.GetPodStatus(pod.UID, pod.Name, pod.Namespace)
 	if err != nil {
-		if errors.Is(err, kubecontainer.ErrPodNotFound) {
-			// If pod sandboxes were already cleaned up, proceed with an empty runtimePod.
-			runtimePod = &kubecontainer.Pod{
-				ID:        pod.UID,
-				Name:      pod.Name,
-				Namespace: pod.Namespace,
-				Timestamp: kl.clock.Now(),
-			}
-		} else {
-			return fmt.Errorf("unable to get pod prior to final pod termination: %w", err)
-		}
+		klog.ErrorS(err, "Unable to read pod status prior to final pod termination", "pod", klog.KObj(pod), "podUID", pod.UID)
+		return err
 	}
-	stoppedPodStatus, err := kl.containerRuntime.GetPodStatus(ctx, runtimePod)
-	if err != nil {
-		return fmt.Errorf("unable to read pod status prior to final pod termination: %w", err)
-	}
-	preserveDataFromBeforeStopping(stoppedPodStatus, podStatus)
 	var runningContainers []string
 	type container struct {
 		Name       string
@@ -2367,131 +1841,49 @@ func (kl *Kubelet) SyncTerminatingPod(ctx context.Context, pod *v1.Pod, podStatu
 		FinishedAt string
 	}
 	var containers []container
-	loggerV := logger.V(4)
-	loggerVEnabled := loggerV.Enabled()
-	for _, s := range stoppedPodStatus.ContainerStatuses {
+	klogV := klog.V(4)
+	klogVEnabled := klogV.Enabled()
+	for _, s := range podStatus.ContainerStatuses {
 		if s.State == kubecontainer.ContainerStateRunning {
 			runningContainers = append(runningContainers, s.ID.String())
 		}
-		if loggerVEnabled {
+		if klogVEnabled {
 			containers = append(containers, container{Name: s.Name, State: string(s.State), ExitCode: s.ExitCode, FinishedAt: s.FinishedAt.UTC().Format(time.RFC3339Nano)})
 		}
 	}
-	if loggerVEnabled {
+	if klogVEnabled {
 		sort.Slice(containers, func(i, j int) bool { return containers[i].Name < containers[j].Name })
-		logger.V(4).Info("Post-termination container state", "pod", klog.KObj(pod), "podUID", pod.UID, "containers", containers)
+		klog.V(4).InfoS("Post-termination container state", "pod", klog.KObj(pod), "podUID", pod.UID, "containers", containers)
 	}
 	if len(runningContainers) > 0 {
 		return fmt.Errorf("detected running containers after a successful KillPod, CRI violation: %v", runningContainers)
 	}
 
-	// NOTE: resources must be unprepared AFTER all containers have stopped
-	// and BEFORE the pod status is changed on the API server
-	// to avoid race conditions with the resource deallocation code in kubernetes core.
-	if utilfeature.DefaultFeatureGate.Enabled(features.DynamicResourceAllocation) {
-		if err := kl.UnprepareDynamicResources(ctx, pod); err != nil {
-			return err
-		}
-	}
-
-	// Compute and update the status in cache once the pods are no longer running.
-	// The computation is done here to ensure the pod status used for it contains
-	// information about the container end states (including exit codes) - when
-	// SyncTerminatedPod is called the containers may already be removed.
-	apiPodStatus = kl.generateAPIPodStatus(ctx, pod, stoppedPodStatus, true)
-	kl.statusManager.SetPodStatus(logger, pod, apiPodStatus)
-
 	// we have successfully stopped all containers, the pod is terminating, our status is "done"
-	logger.V(4).Info("Pod termination stopped all running containers", "pod", klog.KObj(pod), "podUID", pod.UID)
+	klog.V(4).InfoS("Pod termination stopped all running containers", "pod", klog.KObj(pod), "podUID", pod.UID)
 
 	return nil
 }
 
-// preserveDataFromBeforeStopping preserves data, like IPs, which are expected
-// to be sent to the API server after termination, but are no longer returned by
-// containerRuntime.GetPodStatus for a stopped pod.
-// Note that Kubelet restart, after the pod is stopped, may still cause losing
-// track of the data.
-func preserveDataFromBeforeStopping(stoppedPodStatus, podStatus *kubecontainer.PodStatus) {
-	stoppedPodStatus.IPs = podStatus.IPs
-}
-
-// SyncTerminatingRuntimePod is expected to terminate running containers in a pod that we have no
-// configuration for. Once this method returns without error, any remaining local state can be safely
-// cleaned up by background processes in each subsystem. Unlike syncTerminatingPod, we lack
-// knowledge of the full pod spec and so cannot perform lifecycle related operations, only ensure
-// that the remnant of the running pod is terminated and allow garbage collection to proceed. We do
-// not update the status of the pod because with the source of configuration removed, we have no
-// place to send that status.
-func (kl *Kubelet) SyncTerminatingRuntimePod(ctx context.Context, runningPod *kubecontainer.Pod) error {
-	// TODO(#113606): connect this with the incoming context parameter, which comes from the pod worker.
-	// Currently, using that context causes test failures.
-	logger := klog.FromContext(ctx)
-	ctx = klog.NewContext(context.TODO(), logger)
-	pod := runningPod.ToAPIPod()
-	logger.V(4).Info("SyncTerminatingRuntimePod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
-	defer logger.V(4).Info("SyncTerminatingRuntimePod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
-
-	// we kill the pod directly since we have lost all other information about the pod.
-	logger.V(4).Info("Orphaned running pod terminating without grace period", "pod", klog.KObj(pod), "podUID", pod.UID)
-	// TODO: this should probably be zero, to bypass any waiting (needs fixes in container runtime)
-	gracePeriod := int64(1)
-	if err := kl.killPod(ctx, pod, *runningPod, &gracePeriod); err != nil {
-		kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedToKillPod, "error killing pod: %v", err)
-		// there was an error killing the pod, so we return that error directly
-		utilruntime.HandleError(err)
-		return err
-	}
-	logger.V(4).Info("Pod termination stopped all running orphaned containers", "pod", klog.KObj(pod), "podUID", pod.UID)
-	return nil
-}
-
-// SyncTerminatedPod cleans up a pod that has terminated (has no running containers).
-// The invocations in this call are expected to tear down all pod resources.
-// When this method exits the pod is expected to be ready for cleanup. This method
-// reduces the latency of pod cleanup but is not guaranteed to get called in all scenarios.
-//
-// Because the kubelet has no local store of information, all actions in this method that modify
-// on-disk state must be reentrant and be garbage collected by HandlePodCleanups or a separate loop.
-// This typically occurs when a pod is force deleted from configuration (local disk or API) and the
-// kubelet restarts in the middle of the action.
-func (kl *Kubelet) SyncTerminatedPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) error {
-	ctx, otelSpan := kl.tracer.Start(ctx, "syncTerminatedPod", trace.WithAttributes(
-		semconv.K8SPodUIDKey.String(string(pod.UID)),
-		attribute.String("k8s.pod", klog.KObj(pod).String()),
-		semconv.K8SPodNameKey.String(pod.Name),
-		semconv.K8SNamespaceNameKey.String(pod.Namespace),
-	))
-	logger := klog.FromContext(ctx)
-	defer otelSpan.End()
-	logger.V(4).Info("SyncTerminatedPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
-	defer logger.V(4).Info("SyncTerminatedPod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
+// syncTerminatedPod cleans up a pod that has terminated (has no running containers).
+// The invocations in this call are expected to tear down what PodResourcesAreReclaimed checks (which
+// gates pod deletion). When this method exits the pod is expected to be ready for cleanup.
+// TODO: make this method take a context and exit early
+func (kl *Kubelet) syncTerminatedPod(ctx context.Context, pod *v1.Pod, podStatus *kubecontainer.PodStatus) error {
+	klog.V(4).InfoS("syncTerminatedPod enter", "pod", klog.KObj(pod), "podUID", pod.UID)
+	defer klog.V(4).InfoS("syncTerminatedPod exit", "pod", klog.KObj(pod), "podUID", pod.UID)
 
 	// generate the final status of the pod
 	// TODO: should we simply fold this into TerminatePod? that would give a single pod update
-	apiPodStatus := kl.generateAPIPodStatus(ctx, pod, podStatus, true)
-
-	kl.statusManager.SetPodStatus(logger, pod, apiPodStatus)
+	apiPodStatus := kl.generateAPIPodStatus(pod, podStatus)
+	kl.statusManager.SetPodStatus(pod, apiPodStatus)
 
 	// volumes are unmounted after the pod worker reports ShouldPodRuntimeBeRemoved (which is satisfied
 	// before syncTerminatedPod is invoked)
-	if err := kl.volumeManager.WaitForUnmount(ctx, pod); err != nil {
+	if err := kl.volumeManager.WaitForUnmount(pod); err != nil {
 		return err
 	}
-	logger.V(4).Info("Pod termination unmounted volumes", "pod", klog.KObj(pod), "podUID", pod.UID)
-
-	// This waiting loop relies on the background cleanup which starts after pod workers respond
-	// true for ShouldPodRuntimeBeRemoved, which happens after `SyncTerminatingPod` is completed.
-	if err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-		volumesExist := kl.podVolumesExist(logger, pod.UID)
-		if volumesExist {
-			logger.V(3).Info("Pod is terminated, but some volumes have not been cleaned up", "pod", klog.KObj(pod), "podUID", pod.UID)
-		}
-		return !volumesExist, nil
-	}); err != nil {
-		return err
-	}
-	logger.V(3).Info("Pod termination cleaned up volume paths", "pod", klog.KObj(pod), "podUID", pod.UID)
+	klog.V(4).InfoS("Pod termination unmounted volumes", "pod", klog.KObj(pod), "podUID", pod.UID)
 
 	// After volume unmount is complete, let the secret and configmap managers know we're done with this pod
 	if kl.secretManager != nil {
@@ -2509,17 +1901,17 @@ func (kl *Kubelet) SyncTerminatedPod(ctx context.Context, pod *v1.Pod, podStatus
 	if kl.cgroupsPerQOS {
 		pcm := kl.containerManager.NewPodContainerManager()
 		name, _ := pcm.GetPodContainerName(pod)
-		if err := pcm.Destroy(logger, name); err != nil {
+		if err := pcm.Destroy(name); err != nil {
 			return err
 		}
-		logger.V(4).Info("Pod termination removed cgroups", "pod", klog.KObj(pod), "podUID", pod.UID)
+		klog.V(4).InfoS("Pod termination removed cgroups", "pod", klog.KObj(pod), "podUID", pod.UID)
 	}
 
-	kl.usernsManager.Release(logger, pod.UID)
+	kl.usernsManager.Release(pod.UID)
 
 	// mark the final pod status
-	kl.statusManager.TerminatePod(logger, pod)
-	logger.V(4).Info("Pod is terminated and will need no more status updates", "pod", klog.KObj(pod), "podUID", pod.UID)
+	kl.statusManager.TerminatePod(pod)
+	klog.V(4).InfoS("Pod is terminated and will need no more status updates", "pod", klog.KObj(pod), "podUID", pod.UID)
 
 	return nil
 }
@@ -2527,19 +1919,10 @@ func (kl *Kubelet) SyncTerminatedPod(ctx context.Context, pod *v1.Pod, podStatus
 // Get pods which should be resynchronized. Currently, the following pod should be resynchronized:
 //   - pod whose work is ready.
 //   - internal modules that request sync of a pod.
-//
-// This method does not return orphaned pods (those known only to the pod worker that may have
-// been deleted from configuration). Those pods are synced by HandlePodCleanups as a consequence
-// of driving the state machine to completion.
-//
-// TODO: Consider synchronizing all pods which have not recently been acted on to be resilient
-// to bugs that might prevent updates from being delivered (such as the previous bug with
-// orphaned pods). Instead of asking the work queue for pending work, consider asking the
-// PodWorker which pods should be synced.
 func (kl *Kubelet) getPodsToSync() []*v1.Pod {
 	allPods := kl.podManager.GetPods()
 	podUIDs := kl.workQueue.GetWork()
-	podUIDSet := sets.New[string]()
+	podUIDSet := sets.NewString()
 	for _, podUID := range podUIDs {
 		podUIDSet.Insert(string(podUID))
 	}
@@ -2566,7 +1949,7 @@ func (kl *Kubelet) getPodsToSync() []*v1.Pod {
 //
 // deletePod returns an error if not all sources are ready or the pod is not
 // found in the runtime cache.
-func (kl *Kubelet) deletePod(ctx context.Context, pod *v1.Pod) error {
+func (kl *Kubelet) deletePod(pod *v1.Pod) error {
 	if pod == nil {
 		return fmt.Errorf("deletePod does not allow nil pod")
 	}
@@ -2575,8 +1958,8 @@ func (kl *Kubelet) deletePod(ctx context.Context, pod *v1.Pod) error {
 		// for sources that haven't reported yet.
 		return fmt.Errorf("skipping delete because sources aren't ready yet")
 	}
-	klog.FromContext(ctx).V(3).Info("Pod has been deleted and must be killed", "pod", klog.KObj(pod), "podUID", pod.UID)
-	kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
+	klog.V(3).InfoS("Pod has been deleted and must be killed", "pod", klog.KObj(pod), "podUID", pod.UID)
+	kl.podWorkers.UpdatePod(UpdatePodOptions{
 		Pod:        pod,
 		UpdateType: kubetypes.SyncPodKill,
 	})
@@ -2585,31 +1968,47 @@ func (kl *Kubelet) deletePod(ctx context.Context, pod *v1.Pod) error {
 }
 
 // rejectPod records an event about the pod with the given reason and message,
-// and updates the pod to the failed phase in the status manager.
-func (kl *Kubelet) rejectPod(ctx context.Context, pod *v1.Pod, reason, message string) {
-	logger := klog.FromContext(ctx)
-	kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, reason, "%s", message)
-	kl.statusManager.SetPodStatus(logger, pod, v1.PodStatus{
-		QOSClass: v1qos.GetPodQOS(pod), // keep it as is
-		Phase:    v1.PodFailed,
-		Reason:   reason,
-		Message:  "Pod was rejected: " + message})
+// and updates the pod to the failed phase in the status manage.
+func (kl *Kubelet) rejectPod(pod *v1.Pod, reason, message string) {
+	kl.recorder.Eventf(pod, v1.EventTypeWarning, reason, message)
+	kl.statusManager.SetPodStatus(pod, v1.PodStatus{
+		Phase:   v1.PodFailed,
+		Reason:  reason,
+		Message: "Pod was rejected: " + message})
 }
 
-func recordAdmissionRejection(reason string) {
-	// It is possible that the "reason" label can have high cardinality.
-	// To avoid this metric from exploding, we create an allowlist of known
-	// reasons, and only record reasons from this list. Use "Other" reason
-	// for the rest.
-	if admissionRejectionReasons.Has(reason) {
-		metrics.AdmissionRejectionsTotal.WithLabelValues(reason).Inc()
-	} else if strings.HasPrefix(reason, lifecycle.InsufficientResourcePrefix) {
-		// non-extended resources (like cpu, memory, ephemeral-storage, pods)
-		// are already included in admissionRejectionReasons.
-		metrics.AdmissionRejectionsTotal.WithLabelValues("OutOfExtendedResources").Inc()
-	} else {
-		metrics.AdmissionRejectionsTotal.WithLabelValues("Other").Inc()
+// canAdmitPod determines if a pod can be admitted, and gives a reason if it
+// cannot. "pod" is new pod, while "pods" are all admitted pods
+// The function returns a boolean value indicating whether the pod
+// can be admitted, a brief single-word reason and a message explaining why
+// the pod cannot be admitted.
+func (kl *Kubelet) canAdmitPod(pods []*v1.Pod, pod *v1.Pod) (bool, string, string) {
+	// the kubelet will invoke each pod admit handler in sequence
+	// if any handler rejects, the pod is rejected.
+	// TODO: move out of disk check into a pod admitter
+	// TODO: out of resource eviction should have a pod admitter call-out
+	attrs := &lifecycle.PodAdmitAttributes{Pod: pod, OtherPods: pods}
+	for _, podAdmitHandler := range kl.admitHandlers {
+		if result := podAdmitHandler.Admit(attrs); !result.Admit {
+			return false, result.Reason, result.Message
+		}
 	}
+
+	return true, "", ""
+}
+
+func (kl *Kubelet) canRunPod(pod *v1.Pod) lifecycle.PodAdmitResult {
+	attrs := &lifecycle.PodAdmitAttributes{Pod: pod}
+	// Get "OtherPods". Rejected pods are failed, so only include admitted pods that are alive.
+	attrs.OtherPods = kl.GetActivePods()
+
+	for _, handler := range kl.softAdmitHandlers {
+		if result := handler.Admit(attrs); !result.Admit {
+			return result
+		}
+	}
+
+	return lifecycle.PodAdmitResult{Admit: true}
 }
 
 // syncLoop is the main loop for processing changes. It watches for changes from
@@ -2617,9 +2016,8 @@ func recordAdmissionRejection(reason string) {
 // any new change seen, will run a sync against desired state and running state. If
 // no changes are seen to the configuration, will synchronize the last known desired
 // state every sync-frequency seconds. Never returns.
-func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpdate, handler SyncHandler) {
-	logger := klog.FromContext(ctx)
-	logger.Info("Starting kubelet main sync loop")
+func (kl *Kubelet) syncLoop(updates <-chan kubetypes.PodUpdate, handler SyncHandler) {
+	klog.InfoS("Starting kubelet main sync loop")
 	// The syncTicker wakes up kubelet to checks if there are any pod workers
 	// that need to be sync'd. A one-second period is sufficient because the
 	// sync interval is defaulted to 10s.
@@ -2638,12 +2036,12 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 	// The limits do not have anything to do with individual pods
 	// Since this is called in syncLoop, we don't need to call it anywhere else
 	if kl.dnsConfigurer != nil && kl.dnsConfigurer.ResolverConfig != "" {
-		kl.dnsConfigurer.CheckLimitsForResolvConf(klog.FromContext(ctx))
+		kl.dnsConfigurer.CheckLimitsForResolvConf()
 	}
 
 	for {
 		if err := kl.runtimeState.runtimeErrors(); err != nil {
-			logger.Error(err, "Skipping pod synchronization")
+			klog.ErrorS(err, "Skipping pod synchronization")
 			// exponential backoff
 			time.Sleep(duration)
 			duration = time.Duration(math.Min(float64(max), factor*float64(duration)))
@@ -2653,7 +2051,7 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 		duration = base
 
 		kl.syncLoopMonitor.Store(kl.clock.Now())
-		if !kl.syncLoopIteration(ctx, updates, handler, syncTicker.C, housekeepingTicker.C, plegCh) {
+		if !kl.syncLoopIteration(updates, handler, syncTicker.C, housekeepingTicker.C, plegCh) {
 			break
 		}
 		kl.syncLoopMonitor.Store(kl.clock.Now())
@@ -2692,59 +2090,62 @@ func (kl *Kubelet) syncLoop(ctx context.Context, updates <-chan kubetypes.PodUpd
 //   - housekeepingCh: trigger cleanup of pods
 //   - health manager: sync pods that have failed or in which one or more
 //     containers have failed health checks
-func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubetypes.PodUpdate, handler SyncHandler,
+func (kl *Kubelet) syncLoopIteration(configCh <-chan kubetypes.PodUpdate, handler SyncHandler,
 	syncCh <-chan time.Time, housekeepingCh <-chan time.Time, plegCh <-chan *pleg.PodLifecycleEvent) bool {
-	logger := klog.FromContext(ctx)
 	select {
 	case u, open := <-configCh:
 		// Update from a config source; dispatch it to the right handler
 		// callback.
 		if !open {
-			logger.Error(nil, "Update channel is closed, exiting the sync loop")
+			klog.ErrorS(nil, "Update channel is closed, exiting the sync loop")
 			return false
 		}
 
 		switch u.Op {
 		case kubetypes.ADD:
-			logger.V(2).Info("SyncLoop ADD", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+			klog.V(2).InfoS("SyncLoop ADD", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
 			// After restarting, kubelet will get all existing pods through
 			// ADD as if they are new pods. These pods will then go through the
 			// admission process and *may* be rejected. This can be resolved
 			// once we have checkpointing.
-			handler.HandlePodAdditions(ctx, u.Pods)
+			handler.HandlePodAdditions(u.Pods)
 		case kubetypes.UPDATE:
-			logger.V(2).Info("SyncLoop UPDATE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			handler.HandlePodUpdates(ctx, u.Pods)
+			klog.V(2).InfoS("SyncLoop UPDATE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+			handler.HandlePodUpdates(u.Pods)
 		case kubetypes.REMOVE:
-			logger.V(2).Info("SyncLoop REMOVE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			handler.HandlePodRemoves(ctx, u.Pods)
+			klog.V(2).InfoS("SyncLoop REMOVE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+			handler.HandlePodRemoves(u.Pods)
 		case kubetypes.RECONCILE:
-			logger.V(4).Info("SyncLoop RECONCILE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
-			handler.HandlePodReconcile(ctx, u.Pods)
+			klog.V(4).InfoS("SyncLoop RECONCILE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+			handler.HandlePodReconcile(u.Pods)
 		case kubetypes.DELETE:
-			logger.V(2).Info("SyncLoop DELETE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
+			klog.V(2).InfoS("SyncLoop DELETE", "source", u.Source, "pods", klog.KObjSlice(u.Pods))
 			// DELETE is treated as a UPDATE because of graceful deletion.
-			handler.HandlePodUpdates(ctx, u.Pods)
+			handler.HandlePodUpdates(u.Pods)
+		case kubetypes.SET:
+			// TODO: Do we want to support this?
+			klog.ErrorS(nil, "Kubelet does not support snapshot update")
 		default:
-			logger.Error(nil, "Invalid operation type received", "operation", u.Op)
+			klog.ErrorS(nil, "Invalid operation type received", "operation", u.Op)
 		}
 
 		kl.sourcesReady.AddSource(u.Source)
+
 	case e := <-plegCh:
 		if isSyncPodWorthy(e) {
 			// PLEG event for a pod; sync it.
 			if pod, ok := kl.podManager.GetPodByUID(e.ID); ok {
-				logger.V(2).Info("SyncLoop (PLEG): event for pod", "pod", klog.KObj(pod), "event", e)
-				handler.HandlePodSyncs(ctx, []*v1.Pod{pod})
+				klog.V(2).InfoS("SyncLoop (PLEG): event for pod", "pod", klog.KObj(pod), "event", e)
+				handler.HandlePodSyncs([]*v1.Pod{pod})
 			} else {
 				// If the pod no longer exists, ignore the event.
-				logger.V(4).Info("SyncLoop (PLEG): pod does not exist, ignore irrelevant event", "event", e)
+				klog.V(4).InfoS("SyncLoop (PLEG): pod does not exist, ignore irrelevant event", "event", e)
 			}
 		}
 
 		if e.Type == pleg.ContainerDied {
 			if containerID, ok := e.Data.(string); ok {
-				kl.cleanUpContainersInPod(ctx, e.ID, containerID)
+				kl.cleanUpContainersInPod(e.ID, containerID)
 			}
 		}
 	case <-syncCh:
@@ -2753,108 +2154,104 @@ func (kl *Kubelet) syncLoopIteration(ctx context.Context, configCh <-chan kubety
 		if len(podsToSync) == 0 {
 			break
 		}
-		logger.V(4).Info("SyncLoop (SYNC) pods", "total", len(podsToSync), "pods", klog.KObjSlice(podsToSync))
-		handler.HandlePodSyncs(ctx, podsToSync)
+		klog.V(4).InfoS("SyncLoop (SYNC) pods", "total", len(podsToSync), "pods", klog.KObjSlice(podsToSync))
+		handler.HandlePodSyncs(podsToSync)
 	case update := <-kl.livenessManager.Updates():
 		if update.Result == proberesults.Failure {
-			handleProbeSync(ctx, kl, update, handler, "liveness", "unhealthy")
+			handleProbeSync(kl, update, handler, "liveness", "unhealthy")
 		}
 	case update := <-kl.readinessManager.Updates():
 		ready := update.Result == proberesults.Success
-		kl.statusManager.SetContainerReadiness(logger, update.PodUID, update.ContainerID, ready)
+		kl.statusManager.SetContainerReadiness(update.PodUID, update.ContainerID, ready)
 
-		status := "not ready"
+		status := ""
 		if ready {
 			status = "ready"
 		}
-		handleProbeSync(ctx, kl, update, handler, "readiness", status)
+		handleProbeSync(kl, update, handler, "readiness", status)
 	case update := <-kl.startupManager.Updates():
 		started := update.Result == proberesults.Success
-		kl.statusManager.SetContainerStartup(logger, update.PodUID, update.ContainerID, started)
+		kl.statusManager.SetContainerStartup(update.PodUID, update.ContainerID, started)
 
 		status := "unhealthy"
 		if started {
 			status = "started"
 		}
-		handleProbeSync(ctx, kl, update, handler, "startup", status)
-	case update := <-kl.containerManager.Updates():
-		pods := []*v1.Pod{}
-		for _, p := range update.PodUIDs {
-			if pod, ok := kl.podManager.GetPodByUID(types.UID(p)); ok {
-				logger.V(3).Info("SyncLoop (containermanager): event for pod", "pod", klog.KObj(pod), "event", update)
-				pods = append(pods, pod)
-			} else {
-				// If the pod no longer exists, ignore the event.
-				logger.V(4).Info("SyncLoop (containermanager): pod does not exist, ignore devices updates", "event", update)
-			}
-		}
-		if len(pods) > 0 {
-			// Updating the pod by syncing it again
-			// We do not apply the optimization by updating the status directly, but can do it later
-			handler.HandlePodSyncs(ctx, pods)
-		}
+		handleProbeSync(kl, update, handler, "startup", status)
 	case <-housekeepingCh:
 		if !kl.sourcesReady.AllReady() {
 			// If the sources aren't ready or volume manager has not yet synced the states,
 			// skip housekeeping, as we may accidentally delete pods from unready sources.
-			logger.V(4).Info("SyncLoop (housekeeping, skipped): sources aren't ready yet")
+			klog.V(4).InfoS("SyncLoop (housekeeping, skipped): sources aren't ready yet")
 		} else {
 			start := time.Now()
-			logger.V(4).Info("SyncLoop (housekeeping)")
-			if err := handler.HandlePodCleanups(ctx); err != nil {
-				logger.Error(err, "Failed cleaning pods")
+			klog.V(4).InfoS("SyncLoop (housekeeping)")
+			if err := handler.HandlePodCleanups(); err != nil {
+				klog.ErrorS(err, "Failed cleaning pods")
 			}
 			duration := time.Since(start)
 			if duration > housekeepingWarningDuration {
-				logger.Error(fmt.Errorf("housekeeping took too long"), "Housekeeping took longer than expected", "expected", housekeepingWarningDuration, "actual", duration.Round(time.Millisecond))
+				klog.ErrorS(fmt.Errorf("housekeeping took too long"), "Housekeeping took longer than 15s", "seconds", duration.Seconds())
 			}
-			logger.V(4).Info("SyncLoop (housekeeping) end", "duration", duration.Round(time.Millisecond))
+			klog.V(4).InfoS("SyncLoop (housekeeping) end")
 		}
 	}
 	return true
 }
 
-func handleProbeSync(ctx context.Context, kl *Kubelet, update proberesults.Update, handler SyncHandler, probe, status string) {
-	logger := klog.FromContext(ctx)
+func handleProbeSync(kl *Kubelet, update proberesults.Update, handler SyncHandler, probe, status string) {
 	// We should not use the pod from manager, because it is never updated after initialization.
 	pod, ok := kl.podManager.GetPodByUID(update.PodUID)
 	if !ok {
 		// If the pod no longer exists, ignore the update.
-		logger.V(4).Info("SyncLoop (probe): ignore irrelevant update", "probe", probe, "status", status, "update", update)
+		klog.V(4).InfoS("SyncLoop (probe): ignore irrelevant update", "probe", probe, "status", status, "update", update)
 		return
 	}
-	logger.V(1).Info("SyncLoop (probe)", "probe", probe, "status", status, "pod", klog.KObj(pod))
-	handler.HandlePodSyncs(ctx, []*v1.Pod{pod})
+	klog.V(1).InfoS("SyncLoop (probe)", "probe", probe, "status", status, "pod", klog.KObj(pod))
+	handler.HandlePodSyncs([]*v1.Pod{pod})
+}
+
+// dispatchWork starts the asynchronous sync of the pod in a pod worker.
+// If the pod has completed termination, dispatchWork will perform no action.
+func (kl *Kubelet) dispatchWork(pod *v1.Pod, syncType kubetypes.SyncPodType, mirrorPod *v1.Pod, start time.Time) {
+	// Run the sync in an async worker.
+	kl.podWorkers.UpdatePod(UpdatePodOptions{
+		Pod:        pod,
+		MirrorPod:  mirrorPod,
+		UpdateType: syncType,
+		StartTime:  start,
+	})
+	// Note the number of containers for new pods.
+	if syncType == kubetypes.SyncPodCreate {
+		metrics.ContainersPerPodCount.Observe(float64(len(pod.Spec.Containers)))
+	}
+}
+
+// TODO: handle mirror pods in a separate component (issue #17251)
+func (kl *Kubelet) handleMirrorPod(mirrorPod *v1.Pod, start time.Time) {
+	// Mirror pod ADD/UPDATE/DELETE operations are considered an UPDATE to the
+	// corresponding static pod. Send update to the pod worker if the static
+	// pod exists.
+	if pod, ok := kl.podManager.GetPodByMirrorPod(mirrorPod); ok {
+		kl.dispatchWork(pod, kubetypes.SyncPodUpdate, mirrorPod, start)
+	}
 }
 
 // HandlePodAdditions is the callback in SyncHandler for pods being added from
 // a config source.
-func (kl *Kubelet) HandlePodAdditions(ctx context.Context, pods []*v1.Pod) {
+func (kl *Kubelet) HandlePodAdditions(pods []*v1.Pod) {
 	start := kl.clock.Now()
-	logger := klog.FromContext(ctx)
 	sort.Sort(sliceutils.PodsByCreationTime(pods))
-	var pendingResizes []types.UID
 	for _, pod := range pods {
+		existingPods := kl.podManager.GetPods()
 		// Always add the pod to the pod manager. Kubelet relies on the pod
 		// manager as the source of truth for the desired state. If a pod does
 		// not exist in the pod manager, it means that it has been deleted in
 		// the apiserver and no action (other than cleanup) is required.
 		kl.podManager.AddPod(pod)
 
-		kl.podCertificateManager.TrackPod(ctx, pod)
-
-		pod, mirrorPod, wasMirror := kl.podManager.GetPodAndMirrorPod(pod)
-		if wasMirror {
-			if pod == nil {
-				logger.V(2).Info("Unable to find pod for mirror pod, skipping", "mirrorPod", klog.KObj(mirrorPod), "mirrorPodUID", mirrorPod.UID)
-				continue
-			}
-			kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-				Pod:        pod,
-				MirrorPod:  mirrorPod,
-				UpdateType: kubetypes.SyncPodUpdate,
-				StartTime:  start,
-			})
+		if kubetypes.IsMirrorPod(pod) {
+			kl.handleMirrorPod(pod, start)
 			continue
 		}
 
@@ -2864,349 +2261,86 @@ func (kl *Kubelet) HandlePodAdditions(ctx context.Context, pods []*v1.Pod) {
 		// shutting it down. If the pod hasn't started yet, we know that when
 		// the pod worker is invoked it will also avoid setting up the pod, so
 		// we simply avoid doing any work.
-		// We also do not try to admit the pod that is already in terminated state.
-		if !kl.podWorkers.IsPodTerminationRequested(pod.UID) && !podutil.IsPodPhaseTerminal(pod.Status.Phase) {
-			// Check if we can admit the pod; if not, reject it.
+		if !kl.podWorkers.IsPodTerminationRequested(pod.UID) {
 			// We failed pods that we rejected, so activePods include all admitted
 			// pods that are alive.
-			if ok, reason, message := kl.allocationManager.AddPod(kl.GetActivePods(), pod); !ok {
-				kl.rejectPod(ctx, pod, reason, message)
-				// We avoid recording the metric in canAdmitPod because it's called
-				// repeatedly during a resize, which would inflate the metric.
-				// Instead, we record the metric here in HandlePodAdditions for new pods
-				// and capture resize events separately.
-				recordAdmissionRejection(reason)
+			activePods := kl.filterOutInactivePods(existingPods)
+
+			// Check if we can admit the pod; if not, reject it.
+			if ok, reason, message := kl.canAdmitPod(activePods, pod); !ok {
+				kl.rejectPod(pod, reason, message)
 				continue
 			}
-
-			if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-				// Backfill the queue of pending resizes, but only after all the pods have
-				// been added. This ensures that no resizes get resolved until all the
-				// existing pods are added.
-				_, updatedFromAllocation := kl.allocationManager.UpdatePodFromAllocation(pod)
-				if updatedFromAllocation {
-					pendingResizes = append(pendingResizes, pod.UID)
-				}
-			}
 		}
-		kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-			Pod:        pod,
-			MirrorPod:  mirrorPod,
-			UpdateType: kubetypes.SyncPodCreate,
-			StartTime:  start,
-		})
-	}
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		kl.statusManager.BackfillPodResizeConditions(pods)
-		for _, uid := range pendingResizes {
-			kl.allocationManager.PushPendingResize(uid)
-		}
-		if len(pendingResizes) > 0 {
-			kl.allocationManager.RetryPendingResizes(allocation.TriggerReasonPodsAdded)
-		}
+		mirrorPod, _ := kl.podManager.GetMirrorPodByPod(pod)
+		kl.dispatchWork(pod, kubetypes.SyncPodCreate, mirrorPod, start)
 	}
 }
 
 // HandlePodUpdates is the callback in the SyncHandler interface for pods
 // being updated from a config source.
-func (kl *Kubelet) HandlePodUpdates(ctx context.Context, pods []*v1.Pod) {
+func (kl *Kubelet) HandlePodUpdates(pods []*v1.Pod) {
 	start := kl.clock.Now()
-	logger := klog.FromContext(ctx)
 	for _, pod := range pods {
-		oldPod, _ := kl.podManager.GetPodByUID(pod.UID)
 		kl.podManager.UpdatePod(pod)
-
-		pod, mirrorPod, wasMirror := kl.podManager.GetPodAndMirrorPod(pod)
-		if wasMirror {
-			if pod == nil {
-				logger.V(2).Info("Unable to find pod for mirror pod, skipping", "mirrorPod", klog.KObj(mirrorPod), "mirrorPodUID", mirrorPod.UID)
-				continue
-			}
-		}
-
-		if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-			if recordResizeOperations(oldPod, pod) {
-				_, updatedFromAllocation := kl.allocationManager.UpdatePodFromAllocation(pod)
-				if updatedFromAllocation {
-					kl.allocationManager.PushPendingResize(pod.UID)
-					// TODO(natasha41575): If the resize is immediately actuated, it will trigger a pod sync
-					// and we will end up calling UpdatePod twice. Figure out if there is a way to avoid this.
-					kl.allocationManager.RetryPendingResizes(allocation.TriggerReasonPodUpdated)
-				} else {
-					// We can hit this case if a pending resize has been reverted,
-					// so we need to clear the pending resize condition.
-					kl.statusManager.ClearPodResizePendingCondition(pod.UID)
-				}
-			}
-		}
-
-		if utilfeature.DefaultFeatureGate.Enabled(features.NodeDeclaredFeatures) && oldPod != nil {
-			oldPodInfo := &ndf.PodInfo{Spec: &oldPod.Spec, Status: &oldPod.Status}
-			newPodInfo := &ndf.PodInfo{Spec: &pod.Spec, Status: &pod.Status}
-			reqs, err := kl.nodeDeclaredFeaturesFramework.InferForPodUpdate(oldPodInfo, newPodInfo, kl.version)
-			if err != nil {
-				logger.Error(err, "Failed to infer required features for pod update", "pod", klog.KObj(pod))
-			}
-			if !reqs.IsEmpty() {
-				matchResult, err := kl.nodeDeclaredFeaturesFramework.MatchNodeFeatureSet(reqs, kl.nodeDeclaredFeaturesSet)
-				if err != nil {
-					logger.Error(err, "Failed to match pod features with the node", "pod", klog.KObj(pod))
-
-				}
-				if !matchResult.IsMatch {
-					missingNodeDeclaredFeatures := strings.Join(matchResult.UnsatisfiedRequirements, ", ")
-					logger.Error(nil, "Pod requires node features that are not available", "missingFeatures", missingNodeDeclaredFeatures)
-					kl.recorder.WithLogger(logger).Eventf(pod, v1.EventTypeWarning, events.FailedNodeDeclaredFeaturesCheck, "Pod requires node features that are not available: %s", missingNodeDeclaredFeatures)
-				}
-			}
-		}
-
-		kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-			Pod:        pod,
-			MirrorPod:  mirrorPod,
-			UpdateType: kubetypes.SyncPodUpdate,
-			StartTime:  start,
-		})
-	}
-}
-
-// recordResizeOperations records if any of the pod level resources or
-// containers need to be resized, and returns true if so
-func recordResizeOperations(oldPod, newPod *v1.Pod) bool {
-	if oldPod == nil {
-		// This should never happen.
-		return true
-	}
-
-	hasResize := recordContainerResizeOperations(oldPod, newPod) || recordPodLevelResourceResizeOperations(oldPod, newPod)
-	return hasResize
-}
-
-// recordPodLevelResourceResizeOperations records if any of the pod level resources need to be resized, and returns
-// true if so
-func recordPodLevelResourceResizeOperations(oldPod, newPod *v1.Pod) bool {
-	if !utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		return false
-	}
-
-	// TODO(ndixita): add metrics for pod-level resources resize.
-
-	return !apiequality.Semantic.DeepEqual(oldPod.Spec.Resources, newPod.Spec.Resources)
-}
-
-// recordContainerResizeOperations records if any of the pod's containers needs to be resized, and returns
-// true if so
-func recordContainerResizeOperations(oldPod, newPod *v1.Pod) bool {
-	hasResize := false
-
-	for oldContainer, containerType := range podutil.ContainerIter(&oldPod.Spec, podutil.InitContainers|podutil.Containers) {
-		if !allocation.IsResizableContainer(oldContainer, containerType) {
+		if kubetypes.IsMirrorPod(pod) {
+			kl.handleMirrorPod(pod, start)
 			continue
 		}
-
-		var newContainer *v1.Container
-		for new, newType := range podutil.ContainerIter(&newPod.Spec, podutil.InitContainers|podutil.Containers) {
-			if !allocation.IsResizableContainer(new, newType) {
-				continue
-			}
-			if new.Name == oldContainer.Name && containerType == newType {
-				newContainer = new
-			}
-		}
-
-		newResources := newContainer.Resources
-		oldResources := oldContainer.Resources
-
-		if op := resizeOperationForResources(newResources.Requests.Memory(), oldResources.Requests.Memory()); op != "" {
-			hasResize = true
-			metrics.ContainerRequestedResizes.WithLabelValues("memory", "requests", op).Inc()
-		}
-		if op := resizeOperationForResources(newResources.Limits.Memory(), oldResources.Limits.Memory()); op != "" {
-			hasResize = true
-			metrics.ContainerRequestedResizes.WithLabelValues("memory", "limits", op).Inc()
-		}
-		if op := resizeOperationForResources(newResources.Requests.Cpu(), oldResources.Requests.Cpu()); op != "" {
-			hasResize = true
-			metrics.ContainerRequestedResizes.WithLabelValues("cpu", "requests", op).Inc()
-		}
-		if op := resizeOperationForResources(newResources.Limits.Cpu(), oldResources.Limits.Cpu()); op != "" {
-			hasResize = true
-			metrics.ContainerRequestedResizes.WithLabelValues("cpu", "limits", op).Inc()
-		}
+		mirrorPod, _ := kl.podManager.GetMirrorPodByPod(pod)
+		kl.dispatchWork(pod, kubetypes.SyncPodUpdate, mirrorPod, start)
 	}
-
-	return hasResize
-}
-
-func resizeOperationForResources(new, old *resource.Quantity) string {
-	if new.IsZero() && !old.IsZero() {
-		return "remove"
-	}
-	if old.IsZero() && !new.IsZero() {
-		return "add"
-	}
-	if new.Cmp(*old) < 0 {
-		return "decrease"
-	}
-	if new.Cmp(*old) > 0 {
-		return "increase"
-	}
-	return ""
 }
 
 // HandlePodRemoves is the callback in the SyncHandler interface for pods
 // being removed from a config source.
-func (kl *Kubelet) HandlePodRemoves(ctx context.Context, pods []*v1.Pod) {
+func (kl *Kubelet) HandlePodRemoves(pods []*v1.Pod) {
 	start := kl.clock.Now()
-	logger := klog.FromContext(ctx)
 	for _, pod := range pods {
-		kl.podCertificateManager.ForgetPod(ctx, pod)
-		kl.podManager.RemovePod(pod)
-		kl.allocationManager.RemovePod(pod.UID)
-
-		pod, mirrorPod, wasMirror := kl.podManager.GetPodAndMirrorPod(pod)
-		if wasMirror {
-			if pod == nil {
-				logger.V(2).Info("Unable to find pod for mirror pod, skipping", "mirrorPod", klog.KObj(mirrorPod), "mirrorPodUID", mirrorPod.UID)
-				continue
-			}
-			kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-				Pod:        pod,
-				MirrorPod:  mirrorPod,
-				UpdateType: kubetypes.SyncPodUpdate,
-				StartTime:  start,
-			})
+		kl.podManager.DeletePod(pod)
+		if kubetypes.IsMirrorPod(pod) {
+			kl.handleMirrorPod(pod, start)
 			continue
 		}
-
 		// Deletion is allowed to fail because the periodic cleanup routine
 		// will trigger deletion again.
-		if err := kl.deletePod(ctx, pod); err != nil {
-			logger.V(2).Info("Failed to delete pod", "pod", klog.KObj(pod), "err", err)
+		if err := kl.deletePod(pod); err != nil {
+			klog.V(2).InfoS("Failed to delete pod", "pod", klog.KObj(pod), "err", err)
 		}
-	}
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		kl.allocationManager.RetryPendingResizes(allocation.TriggerReasonPodsRemoved)
 	}
 }
 
 // HandlePodReconcile is the callback in the SyncHandler interface for pods
-// that should be reconciled. Pods are reconciled when only the status of the
-// pod is updated in the API.
-func (kl *Kubelet) HandlePodReconcile(ctx context.Context, pods []*v1.Pod) {
+// that should be reconciled.
+func (kl *Kubelet) HandlePodReconcile(pods []*v1.Pod) {
 	start := kl.clock.Now()
-	logger := klog.FromContext(ctx)
-	retryPendingResizes := false
-	var triggerReason string
-	hasPendingResizes := kl.allocationManager.HasPendingResizes()
 	for _, pod := range pods {
 		// Update the pod in pod manager, status manager will do periodically reconcile according
 		// to the pod manager.
-		oldPod, _ := kl.podManager.GetPodByUID(pod.UID)
 		kl.podManager.UpdatePod(pod)
 
-		pod, mirrorPod, wasMirror := kl.podManager.GetPodAndMirrorPod(pod)
-		if wasMirror {
-			if pod == nil {
-				logger.V(2).Info("Unable to find pod for mirror pod, skipping", "mirrorPod", klog.KObj(mirrorPod), "mirrorPodUID", mirrorPod.UID)
-				continue
-			}
-			// Static pods should be reconciled the same way as regular pods
-		}
-
-		if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-			if hasPendingResizes && !retryPendingResizes && oldPod != nil {
-				// If the pod has reached a terminal phase, we retry all pending resizes.
-				if podutil.IsPodTerminal(pod) && !podutil.IsPodTerminal(oldPod) {
-					retryPendingResizes = true
-					triggerReason = allocation.TriggerReasonPodTerminated
-				}
-
-				// If there are pending resizes, check whether the requests shrank as a result of the status
-				// resources changing.
-				opts := resourcehelper.PodResourcesOptions{
-					UseStatusResources:                             true,
-					SkipPodLevelResources:                          !utilfeature.DefaultFeatureGate.Enabled(features.PodLevelResources),
-					InPlacePodLevelResourcesVerticalScalingEnabled: utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodLevelResourcesVerticalScaling),
-				}
-
-				// Ignore desired resources when aggregating the resources.
-				allocatedOldPod, _ := kl.allocationManager.UpdatePodFromAllocation(oldPod)
-				allocatedPod, _ := kl.allocationManager.UpdatePodFromAllocation(pod)
-
-				oldRequest := resourcehelper.PodRequests(allocatedOldPod, opts)
-				newRequest := resourcehelper.PodRequests(allocatedPod, opts)
-
-				// If cpu or memory requests shrank, then retry the pending resizes.
-				if newRequest.Memory().Cmp(*oldRequest.Memory()) < 0 ||
-					newRequest.Cpu().Cmp(*oldRequest.Cpu()) < 0 {
-					retryPendingResizes = true
-					triggerReason = allocation.TriggerReasonPodResized
-				}
-			}
-		}
-
-		// TODO: reconcile being calculated in the config manager is questionable, and avoiding
-		// extra syncs may no longer be necessary. Reevaluate whether Reconcile and Sync can be
-		// merged (after resolving the next two TODOs).
-
 		// Reconcile Pod "Ready" condition if necessary. Trigger sync pod for reconciliation.
-		// TODO: this should be unnecessary today - determine what is the cause for this to
-		// be different than Sync, or if there is a better place for it. For instance, we have
-		// needsReconcile in kubelet/config, here, and in status_manager.
 		if status.NeedToReconcilePodReadiness(pod) {
-			kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-				Pod:        pod,
-				MirrorPod:  mirrorPod,
-				UpdateType: kubetypes.SyncPodSync,
-				StartTime:  start,
-			})
+			mirrorPod, _ := kl.podManager.GetMirrorPodByPod(pod)
+			kl.dispatchWork(pod, kubetypes.SyncPodSync, mirrorPod, start)
 		}
 
 		// After an evicted pod is synced, all dead containers in the pod can be removed.
-		// TODO: this is questionable - status read is async and during eviction we already
-		// expect to not have some container info. The pod worker knows whether a pod has
-		// been evicted, so if this is about minimizing the time to react to an eviction we
-		// can do better. If it's about preserving pod status info we can also do better.
 		if eviction.PodIsEvicted(pod.Status) {
 			if podStatus, err := kl.podCache.Get(pod.UID); err == nil {
 				kl.containerDeletor.deleteContainersInPod("", podStatus, true)
 			}
 		}
 	}
-
-	if utilfeature.DefaultFeatureGate.Enabled(features.InPlacePodVerticalScaling) {
-		if retryPendingResizes {
-			kl.allocationManager.RetryPendingResizes(triggerReason)
-		}
-	}
 }
 
 // HandlePodSyncs is the callback in the syncHandler interface for pods
 // that should be dispatched to pod workers for sync.
-func (kl *Kubelet) HandlePodSyncs(ctx context.Context, pods []*v1.Pod) {
+func (kl *Kubelet) HandlePodSyncs(pods []*v1.Pod) {
 	start := kl.clock.Now()
-	logger := klog.FromContext(ctx)
 	for _, pod := range pods {
-		pod, mirrorPod, wasMirror := kl.podManager.GetPodAndMirrorPod(pod)
-		if wasMirror {
-			if pod == nil {
-				logger.V(2).Info("Unable to find pod for mirror pod, skipping", "mirrorPod", klog.KObj(mirrorPod), "mirrorPodUID", mirrorPod.UID)
-				continue
-			}
-			// Syncing a mirror pod is a programmer error since the intent of sync is to
-			// batch notify all pending work. We should make it impossible to double sync,
-			// but for now log a programmer error to prevent accidental introduction.
-			logger.V(3).Info("Programmer error, HandlePodSyncs does not expect to receive mirror pods", "podUID", pod.UID, "mirrorPodUID", mirrorPod.UID)
-			continue
-		}
-		kl.podWorkers.UpdatePod(ctx, UpdatePodOptions{
-			Pod:        pod,
-			MirrorPod:  mirrorPod,
-			UpdateType: kubetypes.SyncPodSync,
-			StartTime:  start,
-		})
+		mirrorPod, _ := kl.podManager.GetMirrorPodByPod(pod)
+		kl.dispatchWork(pod, kubetypes.SyncPodSync, mirrorPod, start)
 	}
 }
 
@@ -3219,47 +2353,28 @@ func (kl *Kubelet) LatestLoopEntryTime() time.Time {
 	return val.(time.Time)
 }
 
-// SyncLoopHealthCheck checks if kubelet's sync loop that updates containers is working.
-func (kl *Kubelet) SyncLoopHealthCheck(req *http.Request) error {
-	duration := kl.resyncInterval * 2
-	minDuration := time.Minute * 5
-	if duration < minDuration {
-		duration = minDuration
-	}
-	enterLoopTime := kl.LatestLoopEntryTime()
-	if !enterLoopTime.IsZero() && time.Now().After(enterLoopTime.Add(duration)) {
-		return fmt.Errorf("sync Loop took longer than expected")
-	}
-	return nil
-}
-
 // updateRuntimeUp calls the container runtime status callback, initializing
 // the runtime dependent modules when the container runtime first comes up,
 // and returns an error if the status check fails.  If the status check is OK,
 // update the container runtime uptime in the kubelet runtimeState.
-func (kl *Kubelet) updateRuntimeUp(ctx context.Context) {
-	logger := klog.FromContext(ctx)
+func (kl *Kubelet) updateRuntimeUp() {
 	kl.updateRuntimeMux.Lock()
 	defer kl.updateRuntimeMux.Unlock()
 
-	s, err := kl.containerRuntime.Status(ctx)
+	s, err := kl.containerRuntime.Status()
 	if err != nil {
-		logger.Error(err, "Container runtime sanity check failed")
+		klog.ErrorS(err, "Container runtime sanity check failed")
 		return
 	}
 	if s == nil {
-		logger.Error(nil, "Container runtime status is nil")
+		klog.ErrorS(nil, "Container runtime status is nil")
 		return
 	}
 	// Periodically log the whole runtime status for debugging.
-	logger.V(4).Info("Container runtime status", "status", s)
-	loggerInfo := logger.Info
-	if !kl.containerRuntimeReadyExpected {
-		loggerInfo = logger.V(4).Info
-	}
+	klog.V(4).InfoS("Container runtime status", "status", s)
 	networkReady := s.GetRuntimeCondition(kubecontainer.NetworkReady)
 	if networkReady == nil || !networkReady.Status {
-		loggerInfo("Container runtime network not ready", "networkReady", networkReady)
+		klog.ErrorS(nil, "Container runtime network not ready", "networkReady", networkReady)
 		kl.runtimeState.setNetworkState(fmt.Errorf("container runtime network not ready: %v", networkReady))
 	} else {
 		// Set nil if the container runtime network is ready.
@@ -3269,17 +2384,12 @@ func (kl *Kubelet) updateRuntimeUp(ctx context.Context) {
 	runtimeReady := s.GetRuntimeCondition(kubecontainer.RuntimeReady)
 	// If RuntimeReady is not set or is false, report an error.
 	if runtimeReady == nil || !runtimeReady.Status {
-		loggerInfo("Container runtime not ready", "runtimeReady", runtimeReady)
+		klog.ErrorS(nil, "Container runtime not ready", "runtimeReady", runtimeReady)
 		kl.runtimeState.setRuntimeState(fmt.Errorf("container runtime not ready: %v", runtimeReady))
 		return
 	}
-
 	kl.runtimeState.setRuntimeState(nil)
-	kl.runtimeState.setRuntimeHandlers(s.Handlers)
-	kl.runtimeState.setRuntimeFeatures(s.Features)
-	kl.oneTimeInitializer.Do(func() {
-		kl.initializeRuntimeDependentModules(ctx)
-	})
+	kl.oneTimeInitializer.Do(kl.initializeRuntimeDependentModules)
 	kl.runtimeState.setRuntimeSync(kl.clock.Now())
 }
 
@@ -3294,80 +2404,34 @@ func (kl *Kubelet) BirthCry() {
 	kl.recorder.Eventf(kl.nodeRef, v1.EventTypeNormal, events.StartingKubelet, "Starting kubelet.")
 }
 
+// ResyncInterval returns the interval used for periodic syncs.
+func (kl *Kubelet) ResyncInterval() time.Duration {
+	return kl.resyncInterval
+}
+
 // ListenAndServe runs the kubelet HTTP server.
-func (kl *Kubelet) ListenAndServe(ctx context.Context, kubeCfg *kubeletconfiginternal.KubeletConfiguration, tlsConfig *tls.Config,
+func (kl *Kubelet) ListenAndServe(kubeCfg *kubeletconfiginternal.KubeletConfiguration, tlsOptions *server.TLSOptions,
 	auth server.AuthInterface, tp trace.TracerProvider) {
-	server.ListenAndServeKubeletServer(ctx, kl, kl.resourceAnalyzer, kl.containerManager.GetHealthCheckers(), kl.flagz, kubeCfg, tlsConfig, auth, tp)
+	server.ListenAndServeKubeletServer(kl, kl.resourceAnalyzer, kubeCfg, tlsOptions, auth, tp)
 }
 
 // ListenAndServeReadOnly runs the kubelet HTTP server in read-only mode.
-func (kl *Kubelet) ListenAndServeReadOnly(ctx context.Context, address net.IP, port uint, tp trace.TracerProvider) {
-	server.ListenAndServeKubeletReadOnlyServer(ctx, kl, kl.resourceAnalyzer, kl.containerManager.GetHealthCheckers(), kl.flagz, address, port, tp)
+func (kl *Kubelet) ListenAndServeReadOnly(address net.IP, port uint) {
+	server.ListenAndServeKubeletReadOnlyServer(kl, kl.resourceAnalyzer, address, port)
 }
 
-type kubeletPodsProvider struct {
-	kl *Kubelet
-}
-
-func (pp *kubeletPodsProvider) GetActivePods() []*v1.Pod {
-	return pp.kl.GetActivePods()
-}
-
-func (pp *kubeletPodsProvider) GetPods() []*v1.Pod {
-	return pp.kl.podManager.GetPods()
-}
-
-func (pp *kubeletPodsProvider) GetPodByName(namespace, name string) (*v1.Pod, bool) {
-	pod, found := pp.kl.podManager.GetPodByName(namespace, name)
-	if !found {
-		return nil, false
+// ListenAndServePodResources runs the kubelet podresources grpc service
+func (kl *Kubelet) ListenAndServePodResources() {
+	socket, err := util.LocalEndpoint(kl.getPodResourcesDir(), podresources.Socket)
+	if err != nil {
+		klog.V(2).InfoS("Failed to get local endpoint for PodResources endpoint", "err", err)
+		return
 	}
-	// use the same filtering logic as GetActivePods
-	if pp.kl.isPodInactive(pod) {
-		return nil, false
-	}
-	return pod, true
-}
-
-// ListenAndServePodResources runs the kubelet podresources grpc service.
-func (kl *Kubelet) ListenAndServePodResources(ctx context.Context) {
-	if utilfeature.DefaultFeatureGate.Enabled(features.KubeletPodResourcesGet) {
-		endpoint, err := util.LocalEndpoint(kl.getPodResourcesDir(), podresources.Socket)
-		if err != nil {
-			klog.FromContext(ctx).V(2).Info("Failed to get local endpoint for PodResources endpoint", "err", err)
-			return
-		}
-
-		providers := podresources.PodResourcesProviders{
-			Pods:             &kubeletPodsProvider{kl: kl},
-			Devices:          kl.containerManager,
-			Cpus:             kl.containerManager,
-			Memory:           kl.containerManager,
-			DynamicResources: kl.containerManager,
-		}
-
-		server.ListenAndServePodResources(ctx, endpoint, providers)
-	}
-}
-
-// ListenAndServePod initializes an HTTP server to serve the Pod API.
-func (kl *Kubelet) ListenAndServePods(ctx context.Context) {
-	if utilfeature.DefaultFeatureGate.Enabled(features.PodsAPI) {
-		endpoint, err := util.LocalEndpoint(kl.getPodsAPIDir(), pods.Socket)
-		if err != nil {
-			klog.FromContext(ctx).Error(err, "Failed to get local endpoint for pod api")
-			return
-		}
-		server.ListenAndServePodsServer(
-			ctx,
-			endpoint,
-			kl.podsServer,
-		)
-	}
+	server.ListenAndServePodResources(socket, kl.podManager, kl.containerManager, kl.containerManager, kl.containerManager)
 }
 
 // Delete the eligible dead container instances in a pod. Depending on the configuration, the latest dead containers may be kept around.
-func (kl *Kubelet) cleanUpContainersInPod(ctx context.Context, podID types.UID, exitedContainerID string) {
+func (kl *Kubelet) cleanUpContainersInPod(podID types.UID, exitedContainerID string) {
 	if podStatus, err := kl.podCache.Get(podID); err == nil {
 		// When an evicted or deleted pod has already synced, all containers can be removed.
 		removeAll := kl.podWorkers.ShouldPodContentBeRemoved(podID)
@@ -3375,25 +2439,30 @@ func (kl *Kubelet) cleanUpContainersInPod(ctx context.Context, podID types.UID, 
 	}
 }
 
-// fastStatusUpdateOnce starts a loop that checks if the current state of kubelet + container runtime
-// would be able to turn the node ready, and sync the ready state to the apiserver as soon as possible.
-// Function returns after the node status update after such event, or when the node is already ready.
+// fastStatusUpdateOnce starts a loop that checks the internal node indexer cache for when a CIDR
+// is applied  and tries to update pod CIDR immediately. After pod CIDR is updated it fires off
+// a runtime update and a node status update. Function returns after one successful node status update.
 // Function is executed only during Kubelet start which improves latency to ready node by updating
-// kubelet state, runtime status and node statuses ASAP.
+// pod CIDR, runtime status and node statuses ASAP.
 func (kl *Kubelet) fastStatusUpdateOnce() {
-	ctx := context.Background()
-	start := kl.clock.Now()
-	stopCh := make(chan struct{})
-
-	// Keep trying to make fast node status update until either timeout is reached or an update is successful.
-	wait.Until(func() {
-		// fastNodeStatusUpdate returns true when it succeeds or when the grace period has expired
-		// (status was not updated within nodeReadyGracePeriod and the second argument below gets true),
-		// then we close the channel and abort the loop.
-		if kl.fastNodeStatusUpdate(ctx, kl.clock.Since(start) >= nodeReadyGracePeriod) {
-			close(stopCh)
+	for {
+		time.Sleep(100 * time.Millisecond)
+		node, err := kl.GetNode()
+		if err != nil {
+			klog.ErrorS(err, "Error getting node")
+			continue
 		}
-	}, 100*time.Millisecond, stopCh)
+		if len(node.Spec.PodCIDRs) != 0 {
+			podCIDRs := strings.Join(node.Spec.PodCIDRs, ",")
+			if _, err := kl.updatePodCIDR(podCIDRs); err != nil {
+				klog.ErrorS(err, "Pod CIDR update failed", "CIDR", podCIDRs)
+				continue
+			}
+			kl.updateRuntimeUp()
+			kl.syncNodeStatus()
+			return
+		}
+	}
 }
 
 // CheckpointContainer tries to checkpoint a container. The parameters are used to
@@ -3402,13 +2471,12 @@ func (kl *Kubelet) fastStatusUpdateOnce() {
 // engine will be asked to checkpoint the given container into the kubelet's default
 // checkpoint directory.
 func (kl *Kubelet) CheckpointContainer(
-	ctx context.Context,
 	podUID types.UID,
 	podFullName,
 	containerName string,
 	options *runtimeapi.CheckpointContainerRequest,
 ) error {
-	container, err := kl.findContainer(ctx, podFullName, podUID, containerName)
+	container, err := kl.findContainer(podFullName, podUID, containerName)
 	if err != nil {
 		return err
 	}
@@ -3428,21 +2496,11 @@ func (kl *Kubelet) CheckpointContainer(
 
 	options.ContainerId = string(container.ID.ID)
 
-	if err := kl.containerRuntime.CheckpointContainer(ctx, options); err != nil {
+	if err := kl.containerRuntime.CheckpointContainer(options); err != nil {
 		return err
 	}
 
 	return nil
-}
-
-// ListMetricDescriptors gets the descriptors for the metrics that will be returned in ListPodSandboxMetrics.
-func (kl *Kubelet) ListMetricDescriptors(ctx context.Context) ([]*runtimeapi.MetricDescriptor, error) {
-	return kl.containerRuntime.ListMetricDescriptors(ctx)
-}
-
-// ListPodSandboxMetrics retrieves the metrics for all pod sandboxes.
-func (kl *Kubelet) ListPodSandboxMetrics(ctx context.Context) ([]*runtimeapi.PodSandboxMetrics, error) {
-	return kl.containerRuntime.ListPodSandboxMetrics(ctx)
 }
 
 func (kl *Kubelet) supportLocalStorageCapacityIsolation() bool {
@@ -3453,127 +2511,4 @@ func (kl *Kubelet) supportLocalStorageCapacityIsolation() bool {
 func isSyncPodWorthy(event *pleg.PodLifecycleEvent) bool {
 	// ContainerRemoved doesn't affect pod state
 	return event.Type != pleg.ContainerRemoved
-}
-
-// PrepareDynamicResources calls the container Manager PrepareDynamicResources API
-// This method implements the RuntimeHelper interface
-func (kl *Kubelet) PrepareDynamicResources(ctx context.Context, pod *v1.Pod) error {
-	return kl.containerManager.PrepareDynamicResources(ctx, pod)
-}
-
-// UnprepareDynamicResources calls the container Manager UnprepareDynamicResources API
-// This method implements the RuntimeHelper interface
-func (kl *Kubelet) UnprepareDynamicResources(ctx context.Context, pod *v1.Pod) error {
-	return kl.containerManager.UnprepareDynamicResources(ctx, pod)
-}
-
-// Ensure Mirror Pod for Static Pod exists and matches the current pod definition.
-// The function logs and ignores any errors.
-func (kl *Kubelet) tryReconcileMirrorPods(ctx context.Context, staticPod, mirrorPod *v1.Pod) {
-	logger := klog.FromContext(ctx)
-	if !kubetypes.IsStaticPod(staticPod) {
-		return
-	}
-	deleted := false
-	if mirrorPod != nil {
-		if mirrorPod.DeletionTimestamp != nil || !kubepod.IsMirrorPodOf(mirrorPod, staticPod) {
-			// The mirror pod is semantically different from the static pod. Remove
-			// it. The mirror pod will get recreated later.
-			logger.Info("Trying to delete pod", "pod", klog.KObj(mirrorPod), "podUID", mirrorPod.UID)
-			podFullName := kubecontainer.GetPodFullName(staticPod)
-			if ok, err := kl.mirrorPodClient.DeleteMirrorPod(ctx, podFullName, &mirrorPod.UID); err != nil {
-				logger.Error(err, "Failed deleting mirror pod", "pod", klog.KObj(mirrorPod))
-			} else if ok {
-				deleted = ok
-				logger.Info("Deleted mirror pod as it didn't match the static Pod", "pod", klog.KObj(mirrorPod))
-			}
-		}
-	}
-	if mirrorPod == nil || deleted {
-		node, err := kl.GetNode(ctx)
-		if err != nil {
-			logger.Error(err, "No need to create a mirror pod, since failed to get node info from the cluster", "node", klog.KRef("", string(kl.nodeName)))
-		} else if node.DeletionTimestamp != nil {
-			logger.Info("No need to create a mirror pod, since node has been removed from the cluster", "node", klog.KRef("", string(kl.nodeName)))
-		} else {
-			logger.Info("Creating a mirror pod for static pod", "pod", klog.KObj(staticPod))
-			if err := kl.mirrorPodClient.CreateMirrorPod(ctx, staticPod); err != nil {
-				logger.Error(err, "Failed creating a mirror pod", "pod", klog.KObj(staticPod))
-			}
-		}
-	}
-}
-
-// Ensure Mirror Pod for Static Pod exists as soon as node is registered.
-func (kl *Kubelet) fastStaticPodsRegistration(ctx context.Context) {
-	logger := klog.FromContext(ctx)
-	if err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
-		_, err := kl.GetNode(ctx)
-		if err == nil {
-			return true, nil
-		}
-
-		logger.Error(err, "Unable to register mirror pod because node is not registered yet", "node", klog.KRef("", string(kl.nodeName)))
-		return false, nil
-	}); err != nil {
-		logger.Error(err, "Failed to wait until node is registered", "node", klog.KRef("", string(kl.nodeName)))
-	}
-
-	staticPodToMirrorPodMap := kl.podManager.GetStaticPodToMirrorPodMap()
-	for staticPod, mirrorPod := range staticPodToMirrorPodMap {
-		kl.tryReconcileMirrorPods(ctx, staticPod, mirrorPod)
-	}
-}
-
-func (kl *Kubelet) RequestPodReinspect(podUID types.UID) {
-	kl.pleg.RequestReinspect(podUID)
-}
-
-func (kl *Kubelet) RequestPodRelist(podUID types.UID) {
-	kl.pleg.RequestRelist(podUID)
-}
-
-func (kl *Kubelet) syncPodNow(pod *v1.Pod) {
-	kl.HandlePodSyncs(context.Background(), []*v1.Pod{pod})
-	kl.RequestPodRelist(pod.UID)
-}
-
-// OnPodSandboxReady is the callback implementation invoked by the container runtime after
-// all three requirements (sandbox, networking, volumes) are ready to immediately update
-// the `PodReadyToStartContainers` pod status condition to `True`.
-// This method implements the RuntimeHelper interface.
-// Ref: https://github.com/kubernetes/kubernetes/issues/134460
-func (kl *Kubelet) OnPodSandboxReady(ctx context.Context, pod *v1.Pod) error {
-	if !utilfeature.DefaultFeatureGate.Enabled(features.PodReadyToStartContainersCondition) {
-		return nil
-	}
-
-	logger := klog.FromContext(ctx)
-	logger.V(3).Info("OnPodSandboxReady callback invoked", "pod", klog.KObj(pod), "podUID", pod.UID)
-
-	// update the status asynchronously to avoid blocking the SyncPod flow
-	go func() {
-		existingStatus, ok := kl.statusManager.GetPodStatus(pod.UID)
-		if !ok {
-			existingStatus = pod.Status
-		}
-
-		cachedStatus := existingStatus.DeepCopy()
-
-		readySandboxCondition := v1.PodCondition{
-			Type:               v1.PodReadyToStartContainers,
-			Status:             v1.ConditionTrue,
-			ObservedGeneration: podutil.CalculatePodConditionObservedGeneration(cachedStatus, pod.Generation, v1.PodReadyToStartContainers),
-		}
-
-		cachedStatus.Conditions = utilpod.ReplaceOrAppendPodCondition(cachedStatus.Conditions, &readySandboxCondition)
-
-		kl.statusManager.SetPodStatus(logger, pod, *cachedStatus)
-
-		logger.V(3).Info("Successfully updated PodReadyToStartContainers condition after sandbox creation",
-			"pod", klog.KObj(pod),
-			"podUID", pod.UID)
-	}()
-
-	return nil
 }

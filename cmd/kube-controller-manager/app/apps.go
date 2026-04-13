@@ -25,124 +25,60 @@ import (
 	"time"
 
 	"k8s.io/client-go/util/flowcontrol"
-	"k8s.io/kubernetes/cmd/kube-controller-manager/names"
+	"k8s.io/controller-manager/controller"
 	"k8s.io/kubernetes/pkg/controller/daemon"
 	"k8s.io/kubernetes/pkg/controller/deployment"
 	"k8s.io/kubernetes/pkg/controller/replicaset"
 	"k8s.io/kubernetes/pkg/controller/statefulset"
 )
 
-func newDaemonSetControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.DaemonSetController,
-		aliases:     []string{"daemonset"},
-		constructor: newDaemonSetController,
-	}
-}
-
-func newDaemonSetController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("daemon-set-controller")
-	if err != nil {
-		return nil, err
-	}
-
+func startDaemonSetController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	dsc, err := daemon.NewDaemonSetsController(
-		ctx,
 		controllerContext.InformerFactory.Apps().V1().DaemonSets(),
 		controllerContext.InformerFactory.Apps().V1().ControllerRevisions(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Core().V1().Nodes(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("daemon-set-controller"),
 		flowcontrol.NewBackOff(1*time.Second, 15*time.Minute),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("error creating DaemonSets controller: %w", err)
+		return nil, true, fmt.Errorf("error creating DaemonSets controller: %v", err)
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		dsc.Run(ctx, int(controllerContext.ComponentConfig.DaemonSetController.ConcurrentDaemonSetSyncs))
-	}, controllerName), nil
+	go dsc.Run(ctx, int(controllerContext.ComponentConfig.DaemonSetController.ConcurrentDaemonSetSyncs))
+	return nil, true, nil
 }
 
-func newStatefulSetControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.StatefulSetController,
-		aliases:     []string{"statefulset"},
-		constructor: newStatefulSetController,
-	}
-}
-
-func newStatefulSetController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("statefulset-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	ssc := statefulset.NewStatefulSetController(
-		ctx,
+func startStatefulSetController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go statefulset.NewStatefulSetController(
 		controllerContext.InformerFactory.Core().V1().Pods(),
 		controllerContext.InformerFactory.Apps().V1().StatefulSets(),
 		controllerContext.InformerFactory.Core().V1().PersistentVolumeClaims(),
 		controllerContext.InformerFactory.Apps().V1().ControllerRevisions(),
-		client,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		ssc.Run(ctx, int(controllerContext.ComponentConfig.StatefulSetController.ConcurrentStatefulSetSyncs))
-	}, controllerName), nil
+		controllerContext.ClientBuilder.ClientOrDie("statefulset-controller"),
+	).Run(ctx, int(controllerContext.ComponentConfig.StatefulSetController.ConcurrentStatefulSetSyncs))
+	return nil, true, nil
 }
 
-func newReplicaSetControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.ReplicaSetController,
-		aliases:     []string{"replicaset"},
-		constructor: newReplicaSetController,
-	}
-}
-
-func newReplicaSetController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("replicaset-controller")
-	if err != nil {
-		return nil, err
-	}
-
-	rsc := replicaset.NewReplicaSetController(
-		ctx,
+func startReplicaSetController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
+	go replicaset.NewReplicaSetController(
 		controllerContext.InformerFactory.Apps().V1().ReplicaSets(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("replicaset-controller"),
 		replicaset.BurstReplicas,
-	)
-	return newControllerLoop(func(ctx context.Context) {
-		rsc.Run(ctx, int(controllerContext.ComponentConfig.ReplicaSetController.ConcurrentRSSyncs))
-	}, controllerName), nil
+	).Run(ctx, int(controllerContext.ComponentConfig.ReplicaSetController.ConcurrentRSSyncs))
+	return nil, true, nil
 }
 
-func newDeploymentControllerDescriptor() *ControllerDescriptor {
-	return &ControllerDescriptor{
-		name:        names.DeploymentController,
-		aliases:     []string{"deployment"},
-		constructor: newDeploymentController,
-	}
-}
-
-func newDeploymentController(ctx context.Context, controllerContext ControllerContext, controllerName string) (Controller, error) {
-	client, err := controllerContext.NewClient("deployment-controller")
-	if err != nil {
-		return nil, err
-	}
-
+func startDeploymentController(ctx context.Context, controllerContext ControllerContext) (controller.Interface, bool, error) {
 	dc, err := deployment.NewDeploymentController(
-		ctx,
 		controllerContext.InformerFactory.Apps().V1().Deployments(),
 		controllerContext.InformerFactory.Apps().V1().ReplicaSets(),
 		controllerContext.InformerFactory.Core().V1().Pods(),
-		client,
+		controllerContext.ClientBuilder.ClientOrDie("deployment-controller"),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("error creating Deployment controller: %w", err)
+		return nil, true, fmt.Errorf("error creating Deployment controller: %v", err)
 	}
-
-	return newControllerLoop(func(ctx context.Context) {
-		dc.Run(ctx, int(controllerContext.ComponentConfig.DeploymentController.ConcurrentDeploymentSyncs))
-	}, controllerName), nil
+	go dc.Run(ctx, int(controllerContext.ComponentConfig.DeploymentController.ConcurrentDeploymentSyncs))
+	return nil, true, nil
 }

@@ -21,23 +21,16 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
-	"slices"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/net"
 	"k8s.io/apimachinery/pkg/util/proxy"
-	"k8s.io/apiserver/pkg/authorization/authorizer"
 	genericregistry "k8s.io/apiserver/pkg/registry/generic/registry"
 	"k8s.io/apiserver/pkg/registry/rest"
-	utilfeature "k8s.io/apiserver/pkg/util/feature"
-	translator "k8s.io/apiserver/pkg/util/proxy"
-	proxymetrics "k8s.io/apiserver/pkg/util/proxy/metrics"
 	api "k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/capabilities"
-	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/kubelet/client"
 	"k8s.io/kubernetes/pkg/registry/core/pod"
-	"k8s.io/streaming/pkg/httpstream/wsstream"
 )
 
 // ProxyREST implements the proxy subresource for a Pod
@@ -92,9 +85,8 @@ var upgradeableMethods = []string{"GET", "POST"}
 
 // AttachREST implements the attach subresource for a Pod
 type AttachREST struct {
-	Store       pod.ResourceGetter
+	Store       *genericregistry.Store
 	KubeletConn client.ConnectionInfoGetter
-	Authorizer  authorizer.Authorizer
 }
 
 // Implement Connecter
@@ -113,46 +105,15 @@ func (r *AttachREST) Destroy() {
 
 // Connect returns a handler for the pod exec proxy
 func (r *AttachREST) Connect(ctx context.Context, name string, opts runtime.Object, responder rest.Responder) (http.Handler, error) {
-	// Forces a authz check for "create", if feature gate enabled.
-	// See: https://github.com/kubernetes/kubernetes/issues/133515
-	if utilfeature.DefaultFeatureGate.Enabled(features.AuthorizePodWebsocketUpgradeCreatePermission) {
-		if err := ensureAuthorizedForVerb(ctx, r.Authorizer, "create"); err != nil {
-			return nil, err
-		}
-	}
-
 	attachOpts, ok := opts.(*api.PodAttachOptions)
 	if !ok {
 		return nil, fmt.Errorf("Invalid options object: %#v", opts)
 	}
-
-	location, connInfo, err := pod.AttachLocation(ctx, r.Store, r.KubeletConn, name, attachOpts)
+	location, transport, err := pod.AttachLocation(ctx, r.Store, r.KubeletConn, name, attachOpts)
 	if err != nil {
 		return nil, err
 	}
-	transport := connInfo.Transport
-	nodeSupportsWebsockets := checkNodeSupportsWebsockets(connInfo.NodeFeatures)
-	handler := newThrottledUpgradeAwareProxyHandler(location, transport, false, true, responder)
-	if utilfeature.DefaultFeatureGate.Enabled(features.TranslateStreamCloseWebsocketRequests) {
-		// If the node supports websocket translation, revert to legacy proxy, and let kubelet handle it.
-		if utilfeature.DefaultFeatureGate.Enabled(features.ExtendWebSocketsToKubelet) && nodeSupportsWebsockets {
-			proxymetrics.IncWebSocketStreamingRequest(ctx, "attach", "proxied_to_kubelet")
-			return handler, nil
-		}
-		proxymetrics.IncWebSocketStreamingRequest(ctx, "attach", "translated_at_apiserver")
-		// Wrap the upgrade aware handler to implement stream translation
-		// for WebSocket/V5 upgrade requests.
-		streamOptions := translator.Options{
-			Stdin:  attachOpts.Stdin,
-			Stdout: attachOpts.Stdout,
-			Stderr: attachOpts.Stderr,
-			Tty:    attachOpts.TTY,
-		}
-		maxBytesPerSec := capabilities.Get().PerConnectionBandwidthLimitBytesPerSec
-		streamtranslator := translator.NewStreamTranslatorHandler(location, transport, maxBytesPerSec, streamOptions)
-		handler = translator.NewTranslatingHandler(handler, streamtranslator, wsstream.IsWebSocketRequestWithStreamCloseProtocol)
-	}
-	return handler, nil
+	return newThrottledUpgradeAwareProxyHandler(location, transport, false, true, responder), nil
 }
 
 // NewConnectOptions returns the versioned object that represents exec parameters
@@ -167,9 +128,8 @@ func (r *AttachREST) ConnectMethods() []string {
 
 // ExecREST implements the exec subresource for a Pod
 type ExecREST struct {
-	Store       pod.ResourceGetter
+	Store       *genericregistry.Store
 	KubeletConn client.ConnectionInfoGetter
-	Authorizer  authorizer.Authorizer
 }
 
 // Implement Connecter
@@ -188,46 +148,15 @@ func (r *ExecREST) Destroy() {
 
 // Connect returns a handler for the pod exec proxy
 func (r *ExecREST) Connect(ctx context.Context, name string, opts runtime.Object, responder rest.Responder) (http.Handler, error) {
-	// Forces a authz check for "create", if feature gate enabled.
-	// See: https://github.com/kubernetes/kubernetes/issues/133515
-	if utilfeature.DefaultFeatureGate.Enabled(features.AuthorizePodWebsocketUpgradeCreatePermission) {
-		if err := ensureAuthorizedForVerb(ctx, r.Authorizer, "create"); err != nil {
-			return nil, err
-		}
-	}
-
 	execOpts, ok := opts.(*api.PodExecOptions)
 	if !ok {
 		return nil, fmt.Errorf("invalid options object: %#v", opts)
 	}
-
-	location, connInfo, err := pod.ExecLocation(ctx, r.Store, r.KubeletConn, name, execOpts)
+	location, transport, err := pod.ExecLocation(ctx, r.Store, r.KubeletConn, name, execOpts)
 	if err != nil {
 		return nil, err
 	}
-	transport := connInfo.Transport
-	nodeSupportsWebsockets := checkNodeSupportsWebsockets(connInfo.NodeFeatures)
-	handler := newThrottledUpgradeAwareProxyHandler(location, transport, false, true, responder)
-	if utilfeature.DefaultFeatureGate.Enabled(features.TranslateStreamCloseWebsocketRequests) {
-		// If the node supports websocket translation, revert to legacy proxy, and let kubelet handle it.
-		if utilfeature.DefaultFeatureGate.Enabled(features.ExtendWebSocketsToKubelet) && nodeSupportsWebsockets {
-			proxymetrics.IncWebSocketStreamingRequest(ctx, "exec", "proxied_to_kubelet")
-			return handler, nil
-		}
-		proxymetrics.IncWebSocketStreamingRequest(ctx, "exec", "translated_at_apiserver")
-		// Wrap the upgrade aware handler to implement stream translation
-		// for WebSocket/V5 upgrade requests.
-		streamOptions := translator.Options{
-			Stdin:  execOpts.Stdin,
-			Stdout: execOpts.Stdout,
-			Stderr: execOpts.Stderr,
-			Tty:    execOpts.TTY,
-		}
-		maxBytesPerSec := capabilities.Get().PerConnectionBandwidthLimitBytesPerSec
-		streamtranslator := translator.NewStreamTranslatorHandler(location, transport, maxBytesPerSec, streamOptions)
-		handler = translator.NewTranslatingHandler(handler, streamtranslator, wsstream.IsWebSocketRequestWithStreamCloseProtocol)
-	}
-	return handler, nil
+	return newThrottledUpgradeAwareProxyHandler(location, transport, false, true, responder), nil
 }
 
 // NewConnectOptions returns the versioned object that represents exec parameters
@@ -242,9 +171,8 @@ func (r *ExecREST) ConnectMethods() []string {
 
 // PortForwardREST implements the portforward subresource for a Pod
 type PortForwardREST struct {
-	Store       pod.ResourceGetter
+	Store       *genericregistry.Store
 	KubeletConn client.ConnectionInfoGetter
-	Authorizer  authorizer.Authorizer
 }
 
 // Implement Connecter
@@ -274,47 +202,19 @@ func (r *PortForwardREST) ConnectMethods() []string {
 
 // Connect returns a handler for the pod portforward proxy
 func (r *PortForwardREST) Connect(ctx context.Context, name string, opts runtime.Object, responder rest.Responder) (http.Handler, error) {
-	// Forces a authz check for "create", if feature gate enabled.
-	// See: https://github.com/kubernetes/kubernetes/issues/133515
-	if utilfeature.DefaultFeatureGate.Enabled(features.AuthorizePodWebsocketUpgradeCreatePermission) {
-		if err := ensureAuthorizedForVerb(ctx, r.Authorizer, "create"); err != nil {
-			return nil, err
-		}
-	}
-
 	portForwardOpts, ok := opts.(*api.PodPortForwardOptions)
 	if !ok {
 		return nil, fmt.Errorf("invalid options object: %#v", opts)
 	}
-	location, connInfo, err := pod.PortForwardLocation(ctx, r.Store, r.KubeletConn, name, portForwardOpts)
+	location, transport, err := pod.PortForwardLocation(ctx, r.Store, r.KubeletConn, name, portForwardOpts)
 	if err != nil {
 		return nil, err
 	}
-	transport := connInfo.Transport
-	nodeSupportsWebsockets := checkNodeSupportsWebsockets(connInfo.NodeFeatures)
-	handler := newThrottledUpgradeAwareProxyHandler(location, transport, false, true, responder)
-	if utilfeature.DefaultFeatureGate.Enabled(features.PortForwardWebsockets) {
-		// If the node supports websocket tunneling, revert to legacy proxy, and let kubelet handle it.
-		if utilfeature.DefaultFeatureGate.Enabled(features.ExtendWebSocketsToKubelet) && nodeSupportsWebsockets {
-			proxymetrics.IncWebSocketStreamingRequest(ctx, "portforward", "proxied_to_kubelet")
-			return handler, nil
-		}
-		proxymetrics.IncWebSocketStreamingRequest(ctx, "portforward", "translated_at_apiserver")
-		tunnelingHandler := translator.NewTunnelingHandler(handler)
-		handler = translator.NewTranslatingHandler(handler, tunnelingHandler, wsstream.IsWebSocketRequestWithTunnelingProtocol)
-	}
-	return handler, nil
+	return newThrottledUpgradeAwareProxyHandler(location, transport, false, true, responder), nil
 }
 
-func newThrottledUpgradeAwareProxyHandler(location *url.URL, transport http.RoundTripper, wrapTransport, upgradeRequired bool, responder rest.Responder) http.Handler {
+func newThrottledUpgradeAwareProxyHandler(location *url.URL, transport http.RoundTripper, wrapTransport, upgradeRequired bool, responder rest.Responder) *proxy.UpgradeAwareHandler {
 	handler := proxy.NewUpgradeAwareHandler(location, transport, wrapTransport, upgradeRequired, proxy.NewErrorResponder(responder))
 	handler.MaxBytesPerSec = capabilities.Get().PerConnectionBandwidthLimitBytesPerSec
 	return handler
-}
-
-// Given features node supports, return true if kubelet supports websocket
-// translation/tunneling, false otherwise.
-func checkNodeSupportsWebsockets(nodeFeatures []string) bool {
-	nodeSupportsWebsockets := slices.Contains(nodeFeatures, string(features.ExtendWebSocketsToKubelet))
-	return nodeSupportsWebsockets
 }

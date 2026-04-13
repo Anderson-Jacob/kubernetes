@@ -19,11 +19,9 @@ package node
 import (
 	"context"
 	"fmt"
-	"k8s.io/klog/v2"
 	"regexp"
 	"time"
 
-	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
@@ -42,22 +40,21 @@ var requiredPerNodePods = []*regexp.Regexp{
 
 // WaitForReadyNodes waits up to timeout for cluster to has desired size and
 // there is no not-ready nodes in it. By cluster size we mean number of schedulable Nodes.
-func WaitForReadyNodes(ctx context.Context, c clientset.Interface, size int, timeout time.Duration) error {
-	_, err := CheckReady(ctx, c, size, timeout)
+func WaitForReadyNodes(c clientset.Interface, size int, timeout time.Duration) error {
+	_, err := CheckReady(c, size, timeout)
 	return err
 }
 
 // WaitForTotalHealthy checks whether all registered nodes are ready and all required Pods are running on them.
-func WaitForTotalHealthy(ctx context.Context, c clientset.Interface, timeout time.Duration) error {
-	logger := klog.FromContext(ctx)
+func WaitForTotalHealthy(c clientset.Interface, timeout time.Duration) error {
 	framework.Logf("Waiting up to %v for all nodes to be ready", timeout)
 
 	var notReady []v1.Node
 	var missingPodsPerNode map[string][]string
-	err := wait.PollUntilContextTimeout(ctx, poll, timeout, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollImmediate(poll, timeout, func() (bool, error) {
 		notReady = nil
 		// It should be OK to list unschedulable Nodes here.
-		nodes, err := c.CoreV1().Nodes().List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+		nodes, err := c.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{ResourceVersion: "0"})
 		if err != nil {
 			return false, err
 		}
@@ -66,7 +63,7 @@ func WaitForTotalHealthy(ctx context.Context, c clientset.Interface, timeout tim
 				notReady = append(notReady, node)
 			}
 		}
-		pods, err := c.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{ResourceVersion: "0"})
+		pods, err := c.CoreV1().Pods(metav1.NamespaceAll).List(context.TODO(), metav1.ListOptions{ResourceVersion: "0"})
 		if err != nil {
 			return false, err
 		}
@@ -81,7 +78,7 @@ func WaitForTotalHealthy(ctx context.Context, c clientset.Interface, timeout tim
 		}
 		missingPodsPerNode = make(map[string][]string)
 		for _, node := range nodes.Items {
-			if isNodeSchedulableWithoutTaints(logger, &node) {
+			if isNodeSchedulableWithoutTaints(&node) {
 				for _, requiredPod := range requiredPerNodePods {
 					foundRequired := false
 					for _, presentPod := range systemPodsPerNode[node.Name] {
@@ -99,7 +96,7 @@ func WaitForTotalHealthy(ctx context.Context, c clientset.Interface, timeout tim
 		return len(notReady) == 0 && len(missingPodsPerNode) == 0, nil
 	})
 
-	if err != nil && !wait.Interrupted(err) {
+	if err != nil && err != wait.ErrWaitTimeout {
 		return err
 	}
 
@@ -117,10 +114,10 @@ func WaitForTotalHealthy(ctx context.Context, c clientset.Interface, timeout tim
 // within timeout. If wantTrue is true, it will ensure the node condition status
 // is ConditionTrue; if it's false, it ensures the node condition is in any state
 // other than ConditionTrue (e.g. not true or unknown).
-func WaitConditionToBe(ctx context.Context, c clientset.Interface, name string, conditionType v1.NodeConditionType, wantTrue bool, timeout time.Duration) bool {
+func WaitConditionToBe(c clientset.Interface, name string, conditionType v1.NodeConditionType, wantTrue bool, timeout time.Duration) bool {
 	framework.Logf("Waiting up to %v for node %s condition %s to be %t", timeout, name, conditionType, wantTrue)
 	for start := time.Now(); time.Since(start) < timeout; time.Sleep(poll) {
-		node, err := c.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
+		node, err := c.CoreV1().Nodes().Get(context.TODO(), name, metav1.GetOptions{})
 		if err != nil {
 			framework.Logf("Couldn't get node %s", name)
 			continue
@@ -137,55 +134,20 @@ func WaitConditionToBe(ctx context.Context, c clientset.Interface, name string, 
 // WaitForNodeToBeNotReady returns whether node name is not ready (i.e. the
 // readiness condition is anything but ready, e.g false or unknown) within
 // timeout.
-func WaitForNodeToBeNotReady(ctx context.Context, c clientset.Interface, name string, timeout time.Duration) bool {
-	return WaitConditionToBe(ctx, c, name, v1.NodeReady, false, timeout)
+func WaitForNodeToBeNotReady(c clientset.Interface, name string, timeout time.Duration) bool {
+	return WaitConditionToBe(c, name, v1.NodeReady, false, timeout)
 }
 
 // WaitForNodeToBeReady returns whether node name is ready within timeout.
-func WaitForNodeToBeReady(ctx context.Context, c clientset.Interface, name string, timeout time.Duration) bool {
-	return WaitConditionToBe(ctx, c, name, v1.NodeReady, true, timeout)
-}
-
-func WaitForNodeSchedulable(ctx context.Context, c clientset.Interface, name string, timeout time.Duration, wantSchedulable bool) bool {
-	logger := klog.FromContext(ctx)
-	framework.Logf("Waiting up to %v for node %s to be schedulable: %t", timeout, name, wantSchedulable)
-	for start := time.Now(); time.Since(start) < timeout; time.Sleep(poll) {
-		node, err := c.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			framework.Logf("Couldn't get node %s", name)
-			continue
-		}
-
-		if IsNodeSchedulable(logger, node) == wantSchedulable {
-			return true
-		}
-	}
-	framework.Logf("Node %s didn't reach desired schedulable status (%t) within %v", name, wantSchedulable, timeout)
-	return false
-}
-
-// WaitForNodeHeartbeatAfter waits up to timeout for node to send the next
-// heartbeat after the given timestamp.
-//
-// To ensure the node status is posted by a restarted kubelet process,
-// after should be retrieved by [GetNodeHeartbeatTime] while the kubelet is down.
-func WaitForNodeHeartbeatAfter(ctx context.Context, c clientset.Interface, name string, after metav1.Time, timeout time.Duration) {
-	framework.Logf("Waiting up to %v for node %s to send a heartbeat after %v", timeout, name, after)
-	gomega.Eventually(ctx, func() (time.Time, error) {
-		node, err := c.CoreV1().Nodes().Get(ctx, name, metav1.GetOptions{})
-		if err != nil {
-			framework.Logf("Couldn't get node %s", name)
-			return time.Time{}, err
-		}
-		return GetNodeHeartbeatTime(node).Time, nil
-	}, timeout, poll).Should(gomega.BeTemporally(">", after.Time), "Node %s didn't send a heartbeat", name)
+func WaitForNodeToBeReady(c clientset.Interface, name string, timeout time.Duration) bool {
+	return WaitConditionToBe(c, name, v1.NodeReady, true, timeout)
 }
 
 // CheckReady waits up to timeout for cluster to has desired size and
 // there is no not-ready nodes in it. By cluster size we mean number of schedulable Nodes.
-func CheckReady(ctx context.Context, c clientset.Interface, size int, timeout time.Duration) ([]v1.Node, error) {
+func CheckReady(c clientset.Interface, size int, timeout time.Duration) ([]v1.Node, error) {
 	for start := time.Now(); time.Since(start) < timeout; time.Sleep(sleepTime) {
-		nodes, err := waitListSchedulableNodes(ctx, c)
+		nodes, err := waitListSchedulableNodes(c)
 		if err != nil {
 			framework.Logf("Failed to list nodes: %v", err)
 			continue
@@ -210,11 +172,11 @@ func CheckReady(ctx context.Context, c clientset.Interface, size int, timeout ti
 }
 
 // waitListSchedulableNodes is a wrapper around listing nodes supporting retries.
-func waitListSchedulableNodes(ctx context.Context, c clientset.Interface) (*v1.NodeList, error) {
+func waitListSchedulableNodes(c clientset.Interface) (*v1.NodeList, error) {
 	var nodes *v1.NodeList
 	var err error
-	if wait.PollUntilContextTimeout(ctx, poll, singleCallTimeout, true, func(ctx context.Context) (bool, error) {
-		nodes, err = c.CoreV1().Nodes().List(ctx, metav1.ListOptions{FieldSelector: fields.Set{
+	if wait.PollImmediate(poll, singleCallTimeout, func() (bool, error) {
+		nodes, err = c.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{FieldSelector: fields.Set{
 			"spec.unschedulable": "false",
 		}.AsSelector().String()})
 		if err != nil {
@@ -228,8 +190,8 @@ func waitListSchedulableNodes(ctx context.Context, c clientset.Interface) (*v1.N
 }
 
 // checkWaitListSchedulableNodes is a wrapper around listing nodes supporting retries.
-func checkWaitListSchedulableNodes(ctx context.Context, c clientset.Interface) (*v1.NodeList, error) {
-	nodes, err := waitListSchedulableNodes(ctx, c)
+func checkWaitListSchedulableNodes(c clientset.Interface) (*v1.NodeList, error) {
+	nodes, err := waitListSchedulableNodes(c)
 	if err != nil {
 		return nil, fmt.Errorf("error: %s. Non-retryable failure or timed out while listing nodes for e2e cluster", err)
 	}
@@ -237,10 +199,9 @@ func checkWaitListSchedulableNodes(ctx context.Context, c clientset.Interface) (
 }
 
 // CheckReadyForTests returns a function which will return 'true' once the number of ready nodes is above the allowedNotReadyNodes threshold (i.e. to be used as a global gate for starting the tests).
-func CheckReadyForTests(ctx context.Context, c clientset.Interface, nonblockingTaints string, allowedNotReadyNodes, largeClusterThreshold int) func(ctx context.Context) (bool, error) {
-	logger := klog.FromContext(ctx)
+func CheckReadyForTests(c clientset.Interface, nonblockingTaints string, allowedNotReadyNodes, largeClusterThreshold int) func() (bool, error) {
 	attempt := 0
-	return func(ctx context.Context) (bool, error) {
+	return func() (bool, error) {
 		if allowedNotReadyNodes == -1 {
 			return true, nil
 		}
@@ -251,7 +212,7 @@ func CheckReadyForTests(ctx context.Context, c clientset.Interface, nonblockingT
 			// remove uncordoned nodes from our calculation, TODO refactor if node v2 API removes that semantic.
 			FieldSelector: fields.Set{"spec.unschedulable": "false"}.AsSelector().String(),
 		}
-		allNodes, err := c.CoreV1().Nodes().List(ctx, opts)
+		allNodes, err := c.CoreV1().Nodes().List(context.TODO(), opts)
 		if err != nil {
 			var terminalListNodesErr error
 			framework.Logf("Unexpected error listing nodes: %v", err)
@@ -261,7 +222,7 @@ func CheckReadyForTests(ctx context.Context, c clientset.Interface, nonblockingT
 			return false, terminalListNodesErr
 		}
 		for _, node := range allNodes.Items {
-			if !readyForTests(logger, &node, nonblockingTaints) {
+			if !readyForTests(&node, nonblockingTaints) {
 				nodesNotReadyYet = append(nodesNotReadyYet, node)
 			}
 		}
@@ -301,15 +262,15 @@ func CheckReadyForTests(ctx context.Context, c clientset.Interface, nonblockingT
 // to enter a testable state. By default this means it is schedulable, NodeReady, and untainted.
 // Nodes with taints nonblocking taints are permitted to have that taint and
 // also have their node.Spec.Unschedulable field ignored for the purposes of this function.
-func readyForTests(logger klog.Logger, node *v1.Node, nonblockingTaints string) bool {
+func readyForTests(node *v1.Node, nonblockingTaints string) bool {
 	if hasNonblockingTaint(node, nonblockingTaints) {
 		// If the node has one of the nonblockingTaints taints; just check that it is ready
 		// and don't require node.Spec.Unschedulable to be set either way.
-		if !IsNodeReady(logger, node) || !isNodeUntaintedWithNonblocking(logger, node, nonblockingTaints) {
+		if !IsNodeReady(node) || !isNodeUntaintedWithNonblocking(node, nonblockingTaints) {
 			return false
 		}
 	} else {
-		if !IsNodeSchedulable(logger, node) || !isNodeUntainted(logger, node) {
+		if !IsNodeSchedulable(node) || !isNodeUntainted(node) {
 			return false
 		}
 	}

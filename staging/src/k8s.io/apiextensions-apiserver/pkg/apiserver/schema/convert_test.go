@@ -23,7 +23,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
-	"sigs.k8s.io/randfill"
+	fuzz "github.com/google/gofuzz"
 
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
 	apiextensionsv1beta1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1beta1"
@@ -31,31 +31,31 @@ import (
 )
 
 func TestStructuralRoundtripOrError(t *testing.T) {
-	f := randfill.New()
+	f := fuzz.New()
 	seed := time.Now().UnixNano()
 	t.Logf("seed = %v", seed)
 	//seed = int64(1549012506261785182)
 	f.RandSource(rand.New(rand.NewSource(seed)))
 	f.Funcs(
-		func(s *apiextensions.JSON, c randfill.Continue) {
+		func(s *apiextensions.JSON, c fuzz.Continue) {
 			*s = apiextensions.JSON(map[string]interface{}{"foo": float64(42.2)})
 		},
-		func(s *apiextensions.JSONSchemaPropsOrArray, c randfill.Continue) {
-			c.FillNoCustom(s)
+		func(s *apiextensions.JSONSchemaPropsOrArray, c fuzz.Continue) {
+			c.FuzzNoCustom(s)
 			if s.Schema != nil {
 				s.JSONSchemas = nil
 			} else if s.JSONSchemas == nil {
 				s.Schema = &apiextensions.JSONSchemaProps{}
 			}
 		},
-		func(s *apiextensions.JSONSchemaPropsOrBool, c randfill.Continue) {
-			c.FillNoCustom(s)
+		func(s *apiextensions.JSONSchemaPropsOrBool, c fuzz.Continue) {
+			c.FuzzNoCustom(s)
 			if s.Schema != nil {
 				s.Allows = false
 			}
 		},
-		func(s **string, c randfill.Continue) {
-			c.FillNoCustom(s)
+		func(s **string, c fuzz.Continue) {
+			c.FuzzNoCustom(s)
 			if *s != nil && **s == "" {
 				*s = nil
 			}
@@ -70,7 +70,11 @@ func TestStructuralRoundtripOrError(t *testing.T) {
 		origSchema := &apiextensions.JSONSchemaProps{}
 		x := reflect.ValueOf(origSchema).Elem()
 		n := rand.Intn(x.NumField())
-		f.Fill(x.Field(n).Addr().Interface())
+		if name := x.Type().Field(n).Name; name == "Example" || name == "ExternalDocs" {
+			// we drop these intentionally
+			continue
+		}
+		f.Fuzz(x.Field(n).Addr().Interface())
 
 		// it roundtrips or NewStructural errors out. We should never drop anything
 		orig, err := NewStructural(origSchema)

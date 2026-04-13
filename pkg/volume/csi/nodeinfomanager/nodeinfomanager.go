@@ -16,7 +16,7 @@ limitations under the License.
 
 // Package nodeinfomanager includes internal functions used to add/delete labels to
 // kubernetes nodes for corresponding CSI drivers
-package nodeinfomanager
+package nodeinfomanager // import "k8s.io/kubernetes/pkg/volume/csi/nodeinfomanager"
 
 import (
 	"context"
@@ -41,6 +41,7 @@ import (
 	nodeutil "k8s.io/component-helpers/node/util"
 	"k8s.io/klog/v2"
 	"k8s.io/kubernetes/pkg/volume"
+	"k8s.io/kubernetes/pkg/volume/util"
 )
 
 const (
@@ -62,7 +63,6 @@ var (
 // the Node and CSINode objects.
 type nodeInfoManager struct {
 	nodeName        types.NodeName
-	nodeID          types.UID
 	volumeHost      volume.VolumeHost
 	migratedPlugins map[string](func() bool)
 	// lock protects changes to node.
@@ -83,9 +83,6 @@ type Interface interface {
 	// Concurrent calls to InstallCSIDriver() is allowed, but they should not be intertwined with calls
 	// to other methods in this interface.
 	InstallCSIDriver(driverName string, driverNodeID string, maxVolumeLimit int64, topology map[string]string) error
-
-	// UpdateCSIDriver updates CSIDrivers field in the CSINode object.
-	UpdateCSIDriver(driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error
 
 	// Remove in the cluster node information from the CSI driver with the given name.
 	// Concurrent calls to UninstallCSIDriver() is allowed, but they should not be intertwined with calls
@@ -132,15 +129,6 @@ func (nim *nodeInfoManager) InstallCSIDriver(driverName string, driverNodeID str
 	return nil
 }
 
-// UpdateCSIDriver updates CSIDrivers field in the CSINode object.
-func (nim *nodeInfoManager) UpdateCSIDriver(driverName string, driverNodeID string, maxAttachLimit int64, topology map[string]string) error {
-	err := nim.updateCSINode(driverName, driverNodeID, maxAttachLimit, topology)
-	if err != nil {
-		return fmt.Errorf("error updating CSINode object with CSI driver node info: %w", err)
-	}
-	return nil
-}
-
 // UninstallCSIDriver removes the node ID annotation from the Node object and CSIDrivers field from the
 // CSINode object. If the CSINodeInfo object contains no CSIDrivers, it will be deleted.
 // If multiple calls to UninstallCSIDriver() are made in parallel, some calls might receive Node or
@@ -152,6 +140,7 @@ func (nim *nodeInfoManager) UninstallCSIDriver(driverName string) error {
 	}
 
 	err = nim.updateNode(
+		removeMaxAttachLimit(driverName),
 		removeNodeIDFromNode(driverName),
 	)
 	if err != nil {
@@ -389,18 +378,11 @@ func (nim *nodeInfoManager) tryUpdateCSINode(
 	maxAttachLimit int64,
 	topology map[string]string) error {
 
-	nim.lock.Lock()
-	defer nim.lock.Unlock()
-
 	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
 		nodeInfo, err = nim.CreateCSINode()
 	}
 	if err != nil {
-		return err
-	}
-
-	if err = nim.ensureNodeOwnsCSINode(nodeInfo); err != nil {
 		return err
 	}
 
@@ -429,25 +411,12 @@ func (nim *nodeInfoManager) InitializeCSINodeWithAnnotation() error {
 }
 
 func (nim *nodeInfoManager) tryInitializeCSINodeWithAnnotation(csiKubeClient clientset.Interface) error {
-	nim.lock.Lock()
-	defer nim.lock.Unlock()
-
-	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	nim.nodeID = node.UID
-
 	nodeInfo, err := csiKubeClient.StorageV1().CSINodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
 	if nodeInfo == nil || errors.IsNotFound(err) {
 		// CreateCSINode will set the annotation
 		_, err = nim.CreateCSINode()
 		return err
 	} else if err != nil {
-		return err
-	}
-
-	if err = nim.ensureNodeOwnsCSINode(nodeInfo); err != nil {
 		return err
 	}
 
@@ -461,49 +430,16 @@ func (nim *nodeInfoManager) tryInitializeCSINodeWithAnnotation(csiKubeClient cli
 
 }
 
-// ensureNodeOwnsCSINode will ensure that the current CSINode object is owned by the node represented by this nodeInfoManager.
-// If not, it will delete the existing CSINode object and return an error.
-func (nim *nodeInfoManager) ensureNodeOwnsCSINode(nodeInfo *storagev1.CSINode) error {
-	if ok, csiNodeOwnerID := nim.nodeOwnsCSINode(nodeInfo); !ok {
-		klog.V(2).Infof("existing CSINode %q is owned by different node (oldNodeID=%q, newNodeID=%q), cleaning up...", nodeInfo.Name, csiNodeOwnerID, nim.nodeID)
-		err := nim.DeleteCSINode()
-		if err != nil {
-			return fmt.Errorf("error deleting existing CSINode %q: %w", nodeInfo.Name, err)
-		}
-		// Returning now so that the next attempt can create a new CSINode object
-		return fmt.Errorf("CSINode %q was owned by different node (oldNodeID=%q, newNodeID=%q), deleted it", nodeInfo.Name, csiNodeOwnerID, nim.nodeID)
-	}
-	return nil
-}
-
-// nodeOwnsCSINode checks if the CSINode object is owned by the node represented by this nodeInfoManager.
-// It also returns the current owner UID.
-func (nim *nodeInfoManager) nodeOwnsCSINode(nodeInfo *storagev1.CSINode) (bool, types.UID) {
-	var csiNodeOwnerID types.UID
-	var found bool
-	for _, ownerRef := range nodeInfo.OwnerReferences {
-		if ownerRef.Kind != nodeKind.Kind {
-			continue
-		}
-
-		csiNodeOwnerID = ownerRef.UID
-		if ownerRef.Name != string(nim.nodeName) {
-			continue
-		}
-
-		if csiNodeOwnerID == nim.nodeID {
-			found = true
-			break
-		}
-	}
-	return found, csiNodeOwnerID
-}
-
 func (nim *nodeInfoManager) CreateCSINode() (*storagev1.CSINode, error) {
 
 	csiKubeClient := nim.volumeHost.GetKubeClient()
 	if csiKubeClient == nil {
 		return nil, fmt.Errorf("error getting CSI client")
+	}
+
+	node, err := csiKubeClient.CoreV1().Nodes().Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
+	if err != nil {
+		return nil, err
 	}
 
 	nodeInfo := &storagev1.CSINode{
@@ -513,8 +449,8 @@ func (nim *nodeInfoManager) CreateCSINode() (*storagev1.CSINode, error) {
 				{
 					APIVersion: nodeKind.Version,
 					Kind:       nodeKind.Kind,
-					Name:       string(nim.nodeName),
-					UID:        nim.nodeID,
+					Name:       node.Name,
+					UID:        node.UID,
 				},
 			},
 		},
@@ -528,16 +464,6 @@ func (nim *nodeInfoManager) CreateCSINode() (*storagev1.CSINode, error) {
 	return csiKubeClient.StorageV1().CSINodes().Create(context.TODO(), nodeInfo, metav1.CreateOptions{})
 }
 
-func (nim *nodeInfoManager) DeleteCSINode() error {
-
-	csiKubeClient := nim.volumeHost.GetKubeClient()
-	if csiKubeClient == nil {
-		return fmt.Errorf("error getting CSI client")
-	}
-
-	return csiKubeClient.StorageV1().CSINodes().Delete(context.TODO(), string(nim.nodeName), metav1.DeleteOptions{})
-}
-
 func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *storagev1.CSINode) (modified bool) {
 	if migratedPlugins == nil {
 		return false
@@ -548,16 +474,16 @@ func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *
 		nodeInfoAnnotations = map[string]string{}
 	}
 
-	var oldAnnotationSet sets.Set[string]
+	var oldAnnotationSet sets.String
 	mpa := nodeInfoAnnotations[v1.MigratedPluginsAnnotationKey]
 	tok := strings.Split(mpa, ",")
 	if len(mpa) == 0 {
-		oldAnnotationSet = sets.New[string]()
+		oldAnnotationSet = sets.NewString()
 	} else {
-		oldAnnotationSet = sets.New[string](tok...)
+		oldAnnotationSet = sets.NewString(tok...)
 	}
 
-	newAnnotationSet := sets.New[string]()
+	newAnnotationSet := sets.NewString()
 	for pluginName, migratedFunc := range migratedPlugins {
 		if migratedFunc() {
 			newAnnotationSet.Insert(pluginName)
@@ -568,7 +494,7 @@ func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *
 		return false
 	}
 
-	nas := strings.Join(sets.List[string](newAnnotationSet), ",")
+	nas := strings.Join(newAnnotationSet.List(), ",")
 	if len(nas) != 0 {
 		nodeInfoAnnotations[v1.MigratedPluginsAnnotationKey] = nas
 	} else {
@@ -577,15 +503,6 @@ func setMigrationAnnotation(migratedPlugins map[string](func() bool), nodeInfo *
 
 	nodeInfo.Annotations = nodeInfoAnnotations
 	return true
-}
-
-// Returns true if and only if new maxAttachLimit doesn't require CSINode update
-func keepAllocatableCount(driverInfoSpec storagev1.CSINodeDriver, maxAttachLimit int64) bool {
-	if maxAttachLimit == 0 {
-		return driverInfoSpec.Allocatable == nil || driverInfoSpec.Allocatable.Count == nil
-	}
-
-	return driverInfoSpec.Allocatable != nil && driverInfoSpec.Allocatable.Count != nil && int64(*driverInfoSpec.Allocatable.Count) == maxAttachLimit
 }
 
 func (nim *nodeInfoManager) installDriverToCSINode(
@@ -600,7 +517,10 @@ func (nim *nodeInfoManager) installDriverToCSINode(
 		return fmt.Errorf("error getting CSI client")
 	}
 
-	topologyKeys := sets.KeySet[string, string](topology)
+	topologyKeys := make(sets.String)
+	for k := range topology {
+		topologyKeys.Insert(k)
+	}
 
 	specModified := true
 	// Clone driver list, omitting the driver that matches the given driverName
@@ -608,8 +528,7 @@ func (nim *nodeInfoManager) installDriverToCSINode(
 	for _, driverInfoSpec := range nodeInfo.Spec.Drivers {
 		if driverInfoSpec.Name == driverName {
 			if driverInfoSpec.NodeID == driverNodeID &&
-				sets.New[string](driverInfoSpec.TopologyKeys...).Equal(topologyKeys) &&
-				keepAllocatableCount(driverInfoSpec, maxAttachLimit) {
+				sets.NewString(driverInfoSpec.TopologyKeys...).Equal(topologyKeys) {
 				specModified = false
 			}
 		} else {
@@ -628,7 +547,7 @@ func (nim *nodeInfoManager) installDriverToCSINode(
 	driverSpec := storagev1.CSINodeDriver{
 		Name:         driverName,
 		NodeID:       driverNodeID,
-		TopologyKeys: sets.List[string](topologyKeys),
+		TopologyKeys: topologyKeys.List(),
 	}
 
 	if maxAttachLimit > 0 {
@@ -638,7 +557,7 @@ func (nim *nodeInfoManager) installDriverToCSINode(
 		}
 		m := int32(maxAttachLimit)
 		driverSpec.Allocatable = &storagev1.VolumeNodeResources{Count: &m}
-	} else if maxAttachLimit != 0 {
+	} else {
 		klog.Errorf("Invalid attach limit value %d cannot be added to CSINode object for %q", maxAttachLimit, driverName)
 	}
 
@@ -675,9 +594,6 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 	csiKubeClient clientset.Interface,
 	csiDriverName string) error {
 
-	nim.lock.Lock()
-	defer nim.lock.Unlock()
-
 	nodeInfoClient := csiKubeClient.StorageV1().CSINodes()
 	nodeInfo, err := nodeInfoClient.Get(context.TODO(), string(nim.nodeName), metav1.GetOptions{})
 	if err != nil && errors.IsNotFound(err) {
@@ -709,4 +625,36 @@ func (nim *nodeInfoManager) tryUninstallDriverFromCSINode(
 
 	return err // do not wrap error
 
+}
+
+func removeMaxAttachLimit(driverName string) nodeUpdateFunc {
+	return func(node *v1.Node) (*v1.Node, bool, error) {
+		limitKey := v1.ResourceName(util.GetCSIAttachLimitKey(driverName))
+
+		capacityExists := false
+		if node.Status.Capacity != nil {
+			_, capacityExists = node.Status.Capacity[limitKey]
+		}
+
+		allocatableExists := false
+		if node.Status.Allocatable != nil {
+			_, allocatableExists = node.Status.Allocatable[limitKey]
+		}
+
+		if !capacityExists && !allocatableExists {
+			return node, false, nil
+		}
+
+		delete(node.Status.Capacity, limitKey)
+		if len(node.Status.Capacity) == 0 {
+			node.Status.Capacity = nil
+		}
+
+		delete(node.Status.Allocatable, limitKey)
+		if len(node.Status.Allocatable) == 0 {
+			node.Status.Allocatable = nil
+		}
+
+		return node, true, nil
+	}
 }

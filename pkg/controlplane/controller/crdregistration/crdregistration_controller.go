@@ -56,7 +56,7 @@ type crdRegistrationController struct {
 
 	// queue is where incoming work is placed to de-dup and to allow "easy" rate limited requeues on errors
 	// this is actually keyed by a groupVersion
-	queue workqueue.TypedRateLimitingInterface[schema.GroupVersion]
+	queue workqueue.RateLimitingInterface
 }
 
 // NewCRDRegistrationController returns a controller which will register CRD GroupVersions with the auto APIService registration
@@ -67,10 +67,7 @@ func NewCRDRegistrationController(crdinformer crdinformers.CustomResourceDefinit
 		crdSynced:              crdinformer.Informer().HasSynced,
 		apiServiceRegistration: apiServiceRegistration,
 		syncedInitialSet:       make(chan struct{}),
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[schema.GroupVersion](),
-			workqueue.TypedRateLimitingQueueConfig[schema.GroupVersion]{Name: "crd_autoregistration_controller"},
-		),
+		queue:                  workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "crd_autoregistration_controller"),
 	}
 	c.syncHandler = c.handleVersionUpdate
 
@@ -167,7 +164,7 @@ func (c *crdRegistrationController) processNextWorkItem() bool {
 	defer c.queue.Done(key)
 
 	// do your work on the key.  This method will contains your "do stuff" logic
-	err := c.syncHandler(key)
+	err := c.syncHandler(key.(schema.GroupVersion))
 	if err == nil {
 		// if you had no error, tell the queue to stop tracking history for your key.  This will
 		// reset things like failure counts for per-item rate limiting

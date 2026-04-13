@@ -30,7 +30,7 @@ import (
 	"k8s.io/apiserver/pkg/storage"
 	storageerr "k8s.io/apiserver/pkg/storage/errors"
 	"k8s.io/apiserver/pkg/util/dryrun"
-	"sigs.k8s.io/structured-merge-diff/v6/fieldpath"
+	"sigs.k8s.io/structured-merge-diff/v4/fieldpath"
 )
 
 // rest implements a RESTStorage for API services against etcd
@@ -43,11 +43,10 @@ func NewREST(scheme *runtime.Scheme, optsGetter generic.RESTOptionsGetter) (*RES
 	strategy := NewStrategy(scheme)
 
 	store := &genericregistry.Store{
-		NewFunc:                   func() runtime.Object { return &apiextensions.CustomResourceDefinition{} },
-		NewListFunc:               func() runtime.Object { return &apiextensions.CustomResourceDefinitionList{} },
-		PredicateFunc:             MatchCustomResourceDefinition,
-		DefaultQualifiedResource:  apiextensions.Resource("customresourcedefinitions"),
-		SingularQualifiedResource: apiextensions.Resource("customresourcedefinition"),
+		NewFunc:                  func() runtime.Object { return &apiextensions.CustomResourceDefinition{} },
+		NewListFunc:              func() runtime.Object { return &apiextensions.CustomResourceDefinitionList{} },
+		PredicateFunc:            MatchCustomResourceDefinition,
+		DefaultQualifiedResource: apiextensions.Resource("customresourcedefinitions"),
 
 		CreateStrategy:      strategy,
 		UpdateStrategy:      strategy,

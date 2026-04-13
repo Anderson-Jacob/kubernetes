@@ -50,6 +50,19 @@ func TestGetAdminKubeConfigPath(t *testing.T) {
 	}
 }
 
+func TestGetBootstrapKubeletKubeConfigPath(t *testing.T) {
+	expected := filepath.FromSlash("/etc/kubernetes/bootstrap-kubelet.conf")
+	actual := GetBootstrapKubeletKubeConfigPath()
+
+	if actual != expected {
+		t.Errorf(
+			"failed GetBootstrapKubeletKubeConfigPath:\n\texpected: %s\n\t  actual: %s",
+			expected,
+			actual,
+		)
+	}
+}
+
 func TestGetKubeletKubeConfigPath(t *testing.T) {
 	expected := filepath.FromSlash("/etc/kubernetes/kubelet.conf")
 	actual := GetKubeletKubeConfigPath()
@@ -98,18 +111,14 @@ func TestGetStaticPodFilepath(t *testing.T) {
 	}
 }
 
-func TestEtcdSupportedVersionLength(t *testing.T) {
-	const max = 3
-	if len(SupportedEtcdVersion) != max {
-		t.Fatalf("SupportedEtcdVersion must include exactly %d versions", max)
-	}
-}
-
 func TestEtcdSupportedVersion(t *testing.T) {
 	var supportedEtcdVersion = map[uint8]string{
-		17: "3.3.17-0",
-		18: "3.4.2-0",
-		19: "3.4.3-0",
+		13: "3.2.24",
+		14: "3.3.10",
+		15: "3.3.10",
+		16: "3.3.17-0",
+		17: "3.4.3-0",
+		18: "3.4.3-0",
 	}
 	var tests = []struct {
 		kubernetesVersion string
@@ -125,7 +134,7 @@ func TestEtcdSupportedVersion(t *testing.T) {
 		},
 		{
 			kubernetesVersion: "1.10.1",
-			expectedVersion:   version.MustParseSemantic("3.3.17-0"),
+			expectedVersion:   version.MustParseSemantic("3.2.24"),
 			expectedWarning:   true,
 			expectedError:     false,
 		},
@@ -136,14 +145,14 @@ func TestEtcdSupportedVersion(t *testing.T) {
 			expectedError:     false,
 		},
 		{
-			kubernetesVersion: "1.17.2",
+			kubernetesVersion: "v1.16.0",
 			expectedVersion:   version.MustParseSemantic("3.3.17-0"),
 			expectedWarning:   false,
 			expectedError:     false,
 		},
 		{
-			kubernetesVersion: "1.18.1",
-			expectedVersion:   version.MustParseSemantic("3.4.2-0"),
+			kubernetesVersion: "1.17.2",
+			expectedVersion:   version.MustParseSemantic("3.4.3-0"),
 			expectedWarning:   false,
 			expectedError:     false,
 		},
@@ -236,7 +245,7 @@ func TestGetSkewedKubernetesVersionImpl(t *testing.T) {
 		{
 			name:           "invalid versionInfo; placeholder version is returned",
 			versionInfo:    &apimachineryversion.Info{},
-			expectedResult: DefaultKubernetesPlaceholderVersion,
+			expectedResult: defaultKubernetesPlaceholderVersion,
 		},
 		{
 			name:           "valid skew of -1",
@@ -335,67 +344,6 @@ func TestGetAPIServerVirtualIP(t *testing.T) {
 						"failed APIServerVirtualIP:\n\texpected: %s\n\t  actual: %s",
 						rt.expectedIP,
 						virtualIP.String(),
-					)
-				}
-			}
-		})
-	}
-}
-
-func TestGetDNSIP(t *testing.T) {
-	tests := []struct {
-		name          string
-		svcSubnetList string
-		expected      string
-		expectedError bool
-	}{
-		{
-			name:          "valid IPv4 range from single-stack",
-			svcSubnetList: "192.168.10.0/24",
-			expected:      "192.168.10.10",
-			expectedError: false,
-		},
-		{
-			name:          "valid IPv6 range from single-stack",
-			svcSubnetList: "fd03::/112",
-			expected:      "fd03::a",
-			expectedError: false,
-		},
-		{
-			name:          "valid <IPv4,IPv6> ranges from dual-stack",
-			svcSubnetList: "192.168.10.0/24,fd03::/112",
-			expected:      "192.168.10.10",
-			expectedError: false,
-		},
-		{
-			name:          "valid <IPv6,IPv4> ranges from dual-stack",
-			svcSubnetList: "fd03::/112,192.168.10.0/24",
-			expected:      "fd03::a",
-			expectedError: false,
-		},
-		{
-			name:          "invalid subnet range from dual-stack",
-			svcSubnetList: "192.168.10.0/24,fd03:x::/112",
-			expected:      "",
-			expectedError: true,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			actual, actualError := GetDNSIP(tt.svcSubnetList)
-			if tt.expectedError {
-				if actualError == nil {
-					t.Errorf("failed GetDNSIP:\n\texpected error, but got no error")
-				}
-			} else if !tt.expectedError && actualError != nil {
-				t.Errorf("failed GetDNSIP:\n\texpected no error, but got: %v", actualError)
-			} else {
-				if actual.String() != tt.expected {
-					t.Errorf(
-						"failed GetDNSIP:\n\texpected: %s\n\t  actual: %s",
-						tt.expected,
-						actual.String(),
 					)
 				}
 			}

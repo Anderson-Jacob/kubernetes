@@ -18,17 +18,13 @@ limitations under the License.
 
 package v1beta3
 
-// UserSubjectApplyConfiguration represents a declarative configuration of the UserSubject type for use
+// UserSubjectApplyConfiguration represents an declarative configuration of the UserSubject type for use
 // with apply.
-//
-// UserSubject holds detailed information for user-kind subject.
 type UserSubjectApplyConfiguration struct {
-	// `name` is the username that matches, or "*" to match all usernames.
-	// Required.
 	Name *string `json:"name,omitempty"`
 }
 
-// UserSubjectApplyConfiguration constructs a declarative configuration of the UserSubject type for use with
+// UserSubjectApplyConfiguration constructs an declarative configuration of the UserSubject type for use with
 // apply.
 func UserSubject() *UserSubjectApplyConfiguration {
 	return &UserSubjectApplyConfiguration{}

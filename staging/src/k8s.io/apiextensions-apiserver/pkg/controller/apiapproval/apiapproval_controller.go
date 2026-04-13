@@ -44,9 +44,9 @@ type KubernetesAPIApprovalPolicyConformantConditionController struct {
 	crdSynced cache.InformerSynced
 
 	// To allow injection for testing.
-	syncFn func(ctx context.Context, key string) error
+	syncFn func(key string) error
 
-	queue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.RateLimitingInterface
 
 	// last protectedAnnotation value this controller updated the condition per CRD name (to avoid two
 	// different version of the apiextensions-apiservers in HA to fight for the right message)
@@ -60,13 +60,10 @@ func NewKubernetesAPIApprovalPolicyConformantConditionController(
 	crdClient client.CustomResourceDefinitionsGetter,
 ) *KubernetesAPIApprovalPolicyConformantConditionController {
 	c := &KubernetesAPIApprovalPolicyConformantConditionController{
-		crdClient: crdClient,
-		crdLister: crdInformer.Lister(),
-		crdSynced: crdInformer.Informer().HasSynced,
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "kubernetes_api_approval_conformant_condition_controller"},
-		),
+		crdClient:                   crdClient,
+		crdLister:                   crdInformer.Lister(),
+		crdSynced:                   crdInformer.Informer().HasSynced,
+		queue:                       workqueue.NewNamedRateLimitingQueue(workqueue.DefaultControllerRateLimiter(), "kubernetes_api_approval_conformant_condition_controller"),
 		lastSeenProtectedAnnotation: map[string]string{},
 	}
 
@@ -127,7 +124,7 @@ func calculateCondition(crd *apiextensionsv1.CustomResourceDefinition) *apiexten
 	}
 }
 
-func (c *KubernetesAPIApprovalPolicyConformantConditionController) sync(ctx context.Context, key string) error {
+func (c *KubernetesAPIApprovalPolicyConformantConditionController) sync(key string) error {
 	inCustomResourceDefinition, err := c.crdLister.Get(key)
 	if apierrors.IsNotFound(err) {
 		return nil
@@ -163,7 +160,7 @@ func (c *KubernetesAPIApprovalPolicyConformantConditionController) sync(ctx cont
 	crd := inCustomResourceDefinition.DeepCopy()
 	apihelpers.SetCRDCondition(crd, *cond)
 
-	_, err = c.crdClient.CustomResourceDefinitions().UpdateStatus(ctx, crd, metav1.UpdateOptions{})
+	_, err = c.crdClient.CustomResourceDefinitions().UpdateStatus(context.TODO(), crd, metav1.UpdateOptions{})
 	if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
 		// deleted or changed in the meantime, we'll get called again
 		return nil
@@ -183,44 +180,37 @@ func (c *KubernetesAPIApprovalPolicyConformantConditionController) sync(ctx cont
 
 // Run starts the controller.
 func (c *KubernetesAPIApprovalPolicyConformantConditionController) Run(workers int, stopCh <-chan struct{}) {
-	c.RunWithContext(workers, wait.ContextForChannel(stopCh))
-}
-
-// RunWithContext starts the controller with a context.
-//
-//logcheck:context // RunWithContext should be used instead of Run in code which supports contextual logging.
-func (c *KubernetesAPIApprovalPolicyConformantConditionController) RunWithContext(workers int, ctx context.Context) {
 	defer utilruntime.HandleCrash()
 	defer c.queue.ShutDown()
 
 	klog.Infof("Starting KubernetesAPIApprovalPolicyConformantConditionController")
 	defer klog.Infof("Shutting down KubernetesAPIApprovalPolicyConformantConditionController")
 
-	if !cache.WaitForCacheSync(ctx.Done(), c.crdSynced) {
+	if !cache.WaitForCacheSync(stopCh, c.crdSynced) {
 		return
 	}
 
 	for i := 0; i < workers; i++ {
-		go wait.UntilWithContext(ctx, c.runWorker, time.Second)
+		go wait.Until(c.runWorker, time.Second, stopCh)
 	}
 
-	<-ctx.Done()
+	<-stopCh
 }
 
-func (c *KubernetesAPIApprovalPolicyConformantConditionController) runWorker(ctx context.Context) {
-	for c.processNextWorkItem(ctx) {
+func (c *KubernetesAPIApprovalPolicyConformantConditionController) runWorker() {
+	for c.processNextWorkItem() {
 	}
 }
 
 // processNextWorkItem deals with one key off the queue.  It returns false when it's time to quit.
-func (c *KubernetesAPIApprovalPolicyConformantConditionController) processNextWorkItem(ctx context.Context) bool {
+func (c *KubernetesAPIApprovalPolicyConformantConditionController) processNextWorkItem() bool {
 	key, quit := c.queue.Get()
 	if quit {
 		return false
 	}
 	defer c.queue.Done(key)
 
-	err := c.syncFn(ctx, key)
+	err := c.syncFn(key.(string))
 	if err == nil {
 		c.queue.Forget(key)
 		return true

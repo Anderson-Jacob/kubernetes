@@ -1,4 +1,5 @@
 //go:build windows
+// +build windows
 
 /*
 Copyright 2017 The Kubernetes Authors.
@@ -19,23 +20,19 @@ limitations under the License.
 package winstats
 
 import (
-	"os"
 	"testing"
 	"time"
 
 	cadvisorapi "github.com/google/cadvisor/info/v1"
 	cadvisorapiv2 "github.com/google/cadvisor/info/v2"
 	"github.com/stretchr/testify/assert"
-
-	"k8s.io/klog/v2"
-	"k8s.io/klog/v2/ktesting"
 )
 
 var timeStamp = time.Now()
 
 type fakeWinNodeStatsClient struct{}
 
-func (f fakeWinNodeStatsClient) startMonitoring(logger klog.Logger) error {
+func (f fakeWinNodeStatsClient) startMonitoring() error {
 	return nil
 }
 
@@ -55,7 +52,7 @@ func (f fakeWinNodeStatsClient) getNodeInfo() nodeInfo {
 		memoryPhysicalCapacityBytes: 1.6e+10,
 	}
 }
-func (f fakeWinNodeStatsClient) getMachineInfo(logger klog.Logger) (*cadvisorapi.MachineInfo, error) {
+func (f fakeWinNodeStatsClient) getMachineInfo() (*cadvisorapi.MachineInfo, error) {
 	return &cadvisorapi.MachineInfo{
 		NumCores:       4,
 		MemoryCapacity: 1.6e+10,
@@ -116,10 +113,9 @@ func TestWinContainerInfos(t *testing.T) {
 }
 
 func TestWinMachineInfo(t *testing.T) {
-	logger, _ := ktesting.NewTestContext(t)
 	c := getClient(t)
 
-	machineInfo, err := c.WinMachineInfo(logger)
+	machineInfo, err := c.WinMachineInfo()
 	assert.NoError(t, err)
 	assert.Equal(t, machineInfo, &cadvisorapi.MachineInfo{
 		NumCores:       4,
@@ -137,30 +133,49 @@ func TestWinVersionInfo(t *testing.T) {
 		KernelVersion: "v42"})
 }
 
-func TestGetDirFsInfo(t *testing.T) {
-	c := getClient(t)
+func TestConvertCPUValue(t *testing.T) {
+	testCases := []struct {
+		cpuValue uint64
+		expected uint64
+	}{
+		{cpuValue: uint64(50), expected: uint64(2000000000)},
+		{cpuValue: uint64(0), expected: uint64(0)},
+		{cpuValue: uint64(100), expected: uint64(4000000000)},
+	}
+	var cpuCores = 4
 
-	// Try with a non-existent path.
-	_, err := c.GetDirFsInfo("foo/lish")
-	expectedErrMsg := "The system cannot find the path specified."
-	if err == nil || err.Error() != expectedErrMsg {
-		t.Fatalf("expected error message `%s` but got `%v`", expectedErrMsg, err)
+	for _, tc := range testCases {
+		p := perfCounterNodeStatsClient{}
+		newValue := p.convertCPUValue(cpuCores, tc.cpuValue)
+		assert.Equal(t, tc.expected, newValue)
+	}
+}
+
+func TestGetCPUUsageNanoCores(t *testing.T) {
+	testCases := []struct {
+		latestValue   uint64
+		previousValue uint64
+		expected      uint64
+	}{
+		{latestValue: uint64(0), previousValue: uint64(0), expected: uint64(0)},
+		{latestValue: uint64(2000000000), previousValue: uint64(0), expected: uint64(200000000)},
+		{latestValue: uint64(5000000000), previousValue: uint64(2000000000), expected: uint64(300000000)},
 	}
 
-	dir, err := os.MkdirTemp("", "fsinfo")
-	assert.NoError(t, err)
-	defer os.RemoveAll(dir)
-
-	fsInfo, err := c.GetDirFsInfo(dir)
-	assert.NoError(t, err)
-	assert.NotZero(t, fsInfo.Capacity)
-	assert.NotZero(t, fsInfo.Available)
+	for _, tc := range testCases {
+		p := perfCounterNodeStatsClient{}
+		p.cpuUsageCoreNanoSecondsCache = cpuUsageCoreNanoSecondsCache{
+			latestValue:   tc.latestValue,
+			previousValue: tc.previousValue,
+		}
+		cpuUsageNanoCores := p.getCPUUsageNanoCores()
+		assert.Equal(t, tc.expected, cpuUsageNanoCores)
+	}
 }
 
 func getClient(t *testing.T) Client {
-	logger, _ := ktesting.NewTestContext(t)
 	f := fakeWinNodeStatsClient{}
-	c, err := newClient(logger, f)
+	c, err := newClient(f)
 	assert.NoError(t, err)
 	assert.NotNil(t, c)
 	return c

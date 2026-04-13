@@ -20,7 +20,7 @@ import (
 	"bytes"
 	"text/template"
 
-	"k8s.io/kubernetes/cmd/kubeadm/app/util/errors"
+	"github.com/pkg/errors"
 )
 
 // ParseTemplate validates and parses passed as argument template

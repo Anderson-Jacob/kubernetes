@@ -17,12 +17,14 @@ limitations under the License.
 package version
 
 import (
-	"testing"
-
+	"bytes"
 	apimachineryversion "k8s.io/apimachinery/pkg/version"
+	"testing"
 )
 
 func TestPrintVersionSkewWarning(t *testing.T) {
+	output := &bytes.Buffer{}
+
 	testCases := []struct {
 		name              string
 		clientVersion     apimachineryversion.Info
@@ -80,15 +82,14 @@ func TestPrintVersionSkewWarning(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			warningMessage, err := getVersionSkewWarning(tc.clientVersion, tc.serverVersion)
-			if err != nil {
-				t.Errorf("error: %s", err)
-			}
+			output.Reset()
 
-			if tc.isWarningExpected && warningMessage == "" {
-				t.Error("warning was expected")
-			} else if !tc.isWarningExpected && warningMessage != "" {
-				t.Errorf("warning was not expected. but got %s", warningMessage)
+			printVersionSkewWarning(output, tc.clientVersion, tc.serverVersion)
+
+			if tc.isWarningExpected && output.Len() == 0 {
+				t.Error("warning was expected, but not written to the output")
+			} else if !tc.isWarningExpected && output.Len() > 0 {
+				t.Errorf("warning was not expected, but was written to the output: %s", output.String())
 			}
 		})
 	}

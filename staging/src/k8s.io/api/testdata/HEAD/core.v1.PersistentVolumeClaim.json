@@ -80,10 +80,8 @@
     "dataSourceRef": {
       "apiGroup": "apiGroupValue",
       "kind": "kindValue",
-      "name": "nameValue",
-      "namespace": "namespaceValue"
-    },
-    "volumeAttributesClassName": "volumeAttributesClassNameValue"
+      "name": "nameValue"
+    }
   },
   "status": {
     "phase": "phaseValue",
@@ -106,13 +104,6 @@
     "allocatedResources": {
       "allocatedResourcesKey": "0"
     },
-    "allocatedResourceStatuses": {
-      "allocatedResourceStatusesKey": "allocatedResourceStatusesValue"
-    },
-    "currentVolumeAttributesClassName": "currentVolumeAttributesClassNameValue",
-    "modifyVolumeStatus": {
-      "targetVolumeAttributesClassName": "targetVolumeAttributesClassNameValue",
-      "status": "statusValue"
-    }
+    "resizeStatus": "resizeStatusValue"
   }
 }

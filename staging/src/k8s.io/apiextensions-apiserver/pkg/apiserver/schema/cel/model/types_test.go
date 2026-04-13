@@ -22,38 +22,45 @@ import (
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
 
+	exprpb "google.golang.org/genproto/googleapis/api/expr/v1alpha1"
+
 	apiservercel "k8s.io/apiserver/pkg/cel"
 )
 
 func TestTypes_RuleTypesFieldMapping(t *testing.T) {
 	stdEnv, _ := cel.NewEnv()
-	rt := apiservercel.NewDeclTypeProvider(SchemaDeclType(testSchema(), true).MaybeAssignTypeName("CustomObject"))
-	nestedFieldType, found := rt.FindStructFieldType("CustomObject", "nested")
+	reg := apiservercel.NewRegistry(stdEnv)
+	rt, err := apiservercel.NewRuleTypes("CustomObject", SchemaDeclType(testSchema(), true), reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt.TypeProvider = stdEnv.TypeProvider()
+	nestedFieldType, found := rt.FindFieldType("CustomObject", "nested")
 	if !found {
 		t.Fatal("got field not found for 'CustomObject.nested', wanted found")
 	}
-	if nestedFieldType.Type.DeclaredTypeName() != "CustomObject.nested" {
+	if nestedFieldType.Type.GetMessageType() != "CustomObject.nested" {
 		t.Errorf("got field type %v, wanted mock_template.nested", nestedFieldType.Type)
 	}
-	subnameFieldType, found := rt.FindStructFieldType("CustomObject.nested", "subname")
+	subnameFieldType, found := rt.FindFieldType("CustomObject.nested", "subname")
 	if !found {
 		t.Fatal("got field not found for 'CustomObject.nested.subname', wanted found")
 	}
-	if subnameFieldType.Type.TypeName() != "string" {
+	if subnameFieldType.Type.GetPrimitive() != exprpb.Type_STRING {
 		t.Errorf("got field type %v, wanted string", subnameFieldType.Type)
 	}
-	flagsFieldType, found := rt.FindStructFieldType("CustomObject.nested", "flags")
+	flagsFieldType, found := rt.FindFieldType("CustomObject.nested", "flags")
 	if !found {
 		t.Fatal("got field not found for 'CustomObject.nested.flags', wanted found")
 	}
-	if flagsFieldType.Type.Kind() != types.MapKind {
+	if flagsFieldType.Type.GetMapType() == nil {
 		t.Errorf("got field type %v, wanted map", flagsFieldType.Type)
 	}
-	flagFieldType, found := rt.FindStructFieldType("CustomObject.nested.flags", "my_flag")
+	flagFieldType, found := rt.FindFieldType("CustomObject.nested.flags", "my_flag")
 	if !found {
 		t.Fatal("got field not found for 'CustomObject.nested.flags.my_flag', wanted found")
 	}
-	if flagFieldType.Type.Kind() != types.BoolKind {
+	if flagFieldType.Type.GetPrimitive() != exprpb.Type_BOOL {
 		t.Errorf("got field type %v, wanted bool", flagFieldType.Type)
 	}
 
@@ -88,7 +95,7 @@ func TestTypes_RuleTypesFieldMapping(t *testing.T) {
 	//	t.Error("got CEL rule value of nil, wanted non-nil")
 	//}
 
-	opts, err := rt.EnvOptions(stdEnv.CELTypeProvider())
+	opts, err := rt.EnvOptions(stdEnv.TypeProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +103,7 @@ func TestTypes_RuleTypesFieldMapping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	helloVal := ruleEnv.CELTypeAdapter().NativeToValue("hello")
+	helloVal := ruleEnv.TypeAdapter().NativeToValue("hello")
 	if helloVal.Equal(types.String("hello")) != types.True {
 		t.Errorf("got %v, wanted types.String('hello')", helloVal)
 	}

@@ -32,9 +32,9 @@ import (
 )
 
 func main() {
-	ctx := genericapiserver.SetupSignalContext()
+	stopCh := genericapiserver.SetupSignalHandler()
 	options := server.NewDefaultOptions(os.Stdout, os.Stderr)
-	cmd := server.NewCommandStartAggregator(ctx, options)
+	cmd := server.NewCommandStartAggregator(options, stopCh)
 	code := cli.Run(cmd)
 	os.Exit(code)
 }

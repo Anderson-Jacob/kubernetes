@@ -121,16 +121,10 @@ spec:
         - containerPort: 9153
           name: metrics
           protocol: TCP
-        - containerPort: 8080
-          name: liveness-probe
-          protocol: TCP
-        - containerPort: 8181
-          name: readiness-probe
-          protocol: TCP
         livenessProbe:
           httpGet:
             path: /health
-            port: liveness-probe
+            port: 8080
             scheme: HTTP
           initialDelaySeconds: 60
           timeoutSeconds: 5
@@ -139,7 +133,7 @@ spec:
         readinessProbe:
           httpGet:
             path: /ready
-            port: readiness-probe
+            port: 8181
             scheme: HTTP
         securityContext:
           allowPrivilegeEscalation: false
@@ -147,7 +141,7 @@ spec:
             add:
             - NET_BIND_SERVICE
             drop:
-            - ALL
+            - all
           readOnlyRootFilesystem: true
       dnsPolicy: Default
       volumes:
@@ -184,11 +178,6 @@ data:
            max_concurrent 1000
         }
         cache 30
-        {{- if .DNSDomain }} {
-           disable success {{ .DNSDomain }}
-           disable denial {{ .DNSDomain }}
-        }
-        {{- end }}
         loop
         reload
         loadbalance
@@ -211,6 +200,12 @@ rules:
   verbs:
   - list
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - nodes
+  verbs:
+  - get
 - apiGroups:
   - discovery.k8s.io
   resources:

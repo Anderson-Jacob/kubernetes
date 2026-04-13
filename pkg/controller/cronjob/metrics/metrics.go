@@ -29,9 +29,9 @@ var (
 	CronJobCreationSkew = metrics.NewHistogram(
 		&metrics.HistogramOpts{
 			Subsystem:      CronJobControllerSubsystem,
-			Name:           "job_creation_skew_duration_seconds",
+			Name:           "cronjob_job_creation_skew_duration_seconds",
 			Help:           "Time between when a cronjob is scheduled to be run, and when the corresponding job is created",
-			StabilityLevel: metrics.STABLE,
+			StabilityLevel: metrics.ALPHA,
 			Buckets:        metrics.ExponentialBuckets(1, 2, 10),
 		},
 	)

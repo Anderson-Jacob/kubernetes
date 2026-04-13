@@ -18,16 +18,14 @@ package v1
 
 import (
 	v1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apiserver/pkg/util/feature"
 	componentbaseconfigv1alpha1 "k8s.io/component-base/config/v1alpha1"
-	"k8s.io/klog/v2"
 	configv1 "k8s.io/kube-scheduler/config/v1"
 	"k8s.io/kubernetes/pkg/features"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
 var defaultResourceSpec = []configv1.ResourceSpec{
@@ -55,26 +53,23 @@ func pluginsNames(p *configv1.Plugins) []string {
 		p.Bind,
 		p.PostBind,
 		p.Permit,
-		p.PreEnqueue,
 		p.QueueSort,
-		p.PlacementGenerate,
-		p.PlacementScore,
 	}
-	n := sets.New[string]()
+	n := sets.NewString()
 	for _, e := range extensions {
 		for _, pg := range e.Enabled {
 			n.Insert(pg.Name)
 		}
 	}
-	return sets.List(n)
+	return n.List()
 }
 
-func setDefaults_KubeSchedulerProfile(logger klog.Logger, prof *configv1.KubeSchedulerProfile) {
+func setDefaults_KubeSchedulerProfile(prof *configv1.KubeSchedulerProfile) {
 	// Set default plugins.
-	prof.Plugins = mergePlugins(logger, getDefaultPlugins(), prof.Plugins)
+	prof.Plugins = mergePlugins(getDefaultPlugins(), prof.Plugins)
 	// Set default plugin configs.
 	scheme := GetPluginArgConversionScheme()
-	existingConfigs := sets.New[string]()
+	existingConfigs := sets.NewString()
 	for j := range prof.PluginConfig {
 		existingConfigs.Insert(prof.PluginConfig[j].Name)
 		args := prof.PluginConfig[j].Args.Object
@@ -106,9 +101,8 @@ func setDefaults_KubeSchedulerProfile(logger klog.Logger, prof *configv1.KubeSch
 
 // SetDefaults_KubeSchedulerConfiguration sets additional defaults
 func SetDefaults_KubeSchedulerConfiguration(obj *configv1.KubeSchedulerConfiguration) {
-	logger := klog.TODO() // called by generated code that doesn't pass a logger. See #115724
 	if obj.Parallelism == nil {
-		obj.Parallelism = ptr.To[int32](16)
+		obj.Parallelism = pointer.Int32(16)
 	}
 
 	if len(obj.Profiles) == 0 {
@@ -117,17 +111,17 @@ func SetDefaults_KubeSchedulerConfiguration(obj *configv1.KubeSchedulerConfigura
 	// Only apply a default scheduler name when there is a single profile.
 	// Validation will ensure that every profile has a non-empty unique name.
 	if len(obj.Profiles) == 1 && obj.Profiles[0].SchedulerName == nil {
-		obj.Profiles[0].SchedulerName = ptr.To(v1.DefaultSchedulerName)
+		obj.Profiles[0].SchedulerName = pointer.String(v1.DefaultSchedulerName)
 	}
 
 	// Add the default set of plugins and apply the configuration.
 	for i := range obj.Profiles {
 		prof := &obj.Profiles[i]
-		setDefaults_KubeSchedulerProfile(logger, prof)
+		setDefaults_KubeSchedulerProfile(prof)
 	}
 
 	if obj.PercentageOfNodesToScore == nil {
-		obj.PercentageOfNodesToScore = ptr.To[int32](config.DefaultPercentageOfNodesToScore)
+		obj.PercentageOfNodesToScore = pointer.Int32(config.DefaultPercentageOfNodesToScore)
 	}
 
 	if len(obj.LeaderElection.ResourceLock) == 0 {
@@ -158,52 +152,52 @@ func SetDefaults_KubeSchedulerConfiguration(obj *configv1.KubeSchedulerConfigura
 	componentbaseconfigv1alpha1.RecommendedDefaultLeaderElectionConfiguration(&obj.LeaderElection)
 
 	if obj.PodInitialBackoffSeconds == nil {
-		obj.PodInitialBackoffSeconds = ptr.To[int64](1)
+		obj.PodInitialBackoffSeconds = pointer.Int64(1)
 	}
 
 	if obj.PodMaxBackoffSeconds == nil {
-		obj.PodMaxBackoffSeconds = ptr.To[int64](10)
+		obj.PodMaxBackoffSeconds = pointer.Int64(10)
 	}
 
 	// Enable profiling by default in the scheduler
 	if obj.EnableProfiling == nil {
-		obj.EnableProfiling = ptr.To(true)
+		obj.EnableProfiling = pointer.Bool(true)
 	}
 
 	// Enable contention profiling by default if profiling is enabled
 	if *obj.EnableProfiling && obj.EnableContentionProfiling == nil {
-		obj.EnableContentionProfiling = ptr.To(true)
+		obj.EnableContentionProfiling = pointer.Bool(true)
 	}
 }
 
 func SetDefaults_DefaultPreemptionArgs(obj *configv1.DefaultPreemptionArgs) {
 	if obj.MinCandidateNodesPercentage == nil {
-		obj.MinCandidateNodesPercentage = ptr.To[int32](10)
+		obj.MinCandidateNodesPercentage = pointer.Int32(10)
 	}
 	if obj.MinCandidateNodesAbsolute == nil {
-		obj.MinCandidateNodesAbsolute = ptr.To[int32](100)
+		obj.MinCandidateNodesAbsolute = pointer.Int32(100)
 	}
 }
 
 func SetDefaults_InterPodAffinityArgs(obj *configv1.InterPodAffinityArgs) {
 	if obj.HardPodAffinityWeight == nil {
-		obj.HardPodAffinityWeight = ptr.To[int32](1)
+		obj.HardPodAffinityWeight = pointer.Int32(1)
 	}
 }
 
 func SetDefaults_VolumeBindingArgs(obj *configv1.VolumeBindingArgs) {
 	if obj.BindTimeoutSeconds == nil {
-		obj.BindTimeoutSeconds = ptr.To[int64](600)
+		obj.BindTimeoutSeconds = pointer.Int64(600)
 	}
-	if len(obj.Shape) == 0 && feature.DefaultFeatureGate.Enabled(features.StorageCapacityScoring) {
+	if len(obj.Shape) == 0 && feature.DefaultFeatureGate.Enabled(features.VolumeCapacityPriority) {
 		obj.Shape = []configv1.UtilizationShapePoint{
 			{
 				Utilization: 0,
-				Score:       int32(config.MaxCustomPriorityScore),
+				Score:       0,
 			},
 			{
 				Utilization: 100,
-				Score:       0,
+				Score:       int32(config.MaxCustomPriorityScore),
 			},
 		}
 	}
@@ -243,17 +237,5 @@ func SetDefaults_NodeResourcesFitArgs(obj *configv1.NodeResourcesFitArgs) {
 		if obj.ScoringStrategy.Resources[i].Weight == 0 {
 			obj.ScoringStrategy.Resources[i].Weight = 1
 		}
-	}
-}
-
-func SetDefaults_DynamicResourcesArgs(obj *configv1.DynamicResourcesArgs) {
-	if obj.FilterTimeout == nil && feature.DefaultFeatureGate.Enabled(features.DRASchedulerFilterTimeout) {
-		obj.FilterTimeout = &metav1.Duration{Duration: configv1.DynamicResourcesFilterTimeoutDefault}
-	}
-
-	if obj.BindingTimeout == nil &&
-		feature.DefaultFeatureGate.Enabled(features.DRADeviceBindingConditions) &&
-		feature.DefaultFeatureGate.Enabled(features.DRAResourceClaimDeviceStatus) {
-		obj.BindingTimeout = &metav1.Duration{Duration: configv1.DynamicResourcesBindingTimeoutDefault}
 	}
 }

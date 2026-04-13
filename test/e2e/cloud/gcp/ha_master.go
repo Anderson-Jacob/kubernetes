@@ -29,10 +29,8 @@ import (
 	"github.com/onsi/ginkgo/v2"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/common"
-	"k8s.io/kubernetes/test/e2e/feature"
 	"k8s.io/kubernetes/test/e2e/framework"
 	e2enode "k8s.io/kubernetes/test/e2e/framework/node"
 	e2epod "k8s.io/kubernetes/test/e2e/framework/pod"
@@ -41,7 +39,7 @@ import (
 )
 
 func addMasterReplica(zone string) error {
-	framework.Logf("Adding a new master replica, zone: %s", zone)
+	framework.Logf(fmt.Sprintf("Adding a new master replica, zone: %s", zone))
 	_, _, err := framework.RunCmd(path.Join(framework.TestContext.RepoRoot, "hack/e2e-internal/e2e-grow-cluster.sh"), zone, "true", "true", "false")
 	if err != nil {
 		return err
@@ -50,7 +48,7 @@ func addMasterReplica(zone string) error {
 }
 
 func removeMasterReplica(zone string) error {
-	framework.Logf("Removing an existing master replica, zone: %s", zone)
+	framework.Logf(fmt.Sprintf("Removing an existing master replica, zone: %s", zone))
 	_, _, err := framework.RunCmd(path.Join(framework.TestContext.RepoRoot, "hack/e2e-internal/e2e-shrink-cluster.sh"), zone, "true", "false", "false")
 	if err != nil {
 		return err
@@ -59,7 +57,7 @@ func removeMasterReplica(zone string) error {
 }
 
 func addWorkerNodes(zone string) error {
-	framework.Logf("Adding worker nodes, zone: %s", zone)
+	framework.Logf(fmt.Sprintf("Adding worker nodes, zone: %s", zone))
 	_, _, err := framework.RunCmd(path.Join(framework.TestContext.RepoRoot, "hack/e2e-internal/e2e-grow-cluster.sh"), zone, "true", "false", "true")
 	if err != nil {
 		return err
@@ -68,7 +66,7 @@ func addWorkerNodes(zone string) error {
 }
 
 func removeWorkerNodes(zone string) error {
-	framework.Logf("Removing worker nodes, zone: %s", zone)
+	framework.Logf(fmt.Sprintf("Removing worker nodes, zone: %s", zone))
 	_, _, err := framework.RunCmd(path.Join(framework.TestContext.RepoRoot, "hack/e2e-internal/e2e-shrink-cluster.sh"), zone, "true", "true", "true")
 	if err != nil {
 		return err
@@ -76,14 +74,14 @@ func removeWorkerNodes(zone string) error {
 	return nil
 }
 
-func verifyRCs(ctx context.Context, c clientset.Interface, ns string, labelSets []map[string]string) {
-	for _, rcLabels := range labelSets {
-		framework.ExpectNoError(e2epod.VerifyPods(ctx, c, ns, labels.FormatLabels(rcLabels), labels.SelectorFromSet(rcLabels), true, 1))
+func verifyRCs(c clientset.Interface, ns string, names []string) {
+	for _, name := range names {
+		framework.ExpectNoError(e2epod.VerifyPods(c, ns, name, true, 1))
 	}
 }
 
-func createNewRC(c clientset.Interface, ns string, name string, rcLabels map[string]string) {
-	_, err := common.NewRCByName(c, ns, name, 1, nil, nil, rcLabels)
+func createNewRC(c clientset.Interface, ns string, name string) {
+	_, err := common.NewRCByName(c, ns, name, 1, nil, nil)
 	framework.ExpectNoError(err)
 }
 
@@ -126,9 +124,9 @@ func generateMasterRegexp(prefix string) string {
 }
 
 // waitForMasters waits until the cluster has the desired number of ready masters in it.
-func waitForMasters(ctx context.Context, masterPrefix string, c clientset.Interface, size int, timeout time.Duration) error {
+func waitForMasters(masterPrefix string, c clientset.Interface, size int, timeout time.Duration) error {
 	for start := time.Now(); time.Since(start) < timeout; time.Sleep(20 * time.Second) {
-		nodes, err := c.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+		nodes, err := c.CoreV1().Nodes().List(context.TODO(), metav1.ListOptions{})
 		if err != nil {
 			framework.Logf("Failed to list nodes: %v", err)
 			continue
@@ -162,36 +160,36 @@ func waitForMasters(ctx context.Context, masterPrefix string, c clientset.Interf
 	return fmt.Errorf("timeout waiting %v for the number of masters to be %d", timeout, size)
 }
 
-var _ = SIGDescribe("HA-master", feature.HAMaster, func() {
+var _ = SIGDescribe("HA-master [Feature:HAMaster]", func() {
 	f := framework.NewDefaultFramework("ha-master")
-	f.NamespacePodSecurityLevel = admissionapi.LevelPrivileged
+	f.NamespacePodSecurityEnforceLevel = admissionapi.LevelPrivileged
 	var c clientset.Interface
 	var ns string
 	var additionalReplicaZones []string
 	var additionalNodesZones []string
-	var existingRCLabelSets []map[string]string
+	var existingRCs []string
 
-	ginkgo.BeforeEach(func(ctx context.Context) {
+	ginkgo.BeforeEach(func() {
 		e2eskipper.SkipUnlessProviderIs("gce")
 		c = f.ClientSet
 		ns = f.Namespace.Name
-		framework.ExpectNoError(waitForMasters(ctx, framework.TestContext.CloudConfig.MasterName, c, 1, 10*time.Minute))
+		framework.ExpectNoError(waitForMasters(framework.TestContext.CloudConfig.MasterName, c, 1, 10*time.Minute))
 		additionalReplicaZones = make([]string, 0)
-		existingRCLabelSets = make([]map[string]string, 0)
+		existingRCs = make([]string, 0)
 	})
 
-	ginkgo.AfterEach(func(ctx context.Context) {
+	ginkgo.AfterEach(func() {
 		// Clean-up additional worker nodes if the test execution was broken.
 		for _, zone := range additionalNodesZones {
 			removeWorkerNodes(zone)
 		}
-		framework.ExpectNoError(e2enode.AllNodesReady(ctx, c, 5*time.Minute))
+		framework.ExpectNoError(e2enode.AllNodesReady(c, 5*time.Minute))
 
 		// Clean-up additional master replicas if the test execution was broken.
 		for _, zone := range additionalReplicaZones {
 			removeMasterReplica(zone)
 		}
-		framework.ExpectNoError(waitForMasters(ctx, framework.TestContext.CloudConfig.MasterName, c, 1, 10*time.Minute))
+		framework.ExpectNoError(waitForMasters(framework.TestContext.CloudConfig.MasterName, c, 1, 10*time.Minute))
 	})
 
 	type Action int
@@ -203,7 +201,7 @@ var _ = SIGDescribe("HA-master", feature.HAMaster, func() {
 		RemoveNodes
 	)
 
-	step := func(ctx context.Context, action Action, zone string) {
+	step := func(action Action, zone string) {
 		switch action {
 		case None:
 		case AddReplica:
@@ -219,79 +217,76 @@ var _ = SIGDescribe("HA-master", feature.HAMaster, func() {
 			framework.ExpectNoError(removeWorkerNodes(zone))
 			additionalNodesZones = removeZoneFromZones(additionalNodesZones, zone)
 		}
-		framework.ExpectNoError(waitForMasters(ctx, framework.TestContext.CloudConfig.MasterName, c, len(additionalReplicaZones)+1, 10*time.Minute))
-		framework.ExpectNoError(e2enode.AllNodesReady(ctx, c, 5*time.Minute))
+		framework.ExpectNoError(waitForMasters(framework.TestContext.CloudConfig.MasterName, c, len(additionalReplicaZones)+1, 10*time.Minute))
+		framework.ExpectNoError(e2enode.AllNodesReady(c, 5*time.Minute))
 
 		// Verify that API server works correctly with HA master.
-		rcName := "ha-master-" + strconv.Itoa(len(existingRCLabelSets))
-		rcLabels := map[string]string{"name": rcName}
-
-		createNewRC(c, ns, rcName, rcLabels)
-		existingRCLabelSets = append(existingRCLabelSets, rcLabels)
-
-		verifyRCs(ctx, c, ns, existingRCLabelSets)
+		rcName := "ha-master-" + strconv.Itoa(len(existingRCs))
+		createNewRC(c, ns, rcName)
+		existingRCs = append(existingRCs, rcName)
+		verifyRCs(c, ns, existingRCs)
 	}
 
-	f.It("survive addition/removal replicas same zone", f.WithSerial(), f.WithDisruptive(), func(ctx context.Context) {
+	ginkgo.It("survive addition/removal replicas same zone [Serial][Disruptive]", func() {
 		zone := framework.TestContext.CloudConfig.Zone
-		step(ctx, None, "")
+		step(None, "")
 		numAdditionalReplicas := 2
-		for range numAdditionalReplicas {
-			step(ctx, AddReplica, zone)
+		for i := 0; i < numAdditionalReplicas; i++ {
+			step(AddReplica, zone)
 		}
-		for range numAdditionalReplicas {
-			step(ctx, RemoveReplica, zone)
+		for i := 0; i < numAdditionalReplicas; i++ {
+			step(RemoveReplica, zone)
 		}
 	})
 
-	f.It("survive addition/removal replicas different zones", f.WithSerial(), f.WithDisruptive(), func(ctx context.Context) {
+	ginkgo.It("survive addition/removal replicas different zones [Serial][Disruptive]", func() {
 		zone := framework.TestContext.CloudConfig.Zone
 		region := findRegionForZone(zone)
 		zones := findZonesForRegion(region)
 		zones = removeZoneFromZones(zones, zone)
 
-		step(ctx, None, "")
+		step(None, "")
 		// If numAdditionalReplicas is larger then the number of remaining zones in the region,
 		// we create a few masters in the same zone and zone entry is repeated in additionalReplicaZones.
 		numAdditionalReplicas := 2
-		for i := range numAdditionalReplicas {
-			step(ctx, AddReplica, zones[i%len(zones)])
+		for i := 0; i < numAdditionalReplicas; i++ {
+			step(AddReplica, zones[i%len(zones)])
 		}
-		for i := range numAdditionalReplicas {
-			step(ctx, RemoveReplica, zones[i%len(zones)])
+		for i := 0; i < numAdditionalReplicas; i++ {
+			step(RemoveReplica, zones[i%len(zones)])
 		}
 	})
 
-	f.It("survive addition/removal replicas multizone workers", f.WithSerial(), f.WithDisruptive(), func(ctx context.Context) {
+	ginkgo.It("survive addition/removal replicas multizone workers [Serial][Disruptive]", func() {
 		zone := framework.TestContext.CloudConfig.Zone
 		region := findRegionForZone(zone)
 		zones := findZonesForRegion(region)
 		zones = removeZoneFromZones(zones, zone)
 
-		step(ctx, None, "")
+		step(None, "")
 		numAdditionalReplicas := 2
 
 		// Add worker nodes.
 		for i := 0; i < numAdditionalReplicas && i < len(zones); i++ {
-			step(ctx, AddNodes, zones[i])
+			step(AddNodes, zones[i])
 		}
 
 		// Add master repilcas.
 		//
 		// If numAdditionalReplicas is larger then the number of remaining zones in the region,
 		// we create a few masters in the same zone and zone entry is repeated in additionalReplicaZones.
-		for i := range numAdditionalReplicas {
-			step(ctx, AddReplica, zones[i%len(zones)])
+		for i := 0; i < numAdditionalReplicas; i++ {
+			step(AddReplica, zones[i%len(zones)])
 		}
 
 		// Remove master repilcas.
-		for i := range numAdditionalReplicas {
-			step(ctx, RemoveReplica, zones[i%len(zones)])
+		for i := 0; i < numAdditionalReplicas; i++ {
+			step(RemoveReplica, zones[i%len(zones)])
 		}
 
 		// Remove worker nodes.
 		for i := 0; i < numAdditionalReplicas && i < len(zones); i++ {
-			step(ctx, RemoveNodes, zones[i])
+			step(RemoveNodes, zones[i])
 		}
 	})
 })

@@ -1,5 +1,3 @@
-//go:build linux
-
 /*
 Copyright 2022 The Kubernetes Authors.
 
@@ -27,7 +25,7 @@ import (
 	"github.com/lithammer/dedent"
 
 	"k8s.io/kubernetes/pkg/util/iptables"
-	"k8s.io/utils/ptr"
+	utilpointer "k8s.io/utils/pointer"
 )
 
 func TestParseRule(t *testing.T) {
@@ -138,8 +136,8 @@ func TestParseRule(t *testing.T) {
 				Comment:         &IPTablesValue{Value: "ns1/svc1:p80"},
 				AffinityName:    &IPTablesValue{Value: "KUBE-SEP-SXIVWICOYRO3J4NJ"},
 				AffinitySeconds: &IPTablesValue{Value: "10800"},
-				AffinityCheck:   ptr.To(true),
-				AffinityReap:    ptr.To(true),
+				AffinityCheck:   utilpointer.Bool(true),
+				AffinityReap:    utilpointer.Bool(true),
 				Jump:            &IPTablesValue{Value: "KUBE-SEP-SXIVWICOYRO3J4NJ"},
 			},
 		},
@@ -199,7 +197,7 @@ func TestParseRule(t *testing.T) {
 			parsed: &Rule{
 				Raw:           `-A TEST -m recent ! --rcheck -j KUBE-SEP-SXIVWICOYRO3J4NJ`,
 				Chain:         iptables.Chain("TEST"),
-				AffinityCheck: ptr.To(false),
+				AffinityCheck: utilpointer.Bool(false),
 				Jump:          &IPTablesValue{Value: "KUBE-SEP-SXIVWICOYRO3J4NJ"},
 			},
 		},

@@ -21,9 +21,9 @@ import (
 )
 
 const (
-	validTmpl    = "image: {{ .ImageRepository }}/pause:ver"
-	validTmplOut = "image: registry.k8s.io/pause:ver"
-	doNothing    = "image: registry.k8s.io/pause:ver"
+	validTmpl    = "image: {{ .ImageRepository }}/pause:3.8"
+	validTmplOut = "image: registry.k8s.io/pause:3.8"
+	doNothing    = "image: registry.k8s.io/pause:3.8"
 	invalidTmpl1 = "{{ .baz }/d}"
 	invalidTmpl2 = "{{ !foobar }}"
 )

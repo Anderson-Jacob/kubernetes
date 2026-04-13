@@ -17,36 +17,36 @@ limitations under the License.
 package pod
 
 import (
+	"flag"
 	"fmt"
 
-	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
 	v1 "k8s.io/api/core/v1"
-	"k8s.io/kubernetes/test/e2e/framework"
 	imageutils "k8s.io/kubernetes/test/utils/image"
 	psaapi "k8s.io/pod-security-admission/api"
 	psapolicy "k8s.io/pod-security-admission/policy"
-	"k8s.io/utils/ptr"
+	"k8s.io/utils/pointer"
 )
 
-// This command runs an infinite loop, sleeping for 1 second in each iteration.
-// It sets up a trap to exit gracefully when a TERM signal is received.
-//
-// This is useful for testing scenarios where the container is terminated
-// with a zero exit code.
-const InfiniteSleepCommand = "trap exit TERM; while true; do sleep 1; done"
-
-// This command will cause the shell to remain in a sleep state indefinitely,
-// and it won't exit unless it receives a KILL signal.
-//
-// This is useful for testing scenarios where the container is terminated
-// with a non-zero exit code.
-const InfiniteSleepCommandWithoutGracefulShutdown = "while true; do sleep 100000; done"
+// NodeOSDistroIs returns true if the distro is the same as `--node-os-distro`
+// the package framework/pod can't import the framework package (see #81245)
+// we need to check if the --node-os-distro=windows is set and the framework package
+// is the one that's parsing the flags, as a workaround this method is looking for the same flag again
+// TODO: replace with `framework.NodeOSDistroIs` when #81245 is complete
+func NodeOSDistroIs(distro string) bool {
+	var nodeOsDistro *flag.Flag = flag.Lookup("node-os-distro")
+	if nodeOsDistro != nil && nodeOsDistro.Value.String() == distro {
+		return true
+	}
+	return false
+}
 
 // GenerateScriptCmd generates the corresponding command lines to execute a command.
 func GenerateScriptCmd(command string) []string {
-	return []string{"/bin/sh", "-c", command}
+	var commands []string
+	commands = []string{"/bin/sh", "-c", command}
+	return commands
 }
 
 // GetDefaultTestImage returns the default test image based on OS.
@@ -62,9 +62,6 @@ func GetDefaultTestImage() string {
 // due to the issue of #https://github.com/kubernetes-sigs/windows-testing/pull/35.
 // If the node OS is linux, return busybox image
 func GetDefaultTestImageID() imageutils.ImageID {
-	if framework.NodeOSDistroIs("windows") {
-		return GetTestImageID(imageutils.Agnhost)
-	}
 	return GetTestImageID(imageutils.BusyBox)
 }
 
@@ -72,7 +69,7 @@ func GetDefaultTestImageID() imageutils.ImageID {
 // If the Node OS is windows, currently we return Agnhost image for Windows node
 // due to the issue of #https://github.com/kubernetes-sigs/windows-testing/pull/35.
 func GetTestImage(id imageutils.ImageID) string {
-	if framework.NodeOSDistroIs("windows") {
+	if NodeOSDistroIs("windows") {
 		return imageutils.GetE2EImage(imageutils.Agnhost)
 	}
 	return imageutils.GetE2EImage(id)
@@ -82,7 +79,7 @@ func GetTestImage(id imageutils.ImageID) string {
 // If the Node OS is windows, currently we return Agnhost image for Windows node
 // due to the issue of #https://github.com/kubernetes-sigs/windows-testing/pull/35.
 func GetTestImageID(id imageutils.ImageID) imageutils.ImageID {
-	if framework.NodeOSDistroIs("windows") {
+	if NodeOSDistroIs("windows") {
 		return imageutils.Agnhost
 	}
 	return id
@@ -92,17 +89,17 @@ func GetTestImageID(id imageutils.ImageID) imageutils.ImageID {
 // If the Node OS is windows, we return nill due to issue with invalid permissions set on projected volumes
 // https://github.com/kubernetes/kubernetes/issues/102849
 func GetDefaultNonRootUser() *int64 {
-	if framework.NodeOSDistroIs("windows") {
+	if NodeOSDistroIs("windows") {
 		return nil
 	}
-	return ptr.To[int64](DefaultNonRootUser)
+	return pointer.Int64(DefaultNonRootUser)
 }
 
 // GeneratePodSecurityContext generates the corresponding pod security context with the given inputs
 // If the Node OS is windows, currently we will ignore the inputs and return nil.
 // TODO: Will modify it after windows has its own security context
 func GeneratePodSecurityContext(fsGroup *int64, seLinuxOptions *v1.SELinuxOptions) *v1.PodSecurityContext {
-	if framework.NodeOSDistroIs("windows") {
+	if NodeOSDistroIs("windows") {
 		return nil
 	}
 	return &v1.PodSecurityContext{
@@ -114,32 +111,19 @@ func GeneratePodSecurityContext(fsGroup *int64, seLinuxOptions *v1.SELinuxOption
 // GenerateContainerSecurityContext generates the corresponding container security context with the given inputs
 // If the Node OS is windows, currently we will ignore the inputs and return nil.
 // TODO: Will modify it after windows has its own security context
-func GenerateContainerSecurityContext(level psaapi.Level) *v1.SecurityContext {
-	if framework.NodeOSDistroIs("windows") {
+func GenerateContainerSecurityContext(privileged bool) *v1.SecurityContext {
+	if NodeOSDistroIs("windows") {
 		return nil
 	}
-
-	switch level {
-	case psaapi.LevelBaseline:
-		return &v1.SecurityContext{
-			Privileged: ptr.To(false),
-		}
-	case psaapi.LevelPrivileged:
-		return &v1.SecurityContext{
-			Privileged: ptr.To(true),
-		}
-	case psaapi.LevelRestricted:
-		return GetRestrictedContainerSecurityContext()
-	default:
-		ginkgo.Fail(fmt.Sprintf("unknown k8s.io/pod-security-admission/policy.Level %q", level))
-		panic("not reached")
+	return &v1.SecurityContext{
+		Privileged: &privileged,
 	}
 }
 
 // GetLinuxLabel returns the default SELinuxLabel based on OS.
 // If the node OS is windows, it will return nil
 func GetLinuxLabel() *v1.SELinuxOptions {
-	if framework.NodeOSDistroIs("windows") {
+	if NodeOSDistroIs("windows") {
 		return nil
 	}
 	return &v1.SELinuxOptions{
@@ -157,14 +141,14 @@ const DefaultNonRootUserName = "ContainerUser"
 // Tests that require a specific user ID should override this.
 func GetRestrictedPodSecurityContext() *v1.PodSecurityContext {
 	psc := &v1.PodSecurityContext{
-		RunAsNonRoot:   ptr.To(true),
+		RunAsNonRoot:   pointer.BoolPtr(true),
 		RunAsUser:      GetDefaultNonRootUser(),
 		SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault},
 	}
 
-	if framework.NodeOSDistroIs("windows") {
+	if NodeOSDistroIs("windows") {
 		psc.WindowsOptions = &v1.WindowsSecurityContextOptions{}
-		psc.WindowsOptions.RunAsUserName = ptr.To(DefaultNonRootUserName)
+		psc.WindowsOptions.RunAsUserName = pointer.StringPtr(DefaultNonRootUserName)
 	}
 
 	return psc
@@ -173,12 +157,12 @@ func GetRestrictedPodSecurityContext() *v1.PodSecurityContext {
 // GetRestrictedContainerSecurityContext returns a minimal restricted container security context.
 func GetRestrictedContainerSecurityContext() *v1.SecurityContext {
 	return &v1.SecurityContext{
-		AllowPrivilegeEscalation: ptr.To(false),
+		AllowPrivilegeEscalation: pointer.BoolPtr(false),
 		Capabilities:             &v1.Capabilities{Drop: []v1.Capability{"ALL"}},
 	}
 }
 
-var psaEvaluator, _ = psapolicy.NewEvaluator(psapolicy.DefaultChecks(), nil)
+var psaEvaluator, _ = psapolicy.NewEvaluator(psapolicy.DefaultChecks())
 
 // MustMixinRestrictedPodSecurity makes the given pod compliant with the restricted pod security level.
 // If doing so would overwrite existing non-conformant configuration, a test failure is triggered.
@@ -197,7 +181,7 @@ func MixinRestrictedPodSecurity(pod *v1.Pod) error {
 		pod.Spec.SecurityContext = GetRestrictedPodSecurityContext()
 	} else {
 		if pod.Spec.SecurityContext.RunAsNonRoot == nil {
-			pod.Spec.SecurityContext.RunAsNonRoot = ptr.To(true)
+			pod.Spec.SecurityContext.RunAsNonRoot = pointer.BoolPtr(true)
 		}
 		if pod.Spec.SecurityContext.RunAsUser == nil {
 			pod.Spec.SecurityContext.RunAsUser = GetDefaultNonRootUser()
@@ -205,9 +189,9 @@ func MixinRestrictedPodSecurity(pod *v1.Pod) error {
 		if pod.Spec.SecurityContext.SeccompProfile == nil {
 			pod.Spec.SecurityContext.SeccompProfile = &v1.SeccompProfile{Type: v1.SeccompProfileTypeRuntimeDefault}
 		}
-		if framework.NodeOSDistroIs("windows") && pod.Spec.SecurityContext.WindowsOptions == nil {
+		if NodeOSDistroIs("windows") && pod.Spec.SecurityContext.WindowsOptions == nil {
 			pod.Spec.SecurityContext.WindowsOptions = &v1.WindowsSecurityContextOptions{}
-			pod.Spec.SecurityContext.WindowsOptions.RunAsUserName = ptr.To(DefaultNonRootUserName)
+			pod.Spec.SecurityContext.WindowsOptions.RunAsUserName = pointer.StringPtr(DefaultNonRootUserName)
 		}
 	}
 	for i := range pod.Spec.Containers {
@@ -237,7 +221,7 @@ func mixinRestrictedContainerSecurityContext(container *v1.Container) {
 		container.SecurityContext = GetRestrictedContainerSecurityContext()
 	} else {
 		if container.SecurityContext.AllowPrivilegeEscalation == nil {
-			container.SecurityContext.AllowPrivilegeEscalation = ptr.To(false)
+			container.SecurityContext.AllowPrivilegeEscalation = pointer.Bool(false)
 		}
 		if container.SecurityContext.Capabilities == nil {
 			container.SecurityContext.Capabilities = &v1.Capabilities{}
@@ -246,49 +230,4 @@ func mixinRestrictedContainerSecurityContext(container *v1.Container) {
 			container.SecurityContext.Capabilities.Drop = []v1.Capability{"ALL"}
 		}
 	}
-}
-
-// FindPodConditionByType loops through all pod conditions in pod status and returns the specified condition.
-func FindPodConditionByType(podStatus *v1.PodStatus, conditionType v1.PodConditionType) *v1.PodCondition {
-	for _, cond := range podStatus.Conditions {
-		if cond.Type == conditionType {
-			return &cond
-		}
-	}
-	return nil
-}
-
-// FindContainerInPod finds the container in a pod by its name
-func FindContainerInPod(pod *v1.Pod, containerName string) *v1.Container {
-	for _, container := range pod.Spec.InitContainers {
-		if container.Name == containerName {
-			return &container
-		}
-	}
-	for _, container := range pod.Spec.Containers {
-		if container.Name == containerName {
-			return &container
-		}
-	}
-	return nil
-}
-
-// FindContainerStatusInPod finds a container status by its name in the provided pod
-func FindContainerStatusInPod(pod *v1.Pod, containerName string) *v1.ContainerStatus {
-	for _, containerStatus := range pod.Status.InitContainerStatuses {
-		if containerStatus.Name == containerName {
-			return &containerStatus
-		}
-	}
-	for _, containerStatus := range pod.Status.ContainerStatuses {
-		if containerStatus.Name == containerName {
-			return &containerStatus
-		}
-	}
-	for _, containerStatus := range pod.Status.EphemeralContainerStatuses {
-		if containerStatus.Name == containerName {
-			return &containerStatus
-		}
-	}
-	return nil
 }
